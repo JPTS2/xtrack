@@ -70,6 +70,34 @@ void SplineBoris_track_local_particle(SplineBorisData el, LocalParticle* part0){
         }
     }
 
+    // kick_as_co and scale_as_co replay the first particle's radiation kick on the
+    // others at the same step: one record per step (serial CPU only).
+    double dp_record = 0., dpx_record = 0., dpy_record = 0.;
+    double* dp_records = &dp_record;
+    double* dpx_records = &dpx_record;
+    double* dpy_records = &dpy_record;
+    int8_t record_per_step = 0;
+    #if defined(XO_CONTEXT_CPU_SERIAL) && !defined(XTRACK_MULTIPOLE_NO_SYNRAD)
+        #ifdef XTRACK_SYNRAD_SCALE_SAME_AS_FIRST
+            int8_t const replay_reference = 1;
+            dp_record = 1.;
+        #else
+            int8_t const replay_reference =
+                LocalParticle_check_track_flag(part0, XS_FLAG_SR_KICK_SAME_AS_FIRST);
+        #endif
+        if (replay_reference && radiation_flag == 1 && n_steps > 1){
+            dp_records = (double*) calloc(3 * n_steps, sizeof(double));
+            dpx_records = dp_records + n_steps;
+            dpy_records = dp_records + 2 * n_steps;
+            record_per_step = 1;
+            #ifdef XTRACK_SYNRAD_SCALE_SAME_AS_FIRST
+                for (int ii = 0; ii < n_steps; ii++){
+                    dp_records[ii] = 1.;
+                }
+            #endif
+        }
+    #endif
+
     // Process all particles using the same parameter array (shared across particles)
     START_PER_PARTICLE_BLOCK(part0, part);
         SplineBoris_single_particle(
@@ -88,9 +116,19 @@ void SplineBoris_track_local_particle(SplineBorisData el, LocalParticle* part0){
             knl,
             ksl,
             radiation_flag,
-            radiation_record
+            radiation_record,
+            dp_records,
+            dpx_records,
+            dpy_records,
+            record_per_step
         );
     END_PER_PARTICLE_BLOCK;
+
+    #if defined(XO_CONTEXT_CPU_SERIAL) && !defined(XTRACK_MULTIPOLE_NO_SYNRAD)
+        if (record_per_step){
+            free(dp_records);
+        }
+    #endif
 
     #ifndef __GNUC__
         free(by_storage);

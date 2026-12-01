@@ -35,7 +35,11 @@ void SplineBoris_single_particle(
     GPUGLMEM const double* knl,
     GPUGLMEM const double* ksl,
     const int64_t  radiation_flag,
-    SynchrotronRadiationRecordData radiation_record
+    SynchrotronRadiationRecordData radiation_record,
+    double*        dp_records,
+    double*        dpx_records,
+    double*        dpy_records,
+    const int8_t   record_per_step
 ){
 
     // Skip dead particles (state <= 0)
@@ -99,7 +103,6 @@ void SplineBoris_single_particle(
     #ifndef XTRACK_MULTIPOLE_NO_SYNRAD
     // Variables for radiation tracking (if needed)
     double old_kin_px = 0.0, old_kin_py = 0.0;
-    double dp_record_exit = 0.0, dpx_record_exit = 0.0, dpy_record_exit = 0.0;
     #endif
 
     // ----------------------------------------------------------------------
@@ -317,6 +320,7 @@ void SplineBoris_single_particle(
             );
             
             // Apply radiation
+            int const i_record = record_per_step ? istep : 0;
             magnet_radiation(
                 part,
                 B_perp_T,
@@ -324,7 +328,7 @@ void SplineBoris_single_particle(
                 l_path,
                 radiation_flag,
                 radiation_record,
-                &dp_record_exit, &dpx_record_exit, &dpy_record_exit
+                &dp_records[i_record], &dpx_records[i_record], &dpy_records[i_record]
             );
         }
         px = LocalParticle_get_px(part) * P0;
