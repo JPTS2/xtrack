@@ -65,10 +65,16 @@ void track_magnet_body_single_particle(
     const int64_t radiation_flag,
     const int64_t spin_flag,
     SynchrotronRadiationRecordData radiation_record,
-    double* dp_record_exit,
-    double* dpx_record_exit,
-    double* dpy_record_exit
+    double* dp_records,
+    double* dpx_records,
+    double* dpy_records,
+    const int8_t record_per_slice
 ) {
+
+    #if !defined(XTRACK_TPSA_TRACK) && !defined(XTRACK_MULTIPOLE_NO_SYNRAD)
+        // Radiation slices of this particle, indexing its records
+        int64_t i_radiation_slice = 0;
+    #endif
 
     #define MAGNET_KICK(part, weight) \
         track_magnet_kick_single_particle(\
@@ -168,6 +174,7 @@ void track_magnet_body_single_particle(
                         Bx_T, \
                         By_T, \
                         Bz_T); \
+                    int64_t const i_record = record_per_slice ? i_radiation_slice : 0; \
                     magnet_radiation( \
                         part, \
                         B_perp_T, \
@@ -175,8 +182,10 @@ void track_magnet_body_single_particle(
                         l_path, \
                         radiation_flag, \
                         radiation_record, \
-                        dp_record_exit, dpx_record_exit, dpy_record_exit \
+                        &dp_records[i_record], &dpx_records[i_record], \
+                        &dpy_records[i_record] \
                     ); \
+                    i_radiation_slice++; \
                 } \
             }\
         }
@@ -525,7 +534,36 @@ void track_magnet_particles(
                 order_rel, knl_rel, ksl_rel,
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 
-        double dp_record_exit, dpx_record_exit, dpy_record_exit;
+        // kick_as_co and scale_as_co replay the first particle's radiation kick on the
+        // others at the same slice: one record per slice (serial CPU only).
+        double dp_record = 0., dpx_record = 0., dpy_record = 0.;
+        double* dp_records = &dp_record;
+        double* dpx_records = &dpx_record;
+        double* dpy_records = &dpy_record;
+        int8_t record_per_slice = 0;
+        #if defined(XO_CONTEXT_CPU_SERIAL) && !defined(XTRACK_TPSA_TRACK) \
+                && !defined(XTRACK_MULTIPOLE_NO_SYNRAD)
+            #ifdef XTRACK_SYNRAD_SCALE_SAME_AS_FIRST
+                int8_t const replay_reference = 1;
+                dp_record = 1.;
+            #else
+                int8_t const replay_reference =
+                    LocalParticle_check_track_flag(part0, XS_FLAG_SR_KICK_SAME_AS_FIRST);
+            #endif
+            // No radiation slice runs more often than max(num_multipole_kicks, 1).
+            int64_t const num_radiation_slices = num_multipole_kicks > 1 ? num_multipole_kicks : 1;
+            if (replay_reference && radiation_flag == 1 && num_radiation_slices > 1){
+                dp_records = (double*) calloc(3 * num_radiation_slices, sizeof(double));
+                dpx_records = dp_records + num_radiation_slices;
+                dpy_records = dp_records + 2 * num_radiation_slices;
+                record_per_slice = 1;
+                #ifdef XTRACK_SYNRAD_SCALE_SAME_AS_FIRST
+                    for (int64_t ii = 0; ii < num_radiation_slices; ii++){
+                        dp_records[ii] = 1.;
+                    }
+                #endif
+            }
+        #endif
 
         START_PER_PARTICLE_BLOCK(part0, part);
             track_magnet_body_single_particle(
@@ -544,9 +582,16 @@ void track_magnet_particles(
                 radiation_flag,
                 1, // spin_flag
                 radiation_record,
-                &dp_record_exit, &dpx_record_exit, &dpy_record_exit
+                dp_records, dpx_records, dpy_records, record_per_slice
             );
         END_PER_PARTICLE_BLOCK;
+
+        #if defined(XO_CONTEXT_CPU_SERIAL) && !defined(XTRACK_TPSA_TRACK) \
+                && !defined(XTRACK_MULTIPOLE_NO_SYNRAD)
+            if (record_per_slice){
+                free(dp_records);
+            }
+        #endif
 
         if (rbend_model == 2 && model >= 0){ // model>=0 means not kick only
             // straight body --> correct s to match the curved frame
