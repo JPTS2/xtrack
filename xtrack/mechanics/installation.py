@@ -164,9 +164,12 @@ def _measurement_frames(manager, names, survey_at):
             if groups:
                 view._check(allow_built_aperture=True)
             for name, group in groups.items():
-                spans[name].append(group)
+                spans[name].append((view, group))
     result = {}
     identity = Frame()
+    world_frames = {}
+    named_references = {}
+    named_owners = {}
     for name, point in points.items():
         if point is None or (isinstance(point, str) and point == 'anchor'):
             result[name] = identity
@@ -175,7 +178,7 @@ def _measurement_frames(manager, names, survey_at):
             if '@' in point:
                 element, _ = parse_anchor_spec(point)
                 candidates = [
-                    group for group in candidates
+                    (view, group) for view, group in candidates
                     if any(a['element'] == element for a in group)
                 ]
             if len(candidates) != 1:
@@ -183,14 +186,30 @@ def _measurement_frames(manager, names, survey_at):
                     f'{name}: measurement anchor needs one attached line span; '
                     'supply an explicit body-local measurement Frame'
                 )
-            world = _span_anchor(candidates[0], point)
-            nominal = manager[name].nominal_frame
-            result[name] = Frame.from_survey(
-                nominal.E_matrix.T @ (world.XYZ - nominal.XYZ),
-                nominal.E_matrix.T @ world.E_matrix,
-            )
+            view, group = candidates[0]
+            if '@' in point:
+                named_references.setdefault(view, []).append(point)
+                named_owners[name] = (view, point)
+                continue
+            world_frames[name] = _span_anchor(group, point)
         else:
             result[name] = _frame(point)
+    # Explicit element@anchor references use the same native line placement
+    # convention as body construction, including curved reference centres.
+    resolved = {
+        view: view._resolve_at(
+            refs, survey=view.line.survey(include_element_frames=True, reverse=False)
+        )
+        for view, refs in named_references.items()
+    }
+    for name, (view, point) in named_owners.items():
+        world_frames[name] = resolved[view][point]
+    for name, world in world_frames.items():
+        nominal = manager[name].nominal_frame
+        result[name] = Frame.from_survey(
+            nominal.E_matrix.T @ (world.XYZ - nominal.XYZ),
+            nominal.E_matrix.T @ world.E_matrix,
+        )
     return result
 
 

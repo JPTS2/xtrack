@@ -278,3 +278,29 @@ def test_sparse_patch_validation(patch):
     with pytest.raises(ValueError):
         case.corrected(patch)
     assert case.values[0, 1] == 2e-6
+
+
+def test_curved_named_survey_point_matches_aperture_placement():
+    """A measured curved centre is distinct from the body's chord-centre pivot."""
+    env = xt.Environment()
+    env.new('bend', xt.Bend, length=1.5, angle=.2, rot_s_rad=.15)
+    line = env.new_line(components=['bend'])
+    nominal = line.survey(include_element_frames=True)
+    # The aperture helper creates a temporary line referring to the element.
+    # Use an independent copy so that mechanics retains unique field ownership.
+    aperture_reference = line.copy()
+    centre = nominal.get_frame('bend', which='ref_start') @ xt.Frame(
+        aperture_reference.aperture._get_anchor_transform('bend', 'center'))
+    body = line.mechanics.new_girder('g', elements=['bend'])
+    mech = env.mechanics
+    fiducial = body.nominal_frame.inverse() @ centre
+    expected = xt.mechanics.InstallationErrors(
+        'g', [[.001, -.002, .003, .003, .002, -.001]])
+    expected.apply(mech)
+    measured = mech.get_body_poses()['g'] @ fiducial
+    survey = dict(name=['g'], **{key: [getattr(measured, key)]
+                  for key in ('X', 'Y', 'Z', 'phi', 'theta', 'psi')})
+    mech.reset_installation_errors()
+    recovered = mech.installation_errors_from_survey(survey, survey_at='bend@center')
+    np.testing.assert_allclose(recovered.values, expected.values,
+                               atol=2e-14, rtol=0)

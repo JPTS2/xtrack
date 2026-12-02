@@ -204,22 +204,23 @@ def element_table(
     view._check()
     names = list(view._attachments) if names is None else list(names)
     attachments = [view._attachments[name] for name in names]
+    native = view.line.get_table().rows[names] if names else None
     data = dict(
         name=np.array(names, dtype=str),
         body=np.array([a['body'] for a in attachments], dtype=str),
         body_kind=np.array(
             [view.manager[a['body']].kind for a in attachments], dtype=str
         ),
-        support_class=np.array(
-            [view.manager[a['body']].support_class for a in attachments], dtype=str
+        body_parent=np.array(
+            [view.manager[a['body']].parent or '' for a in attachments], dtype=str
         ),
-        element_type=np.array(
-            [type(view.line.element_dict[n]).__name__ for n in names], dtype=str
-        ),
-        length=np.array(
-            [getattr(view.line.element_dict[n], 'length', 0.0) for n in names],
-            dtype=float,
-        ),
+        element_type=(native.element_type if native is not None
+                      else np.empty(0, dtype=str)),
+        prototype=(native.prototype if native is not None
+                   else np.empty(0, dtype=object)),
+        base_prototype=(native.base_prototype if native is not None
+                        else np.empty(0, dtype=object)),
+        length=(native.length if native is not None else np.empty(0, dtype=float)),
     )
     if view._solenoid_axes:
         data['solenoid_axis_body'] = np.array([

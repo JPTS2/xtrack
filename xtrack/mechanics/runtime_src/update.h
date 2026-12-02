@@ -19,11 +19,15 @@
 /*gpukern*/ void mechanics_publish_clock(
         /*gpuglmem*/ int8_t* buffer,
         /*gpuglmem*/ const int64_t* offsets,
-        const double time_s, const double reference_turns, const double t_sim) {
+        const double time_s, const double time_s_error,
+        const double reference_turns, const double t_sim) {
     VECTORIZE_OVER(thread, 1)
         *((/*gpuglmem*/ double*)(buffer+offsets[0])) = time_s;
         *((/*gpuglmem*/ double*)(buffer+offsets[1])) = reference_turns;
         *((/*gpuglmem*/ double*)(buffer+offsets[2])) = t_sim;
+        // The native compensated clock owns the residual when available.
+        if (offsets[3] >= 0)
+            *((/*gpuglmem*/ double*)(buffer+offsets[3])) = time_s_error;
     END_VECTORIZE
 }
 
@@ -137,12 +141,30 @@ GPUFUN void mechanics_rotation_increment(const double phi, const double theta,
     END_VECTORIZE
 }
 
+/* Reduce the frequency-time product in cycles before conversion to radians.
+ * This follows the native absolute RF phase arithmetic; the propagation
+ * subtraction and compensated clock residual remain local time corrections. */
+GPUFUN double mechanics_source_phase(double frequency, double time_s,
+                                     double time_s_error, double delay,
+                                     double phase) {
+    const double local = time_s - delay;
+    const double part = local - time_s;
+    const double error = (time_s - (local - part)) + (-delay - part);
+    const double cycles = frequency * local;
+    const double residual = frequency * (error + time_s_error);
+    if (fabs(cycles) < 1048576.)
+        return (6.283185307179586476925286766559 * frequency)
+            * (local + (error + time_s_error)) + phase;
+    const double fraction = fma(frequency, local, -rint(cycles));
+    return 6.283185307179586476925286766559 * ((fraction - rint(fraction)) + (residual - rint(residual))) + phase;
+}
+
 /* Analytic sources use body-local CSR rows, in source insertion order.
- * Each source_data row is [component, amplitude, omega, phase, delay, px, py, pz].
+ * Each source_data row is [component, amplitude, frequency, phase, delay, px, py, pz].
  * component 0..2 drives a local translation; 3..5 drives survey pitch/yaw/roll;
  * -1 drives translation with a preprojected local polarization. For plane waves
  * subtract the nominal-position propagation delay before multiplying by
- * omega, as in the reference provider. Harmonic rows have zero delay.
+ * frequency, as in the reference provider. Harmonic rows have zero delay.
  * No device buffers, body dictionaries or waveform arrays return to the host.
  */
 /*gpukern*/ void mechanics_sources(
@@ -150,15 +172,15 @@ GPUFUN void mechanics_rotation_increment(const double phi, const double theta,
         /*gpuglmem*/ const int64_t* source_starts,
         /*gpuglmem*/ const double* source_data,
         const double time_s,
+        const double time_s_error,
         /*gpuglmem*/ double* dynamic_local) {
     VECTORIZE_OVER(body, n)
     double result[12] = {0.};
     for (int64_t source = source_starts[body]; source < source_starts[body+1]; source++) {
         const int64_t start = 8*source;
         int component = (int)source_data[start];
-        double value = source_data[start+1] * sin(
-            source_data[start+2] * (time_s - source_data[start+4])
-            + source_data[start+3]);
+        double value = source_data[start+1] * sin(mechanics_source_phase(
+            source_data[start+2], time_s, time_s_error, source_data[start+4], source_data[start+3]));
         if (component == -1) {
             for (int i = 0; i < 3; i++)
                 result[i] += value * source_data[start+5+i];
@@ -211,6 +233,7 @@ GPUFUN void mechanics_rotation_increment(const double phi, const double theta,
         /*gpuglmem*/ const double* source_data,
         /*gpuglmem*/ const double* sample_values,
         const double time_s,
+        const double time_s_error,
         /*gpuglmem*/ double* dynamic_local) {
     VECTORIZE_OVER(body, n)
     double result[12] = {0.};
@@ -222,9 +245,8 @@ GPUFUN void mechanics_rotation_increment(const double phi, const double theta,
         } else {
             const int64_t start = 8*source;
             const int component = (int)source_data[start];
-            const double value = source_data[start+1] * sin(
-                source_data[start+2] * (time_s - source_data[start+4])
-                + source_data[start+3]);
+            const double value = source_data[start+1] * sin(mechanics_source_phase(
+                source_data[start+2], time_s, time_s_error, source_data[start+4], source_data[start+3]));
             if (component == -1) {
                 for (int i = 0; i < 3; i++)
                     values[i] = value * source_data[start+5+i];

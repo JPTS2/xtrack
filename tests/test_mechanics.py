@@ -67,10 +67,13 @@ def test_shared_body_two_survey_placements_and_opposite_traversal():
     first = env.new_line(name='first', components=['q1'])
     second = env.new_line(name='second', components=['q2'])
     second.mechanics.set_reference_frame(xt.Frame.from_survey_angles(Z=1, theta=np.pi))
-    g = first.mechanics.new_girder('shared', elements=['q1'])
+    g = first.mechanics.new_girder('q2', elements=['q1'])
+    with pytest.raises(TypeError, match='elements'):
+        second.mechanics.attach('q2')
+    assert len(second.mechanics.get_table()) == 0
     second.mechanics.attach(g, elements=['q2'])
     assert second.mechanics.manager is first.mechanics.manager
-    env.mechanics.add_source('tone', Harmonic(50e-9, 5, np.pi/2), targets='shared', component='x')
+    env.mechanics.add_source('tone', Harmonic(50e-9, 5, np.pi/2), targets='q2', component='x')
     env.mechanics.apply(time_s=0)
     assert first['q1'].shift_x == pytest.approx(50e-9)
     assert second['q2'].shift_x == pytest.approx(-50e-9)

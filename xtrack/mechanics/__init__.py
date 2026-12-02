@@ -5,8 +5,15 @@
 """Experimental rigid-body mechanics owned by an Xtrack Environment."""
 
 from .sources import (
+    TimeSeries,
+    Spectrum,
+    PSD,
+
     Harmonic,
     PlaneWave,
+    PointSource,
+
+    # Compatibility with the exploratory source vocabulary.
     MeasuredMotion,
     DisplacementPSD,
     AngularPSD,

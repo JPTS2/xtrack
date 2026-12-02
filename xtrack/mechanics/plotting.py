@@ -107,7 +107,6 @@ def motion_survey(
     data = dict(
         name=np.array(names, dtype=str),
         kind=np.array([manager[n].kind for n in names], dtype=str),
-        support_class=np.array([manager[n].support_class for n in names], dtype=str),
         parent=np.array([manager[n].parent or '' for n in names], dtype=str),
     )
     layers = [
