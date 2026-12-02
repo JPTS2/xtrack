@@ -21,7 +21,7 @@ from ..composer.positions import CompensatedFloat
 from .local_deformations import attachment_reference, rotation_increment, static_local
 from .motion import RigidMotion, sample_at
 from .sources import (
-    Harmonic, PlaneWave, prepare_spectral_receivers, requires_time_series,
+    Harmonic, Spectrum, PlaneWave, PointSource, prepare_spectral_receivers, requires_time_series,
 )
 from .context_arrays import to_context, upload_into
 
@@ -84,6 +84,7 @@ def _compile(context):
                     arg(xo.Int64, 'source_starts'),
                     arg(xo.Float64, 'source_data'),
                     xo.Arg(xo.Float64, name='time_s'),
+                    xo.Arg(xo.Float64, name='time_s_error'),
                     arg(xo.Float64, 'dynamic_local'),
                 ],
                 n_threads='n',
@@ -93,6 +94,7 @@ def _compile(context):
                     arg(xo.Int8, 'buffer'),
                     arg(xo.Int64, 'offsets'),
                     xo.Arg(xo.Float64, name='time_s'),
+                    xo.Arg(xo.Float64, name='time_s_error'),
                     xo.Arg(xo.Float64, name='reference_turns'),
                     xo.Arg(xo.Float64, name='t_sim'),
                 ],
@@ -116,6 +118,7 @@ def _compile(context):
                     arg(xo.Float64, 'source_data'),
                     arg(xo.Float64, 'sample_values'),
                     xo.Arg(xo.Float64, name='time_s'),
+                    xo.Arg(xo.Float64, name='time_s_error'),
                     arg(xo.Float64, 'dynamic_local'),
                 ],
                 n_threads='n',
@@ -347,9 +350,11 @@ class PreparedMechanics:
         empty_analytic = (0.0,) * 8
         for item in self.sources:
             binding, source = item.binding, item.binding.source
+            waveform = source.waveform if type(source) in (PlaneWave, PointSource) else source
             native = (
                 not binding.live
-                and type(source) in (Harmonic, PlaneWave)
+                and type(waveform) in (Harmonic, Spectrum)
+                and type(source) in (Harmonic, Spectrum, PlaneWave, PointSource)
                 and (item.name not in recorded or item.name in exact)
             )
             if not native:
@@ -363,42 +368,26 @@ class PreparedMechanics:
                 continue
             self.native_sources.append(item)
             self._bounded_native |= item.name in recorded
-            omega = 2 * np.pi * source.frequency_hz
-            if type(source) is Harmonic:
-                component = ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(
-                    binding.component
-                )
+            frequencies = np.atleast_1d(waveform.frequency_hz)
+            amplitudes = np.atleast_1d(waveform.amplitude)
+            phases = np.atleast_1d(waveform.phase_rad)
+            if type(source) in (Harmonic, Spectrum):
+                component = ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(binding.component)
                 for body in item.indices:
-                    rows[body].append(
-                        (
-                            -1,
-                            [
-                                component,
-                                source.amplitude,
-                                omega,
-                                source.phase_rad,
-                                0.0,
-                                0.0,
-                                0.0,
-                                0.0,
-                            ],
-                        )
-                    )
+                    for frequency, amplitude, phase in zip(frequencies, amplitudes, phases):
+                        rows[body].append((-1, [component, amplitude, frequency, phase,
+                                               0., 0., 0., 0.]))
             else:
-                positions, axes = (
-                    item.positions[item.selected],
-                    item.axes[item.selected],
-                )
-                delay = (
-                    (positions - source.origin_m) @ np.asarray(source.direction)
-                    / source.speed_m_s
-                )
+                positions, axes = item.positions[item.selected], item.axes[item.selected]
+                delay = source._delays(positions)
+                gains = (np.exp(-delay * source.speed_m_s / source.decay_length_m)
+                         if type(source) is PointSource else np.ones(len(delay)))
                 polarization = np.einsum('bji,j->bi', axes, source.polarization)
-                for body, delay_s, direction in zip(item.indices, delay, polarization):
-                    rows[body].append(
-                        (-1, [-1, source.amplitude, omega, source.phase_rad,
-                              delay_s, *direction])
-                    )
+                for body, delay_s, gain, direction in zip(item.indices, delay, gains, polarization):
+                    for frequency, amplitude, phase in zip(frequencies, amplitudes, phases):
+                        rows[body].append((-1, [-1, amplitude*gain, frequency, phase,
+                                               delay_s, *direction]))
+
         def array(value):
             return to_context(self.context, value)
 
@@ -435,6 +424,8 @@ class PreparedMechanics:
         )
 
     def _clock_for(self, particles, time_s, reference_turns, step):
+        if hasattr(particles, '_time_s_error'):
+            return CompensatedFloat(time_s, float(particles._time_s_error))
         previous = self._clocks.get(particles)
         if (
             previous is not None and float(previous[0]) == time_s
@@ -508,7 +499,7 @@ class PreparedMechanics:
         upload_into(self.context, self.static_local, data.ravel())
         self._static_settings = settings
 
-    def apply(self, time_s, time_series=None):
+    def apply(self, time_s, time_series=None, *, time_s_error=0.):
         self._check_state()
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
             raise ValueError('time_s must be a finite scalar in seconds')
@@ -528,6 +519,7 @@ class PreparedMechanics:
                 source_starts=self.source_starts,
                 source_data=self.source_data,
                 time_s=time_s,
+                time_s_error=time_s_error,
                 dynamic_local=self.dynamic_local,
             )
             self._apply_kernels()
@@ -612,6 +604,7 @@ class PreparedMechanics:
                 source_data=self.source_data,
                 sample_values=self.sample_values,
                 time_s=time_s,
+                time_s_error=time_s_error,
                 dynamic_local=self.dynamic_local,
             )
         else:
@@ -758,13 +751,14 @@ def track_prepared(
     runtime = tracker.line.mechanics._runtime
     clock = runtime._clock_for(particles, time_s, reference_turns, step)
     context = tracker._context
+    native_residual = hasattr(particles, '_time_s_error')
     offsets = to_context(
         context,
         np.array(
             [
                 particles._xobject._get_offset(name)
                 for name in ('time_s', 'reference_turns', 't_sim')
-            ],
+            ] + [particles._xobject._get_offset('_time_s_error') if native_residual else -1],
             dtype=np.int64,
         ),
     )
@@ -773,7 +767,8 @@ def track_prepared(
         context.kernels.mechanics_publish_clock(
             buffer=particles._buffer.buffer,
             offsets=offsets,
-            time_s=time_s,
+            time_s=clock.hi if native_residual else time_s,
+            time_s_error=clock.lo if native_residual else 0.,
             reference_turns=reference_turns,
             t_sim=step,
         )
@@ -796,9 +791,11 @@ def track_prepared(
     )
     try:
         for _ in range(num_turns):
+            world_clock = clock + tracker.line.mechanics._time_origin_s
             runtime.apply(
-                time_s + tracker.line.mechanics._time_origin_s,
+                world_clock.hi,
                 tracker.line.mechanics._time_series,
+                time_s_error=world_clock.lo,
             )
             publish()
             kernel(**args)
@@ -810,6 +807,7 @@ def track_prepared(
             reference_turns += 1.0
     finally:
         publish()
-        runtime._clocks[particles] = (clock, reference_turns, step)
+        if not native_residual:
+            runtime._clocks[particles] = (clock, reference_turns, step)
     tracker.record_last_track = monitor
     tracker.record_multi_element_last_track = multi_element_monitor

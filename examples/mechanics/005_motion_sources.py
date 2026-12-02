@@ -7,6 +7,7 @@
 # Required packages
 ################################################################################
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 import numpy as np
 import xtrack as xt
 
@@ -17,155 +18,536 @@ import xtrack as xt
 ########################################
 # Support positions and record grid
 ########################################
-STATIONS_M    = np.arange(8) * 4.
-N_SAMPLES     = 2048
-SAMPLE_STEP_S = 1 / 256
-INSPECT_S     = .125
+STATIONS_M          = np.arange(8) * 4.
+QUAD_LENGTH_M       = .4
+N_SAMPLES           = 8192
+SAMPLE_STEP_S       = 1 / 256
+INSPECT_TIME_S      = .125
+NEAR_SUPPORT_INDEX  = 2
 
 ########################################
-# Correlated ground, noisy region and pump
+# Prescribed motion and travelling wave
 ########################################
-PSD_F_HZ       = [0., 1., 2., 30., 40.]
-PSD_M2_HZ      = [0., 0., 1e-18, 1e-18, 0.]
-SEED           = 956
-CORRELATION_M  = 8.
-REGION_WIDTH_M = 5.
-PUMP_DECAY_M   = 6.
-WAVE_SPEED_M_S = 80.
+AMPLITUDE_M         = 50e-9
+FREQUENCY_HZ        = 5.
+SECOND_FREQ_HZ      = 12.
+SECOND_AMPLITUDE_M  = 10e-9
+WAVE_SPEED_M_S      = 80.
+WAVE_SNAPSHOT_S     = .05
+WAVE_DIRECTION_XYZ  = (.6, 0., .8)
+FREEZE_STEP_S       = .037
+SAMPLED_TIME_S      = [0., .1, .2, .3, (N_SAMPLES - 1) * SAMPLE_STEP_S]
+SAMPLED_Y_M         = [0., 30e-9, -15e-9, 0., 0.]
+
+########################################
+# Ground spectrum and regional excess
+########################################
+PSD_F_HZ            = np.geomspace(.25, 100., 300)
+PSD_M2_HZ           = 1e-17 * (PSD_F_HZ / 1.)**-2  # Illustrative 1/f² spectrum
+SEED                = 956
+CORRELATION_M       = 8.
+REGION_WIDTH_M      = 5.
+REGION_PSD_FACTOR   = .5
+REGION_RESONANCE_HZ = 8.
+REGION_DAMPING      = .04
+JOINT_X_Y_GAIN      = .5
+JOINT_CENTRE_HZ     = 8.
+JOINT_WIDTH_HZ      = .3
+JOINT_PSD_PEAK      = 1e-16
+
+########################################
+# Local pump displacement source
+########################################
+PUMP_AMPLITUDE_M    = 80e-9
+PUMP_FREQUENCY_HZ   = 12.
+PUMP_OFFSET_M       = .3
+PUMP_DECAY_M        = 6.
+SUPPORT_WIDTH_M     = 1.2
+SUPPORT_LENGTH_M    = .8
 
 ################################################################################
-# Build one small surveyed line and its support inventory
+# Setup
 ################################################################################
+
+########################################
+# Build the design line
+########################################
 env = xt.Environment()
 quad_names = [f'q{i+1}' for i in range(len(STATIONS_M))]
 for name in quad_names:
-    env.new(name, xt.Quadrupole, length = .4, k1 = .1)
-line = env.new_line(name = 'line', components = [
-    env.place(name, at = station + .2) for name, station in zip(quad_names, STATIONS_M)
-])
-mech = env.mechanics
-girders = line.mechanics.new_girders({f'g.{name}': [name] for name in quad_names})
-targets = tuple(girders)
+    env.new(name, xt.Quadrupole, length = QUAD_LENGTH_M, k1 = .1)
+
+line = env.new_line(
+    name       = 'line',
+    components = [env.place(name, at = station + QUAD_LENGTH_M / 2)
+                  for name, station in zip(quad_names, STATIONS_M)],
+)
+
+########################################
+# Assign one support per quadrupole
+########################################
+mech      = env.mechanics
+line_mech = line.mechanics
+girders   = line_mech.new_girders({f'g.{name}': [name] for name in quad_names})
+targets   = tuple(girders)
 positions = np.array([girder.nominal_frame.XYZ for girder in girders.values()])
-near, far = 2, len(targets)-1
+near      = NEAR_SUPPORT_INDEX
+adjacent  = near + 1
 
 ################################################################################
-# Define different kinds of motion on the same physical supports
+# Primitive motion inputs
 ################################################################################
 
 ########################################
-# Stated time-domain inputs
+# Supply a time series
 ########################################
-mech.add_source('harmonic', xt.mechanics.Harmonic(50e-9, 5.), targets = targets)
-mech.add_source('measured', xt.mechanics.MeasuredMotion(
-    time_s       = [0., .1, .2, .3, (N_SAMPLES-1)*SAMPLE_STEP_S],
-    displacement = [0., 30e-9, -15e-9, 0., 0.],
-), targets = targets[near])
+# Supplied samples can come from measurements, simulation or chosen values.
+sampled = xt.mechanics.TimeSeries(
+    time_s        = SAMPLED_TIME_S,
+    values        = SAMPLED_Y_M,
+    interpolation = 'linear',
+)
+mech.add_source(
+    'samples', sampled,
+    targets   = [targets[near]],
+    component = 'y',
+)
 
 ########################################
-# Directional wave and seeded correlated ground
+# Define a deterministic spectrum
 ########################################
-mech.add_source('plane_wave', xt.mechanics.PlaneWave(
-    amplitude    = 50e-9,
-    frequency_hz = 5.,
-    speed_m_s    = WAVE_SPEED_M_S,
-    direction    = (0., 0., 1.),
-    polarization = (0., 1., 0.),
-), targets = targets)
-background = xt.mechanics.DisplacementPSD(
-    frequency_hz = PSD_F_HZ, density = PSD_M2_HZ, seed = SEED,
+# Peak amplitudes in metres, frequencies in Hz, phases in radians at t = 0.
+# The two spectral lines are evaluated analytically at the requested time.
+spectrum = xt.mechanics.Spectrum(
+    frequency_hz = [FREQUENCY_HZ, SECOND_FREQ_HZ],
+    amplitude    = [AMPLITUDE_M, SECOND_AMPLITUDE_M],
+    phase_rad    = [0., .3],
+)
+mech.add_source(
+    'spectrum', spectrum,
+    targets   = targets,
+    component = 'y',
+)
+
+########################################
+# Define a correlated scalar PSD
+########################################
+# One-sided density in m²/Hz. The numerical realization is separate from the
+# supplied spectrum; log-log interpolation describes the input between knots.
+# Correlation length defines receiver coherency, not travel distance or delay.
+background = xt.mechanics.PSD(
+    frequency_hz         = PSD_F_HZ,
+    density              = PSD_M2_HZ,
+    seed                 = SEED,
     correlation_length_m = CORRELATION_M,
+    interpolation        = 'loglog',
 )
+mech.add_source('ground', background, targets = targets, component = 'y')
 
 ########################################
-# Add a regional excess to the same background
+# Add an independent regional PSD with a resonant response
 ########################################
-excess = xt.mechanics.DisplacementPSD(
-    frequency_hz = PSD_F_HZ, density = np.array(PSD_M2_HZ) * 6,
-    seed = SEED + 1, correlation_length_m = CORRELATION_M,
+# Gaussian amplitude width and receiver correlation length are different laws.
+# Shape an independent excitation spectrum using |H|², not the coherent floor.
+region_response = xt.mechanics.BaseExcitedOscillator(
+    frequency_hz  = REGION_RESONANCE_HZ,
+    damping_ratio = REGION_DAMPING,
 )
-regional = xt.mechanics.RegionalGroundMotion(
-    background = background,
-    regions = (xt.mechanics.GaussianRegion(excess, positions[near], REGION_WIDTH_M),),
+region_gain = np.abs(region_response.evaluate(PSD_F_HZ))
+excess_psd  = REGION_PSD_FACTOR * PSD_M2_HZ * region_gain**2
+regional = xt.mechanics.PSD(
+    frequency_hz         = PSD_F_HZ,
+    density              = excess_psd,
+    seed                 = SEED + 1,
+    correlation_length_m = CORRELATION_M,
+    interpolation        = 'loglog',
+    region_center_m      = positions[near],
+    region_width_m       = REGION_WIDTH_M,
 )
-mech.add_source('ground', regional, targets = targets)
+mech.add_source('regional_excess', regional, targets = targets, component = 'y')
 
 ########################################
-# Locate a prescribed local pump displacement source
+# Supply a joint six-coordinate PSD at one support
 ########################################
-pump = mech.new_body('pump', parent = girders[targets[near]], kind = 'equipment',
-                     mount = xt.Frame.from_survey_angles(X = .3))
-mech.add_source('pump', xt.mechanics.LocatedSource(
-    waveform       = xt.mechanics.Harmonic(80e-9, 12.),
-    position_m     = pump.nominal_frame.XYZ,
-    decay_length_m = PUMP_DECAY_M,
-    speed_m_s      = WAVE_SPEED_M_S,
-    polarization   = (0., 1., 0.),
-), targets = targets)
+# Canonical coordinate order: x, y, s, pitch, yaw, roll. The diagonal contains
+# the physical PSD of each coordinate; complex off-diagonal terms set relative
+# phase and coherence. Here X has half the amplitude of Y and leads Y by 90°
+# in the positive-frequency representation. No extra independent X/Y seeds.
+joint_density = JOINT_PSD_PEAK * np.exp(-.5*((PSD_F_HZ-JOINT_CENTRE_HZ)/JOINT_WIDTH_HZ)**2)
+joint_density[joint_density < JOINT_PSD_PEAK*1e-10] = 0.
+csd = np.zeros((len(PSD_F_HZ), 6, 6), dtype = complex)
+csd[:, 0, 0] = JOINT_X_Y_GAIN**2 * joint_density
+csd[:, 1, 1] = joint_density
+csd[:, 0, 1] = 1j * JOINT_X_Y_GAIN * joint_density
+csd[:, 1, 0] = csd[:, 0, 1].conj()
+joint = xt.mechanics.PSD(
+    frequency_hz  = PSD_F_HZ,
+    density       = csd,
+    seed          = SEED + 2,
+    interpolation = 'loglog',
+)
+mech.add_source('joint', joint, targets = [targets[near]])
 
 ################################################################################
-# Calculate one reusable motion record and inspect contributions
+# Derived helpers
 ################################################################################
-times = np.arange(N_SAMPLES) * SAMPLE_STEP_S
+
+########################################
+# A single harmonic and a directional plane wave
+########################################
+# Harmonic is the single-frequency convenience input. The plane-wave helper
+# uses a shared waveform with uniform gain and directional propagation delay.
+# Polarization specifies displacement, independently of propagation direction.
+harmonic = xt.mechanics.Harmonic(
+    amplitude    = AMPLITUDE_M,
+    frequency_hz = FREQUENCY_HZ,
+)
+plane_wave = xt.mechanics.PlaneWave(
+    source       = harmonic,
+    speed_m_s    = WAVE_SPEED_M_S,
+    direction    = WAVE_DIRECTION_XYZ,
+    polarization = (0., 1., 0.),
+)
+mech.add_source('plane_wave', plane_wave, targets = targets)
+
+########################################
+# Locate a prescribed point excitation
+########################################
+# The mounted equipment identifies a nominal source position. Exponential gain
+# and direct-distance delay describe prescribed displacement, not structural
+# force transmission. Mechanical coupling to a neighbouring girder requires
+# separately supplied transfer responses between physical reference ports.
+pump = mech.new_body(
+    'pump',
+    parent = girders[targets[near]],
+    kind   = 'equipment',
+    mount  = (PUMP_OFFSET_M, 0., 0.),
+)
+pump_waveform = xt.mechanics.Harmonic(
+    amplitude    = PUMP_AMPLITUDE_M,
+    frequency_hz = PUMP_FREQUENCY_HZ,
+)
+pump_motion = xt.mechanics.PointSource(
+    source               = pump_waveform,
+    position_m           = pump.nominal_frame.XYZ,
+    attenuation_length_m = PUMP_DECAY_M,
+    speed_m_s            = WAVE_SPEED_M_S,
+    polarization         = (0., 1., 0.),
+)
+mech.add_source('pump', pump_motion, targets = targets)
+
+################################################################################
+# Calculate one reusable motion record
+################################################################################
+
+########################################
+# Inspect the source definitions
+########################################
+print('Motion sources\n--------------')
+mech.get_source_table().cols['name model component n_targets'].show(maxwidth = 'full')
+print(f'Supplied samples and pump location: {targets[near]}')
+
+########################################
+# Compute and apply the combined motion
+########################################
+times  = np.arange(N_SAMPLES) * SAMPLE_STEP_S
 motion = mech.compute_time_series(time_s = times)
-mech.apply(time_s = INSPECT_S, time_series = motion)
-values = motion.values
-background_y = background.evaluate(times, positions)
-source_y = values['ground'][:, :, 1]
-print('Motion sources on one surveyed support inventory\n-----------------------------------------------')
-mech.get_source_table().show(cols = ['name', 'model', 'n_targets'])
-print('The applied pose combines the bindings; the comparisons below isolate their contributions.')
-print('\nFinite-record vertical RMS [nm]\n------------------------------')
-print(f'{"Support":<10} {"World Z [m]":>12} {"Background":>13} {"With region":>13} {"Pump only":>13}')
-for index, name in enumerate(targets):
-    rms = [np.std(data[:, index])*1e9 for data in (background_y, source_y, values['pump'][:,:,1])]
-    print(f'{name:<10} {positions[index,2]:12.3f} {rms[0]:13.3f} {rms[1]:13.3f} {rms[2]:13.3f}')
-print('PSD density is one-sided; finite-record RMS is not the ensemble target.')
-print('Pump attenuation and delay are supplied displacement laws, not inferred elasticity.')
+mech.apply(time_s = INSPECT_TIME_S, time_series = motion)
+
+# Compare the requested pose with the native survey of the installed fields.
+requested = line_mech.get_table(time_s = INSPECT_TIME_S, time_series = motion)
+applied   = line_mech.get_applied_table()
+readback = xt.Table(
+    data = {
+        'name':             applied.name,
+        'body':             applied.body,
+        'Requested Y [nm]': requested.total_Y * 1e9,
+        'Installed Y [nm]': applied.Y * 1e9,
+    },
+)
+print(f'\nCombined motion at t = {INSPECT_TIME_S:g} s\n'
+      '-----------------------------------')
+readback.rows[[quad_names[near], quad_names[adjacent], quad_names[-1]]].show(maxwidth = 'full')
 
 ################################################################################
-# Visualize the spatial and temporal differences
+# Inspect the individual contributions
 ################################################################################
-fig, axes = plt.subplots(2, 2, figsize = (10, 6.5))
-mask = times <= .5
-ax = axes[0,0]
-ax.plot(times[mask], values['harmonic'][mask,near,1]*1e9, label = 'Harmonic')
-ax.plot(times[mask], values['measured'][mask,0,1]*1e9, label = 'Supplied samples')
-ax.set(xlabel = 'Time [s]', ylabel = 'Displacement [nm]', title = 'Stated time-domain motion')
-ax.legend()
-ax = axes[0,1]
-for time, style in [(0., '-'), (INSPECT_S, '--')]:
-    index = np.argmin(np.abs(times-time))
-    ax.plot(positions[:,2], values['plane_wave'][index,:,1]*1e9, 'o'+style,
-            label = f't = {times[index]:g} s')
-ax.set(xlabel = 'World Z [m]', ylabel = 'Displacement [nm]', title = 'One plane wave at every support')
-ax.set_ylim(-65,65)
-ax.legend(ncol = 2, loc = 'upper center', fontsize = 8)
-ax = axes[1,0]
-ax.plot(positions[:,2], np.std(background_y, axis = 0)*1e9, 'o-', label = 'Background')
-ax.plot(positions[:,2], np.std(source_y, axis = 0)*1e9, 's-', label = 'With regional excess')
-ax.axvline(positions[near,2], ls = ':', color = '0.5')
-ax.set(xlabel = 'World Z [m]', ylabel = 'RMS [nm]', title = 'Correlated PSD and noisy region')
-ax.legend()
-ax = axes[1,1]
-for index, label in [(near, 'Near pump'), (far, 'Far from pump')]:
-    ax.plot(times[mask], values['pump'][mask,index,1]*1e9, label = label)
-ax.set(xlabel = 'Time [s]', ylabel = 'Displacement [nm]', title = 'Localized source: gain and delay')
-ax.legend()
+
+########################################
+# Compare the background, regional excess and pump
+########################################
+values       = motion.values
+background_y = values['ground'][:, :, 1]
+ground_y     = background_y + values['regional_excess'][:, :, 1]
+pump_y       = values['pump'][:, :, 1]
+background_rms = np.std(background_y, axis = 0) * 1e9
+ground_rms     = np.std(ground_y, axis = 0) * 1e9
+
+print('\nGround motion\n-------------')
+print(f'One-sided PSD; record duration {N_SAMPLES * SAMPLE_STEP_S:g} s')
+print(f'Background correlation length: {CORRELATION_M:g} m')
+print(f'Regional Gaussian width: {REGION_WIDTH_M:g} m')
+print(f'Regional response resonance: {REGION_RESONANCE_HZ:g} Hz, damping ratio {REGION_DAMPING:g}')
+
+print('\nLocalized displacement\n----------------------')
+print(f'Exponential attenuation length: {PUMP_DECAY_M:g} m')
+print(f'Propagation speed: {WAVE_SPEED_M_S:g} m/s')
+
+########################################
+# Inspect the actual alignment at illustrative freeze times
+########################################
+# Use off-grid freeze times to distinguish interpolating supplied samples from
+# evaluating an analytical source. The step plot holds each installed value.
+# This is an explicit freeze schedule; example 004 demonstrates turn clocks.
+# A line's revolution period does not define the physical source waveform.
+freeze_times = np.arange(0., .5 + FREEZE_STEP_S, FREEZE_STEP_S)
+frozen_y     = {}
+for source_name in ('spectrum', 'samples'):
+    disabled = [name for name in mech.sources if name != source_name]
+    shifts   = []
+    for time in freeze_times:
+        mech.apply(time_s = time, time_series = motion, disabled_sources = disabled)
+        shifts.append(line[quad_names[near]].shift_y)
+    frozen_y[source_name] = np.array(shifts)
+
+# Leave the line in the combined state at the requested inspection time.
+mech.apply(time_s = INSPECT_TIME_S, time_series = motion)
+
+################################################################################
+# Plot time-dependent inputs and frozen alignments
+################################################################################
+
+########################################
+# Evaluate each input and compare to the actual installed values
+########################################
+fig, axes = plt.subplots(1, 2, figsize = (10, 4.3), sharey = True)
+plot_times = np.linspace(0., .5, 500)
+for ax, name, source, title in [
+    (axes[0], 'spectrum', spectrum, 'Analytical spectrum: two frequencies'),
+    (axes[1], 'samples', sampled, 'Linear interpolation of supplied samples'),
+]:
+    continuous = source.evaluate(time_s = plot_times, positions_m = positions[near:near+1])
+    ax.plot(plot_times, continuous[:, 0] * 1e9, '--', color = '.4',
+            label = 'Source evaluation')
+    ax.step(freeze_times, frozen_y[name] * 1e9, where = 'post', color = 'tab:blue',
+            label = f'Installed alignment, updated every {FREEZE_STEP_S*1e3:g} ms')
+    ax.plot(freeze_times, frozen_y[name] * 1e9, 'o', color = 'tab:blue', ms = 3)
+    ax.set(xlabel = 'Physical time [s]', title = title, xlim = (0., .5))
+
+axes[0].set_ylabel('Vertical displacement [nm]')
+axes[1].plot(SAMPLED_TIME_S[:-1], np.array(SAMPLED_Y_M[:-1]) * 1e9,
+             's', mfc = 'none', mec = 'k', ms = 7, label = 'Supplied samples')
+handles, labels = axes[1].get_legend_handles_labels()
+fig.legend(handles, labels, loc = 'lower center', ncol = 3, frameon = False, fontsize = 9)
+fig.tight_layout(rect = (0., .095, 1., 1.))
+
+################################################################################
+# Plot the stochastic ground motion and its regional excess
+################################################################################
+
+########################################
+# Compare the spectra and the regional transfer function
+########################################
+fig, axes = plt.subplots(2, 2, figsize = (10.5, 7.))
+ax = axes[0, 0]
+ax.loglog(PSD_F_HZ, PSD_M2_HZ * 1e18, label = 'Background')
+ax.loglog(PSD_F_HZ, (PSD_M2_HZ + excess_psd) * 1e18, label = 'At regional centre')
+ax.axvline(REGION_RESONANCE_HZ, ls = ':', color = '.5')
+ax.set(
+    xlabel = 'Frequency [Hz]',
+    ylabel = 'Displacement PSD [nm²/Hz]',
+    title  = 'Displacement spectra supplied to mechanics',
+)
+ax.legend(fontsize = 9)
+
+ax = axes[0, 1]
+ax.loglog(PSD_F_HZ, region_gain, color = 'tab:orange')
+ax.axvline(REGION_RESONANCE_HZ, ls = ':', color = '.5')
+ax.set(
+    xlabel = 'Frequency [Hz]',
+    ylabel = 'Displacement gain |H| [m/m]',
+    title  = f'Local response: {REGION_RESONANCE_HZ:g} Hz resonance',
+)
+
+########################################
+# Compare the spatial correlation and RMS of the realized motion
+########################################
+ax = axes[1, 0]
+distances    = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis = 2)
+correlations = np.corrcoef(background_y, rowvar = False)
+row, col     = np.triu_indices(len(targets), k = 1)
+distance     = np.linspace(0., distances.max(), 300)
+ax.plot(distance, np.exp(-distance / CORRELATION_M), '--', color = '.35',
+        label = 'Ensemble target')
+ax.scatter(distances[row, col], correlations[row, col], s = 20, alpha = .65,
+           label = 'Finite record')
+ax.set(
+    xlabel = 'Separation [m]',
+    ylabel = 'Correlation',
+    title  = f'Background: correlation length {CORRELATION_M:g} m',
+)
+ax.legend(fontsize = 9)
+
+ax = axes[1, 1]
+centre_z = positions[near, 2]
+ax.axvspan(centre_z - REGION_WIDTH_M, centre_z + REGION_WIDTH_M,
+           color = 'tab:orange', alpha = .12)
+ax.axvline(centre_z, ls = ':', color = 'tab:orange')
+ax.plot(positions[:, 2], background_rms, 'o-', label = 'Background')
+ax.plot(positions[:, 2], ground_rms, 's-', color = 'tab:orange', label = 'With excess')
+ax.set(
+    xlabel = 'World Z [m]',
+    ylabel = 'Vertical RMS [nm]',
+    title  = f'Local excess: Gaussian width {REGION_WIDTH_M:g} m',
+)
+ax.legend(fontsize = 9)
 fig.tight_layout()
 
+################################################################################
+# Plot joint-coordinate motion from a matrix PSD
+################################################################################
+
 ########################################
-# Inspect the prescribed spectrum and the finite spatial correlations
+# Compare coherent motion in time and in the transverse plane
 ########################################
-fig, axes = plt.subplots(1, 2, figsize = (8, 3.5))
-axes[0].plot(PSD_F_HZ, np.array(PSD_M2_HZ)*1e18, 'o-')
-axes[0].set(xlabel = 'Frequency [Hz]', ylabel = 'PSD [nm²/Hz]', title = 'Background input spectrum')
-distance = np.linalg.norm(positions - positions[0], axis = 1)
-correlation = np.corrcoef(background_y, rowvar = False)[0]
-axes[1].plot(distance, np.exp(-distance/CORRELATION_M), '--', color = '0.35', label = 'Ensemble target')
-axes[1].plot(distance, correlation, 'o', label = 'Finite record')
-axes[1].set(xlabel = 'Distance from first support [m]', ylabel = 'Correlation',
-            title = f'Correlation length {CORRELATION_M:g} m')
-axes[1].legend(fontsize = 9)
+fig, axes = plt.subplots(1, 2, figsize = (10., 4.))
+xy = values['joint'][:, 0, :2] * 1e9
+mask = times <= .5
+axes[0].plot(times[mask], xy[mask, 0], label = 'X')
+axes[0].plot(times[mask], xy[mask, 1], label = 'Y')
+axes[0].set(xlabel = 'Time [s]', ylabel = 'Displacement [nm]',
+            title = f'Joint motion at {targets[near]}')
+axes[0].legend()
+axes[1].plot(xy[mask, 0], xy[mask, 1], color = 'tab:purple')
+axes[1].plot(*xy[0], 'o', color = 'tab:purple', label = 'Start')
+axes[1].set(xlabel = 'X [nm]', ylabel = 'Y [nm]', aspect = 'equal',
+            title = 'Magnetic-axis trajectory')
+axes[1].legend()
+fig.suptitle(f'{JOINT_CENTRE_HZ:g} Hz joint PSD: X/Y amplitude ratio {JOINT_X_Y_GAIN:g}, phase lead 90°')
+fig.tight_layout()
+
+################################################################################
+# Plot a travelling plane wave in the surveyed geometry
+################################################################################
+
+########################################
+# Evaluate the spatial field at two physical times
+########################################
+z    = np.linspace(positions[0, 2] - 1., positions[-1, 2] + 1., 400)
+x    = np.linspace(-4., 4., 160)
+Z, X = np.meshgrid(z, x)
+surface_positions = np.column_stack((X.ravel(), np.zeros(X.size), Z.ravel()))
+wave_times        = np.array([0., WAVE_SNAPSHOT_S])
+wave_field        = plane_wave.evaluate(time_s = wave_times, positions_m = surface_positions)
+peak_nm           = AMPLITUDE_M * 1e9
+
+########################################
+# Compare the phase fronts and the fixed support locations
+########################################
+fig  = plt.figure(figsize = (12., 6.))
+grid = fig.add_gridspec(2, 3, width_ratios = [1.5, 1., .035])
+support_y = plane_wave.evaluate(time_s = wave_times, positions_m = positions)[..., 1] * 1e9
+for index, time in enumerate(wave_times):
+    ax = fig.add_subplot(grid[index, 0])
+    wave_y = wave_field[index, :, 1].reshape(Z.shape) * 1e9
+    contours = ax.contourf(Z, X, wave_y,
+                          levels = np.linspace(-peak_nm, peak_nm, 21), cmap = 'RdBu_r')
+    for X_body, _, Z_body in positions:
+        ax.add_patch(Rectangle(
+            (Z_body - SUPPORT_LENGTH_M / 2, X_body - SUPPORT_WIDTH_M / 2),
+            SUPPORT_LENGTH_M, SUPPORT_WIDTH_M,
+            facecolor = 'white', edgecolor = 'black', lw = 1.8, alpha = .85,
+        ))
+    ax.set(ylabel = 'World X [m]', title = f'Top view — t = {time:g} s',
+           xlim = (z[0], z[-1]), ylim = (x[0], x[-1]), aspect = 'equal')
+    if index == 1:
+        arrow_start = np.array([positions[-3, 2], -3.])
+        arrow_delta = WAVE_SPEED_M_S * WAVE_SNAPSHOT_S * np.array(plane_wave.direction)[[2, 0]]
+        ax.annotate('', xy = arrow_start + arrow_delta, xytext = arrow_start,
+                    arrowprops = dict(arrowstyle = '->', color = 'k', lw = 2))
+        ax.set_xlabel('World Z [m]')
+
+    ax = fig.add_subplot(grid[index, 1])
+    ax.axhline(0., ls = '--', color = '.5')
+    for station, height in zip(positions[:, 2], support_y[index]):
+        ax.plot([station, station], [0., height], color = '.4', lw = 1.)
+        ax.add_patch(Rectangle((station - SUPPORT_LENGTH_M/2, height - 4.),
+                               SUPPORT_LENGTH_M, 8., facecolor = 'tab:blue', edgecolor = 'k'))
+    ax.set(ylabel = 'Displacement Y [nm]', title = f'Side view — t = {time:g} s',
+           xlim = (z[0], z[-1]), ylim = (-1.3*peak_nm, 1.3*peak_nm))
+    if index == 1:
+        ax.set_xlabel('World Z [m]')
+cax = fig.add_subplot(grid[:, 2])
+fig.colorbar(contours, cax = cax, label = 'Vertical displacement [nm]')
+fig.suptitle(f'Plane wave — {FREQUENCY_HZ:g} Hz, {WAVE_SPEED_M_S:g} m/s (side-view boxes schematic)')
+fig.tight_layout()
+
+################################################################################
+# Plot a local excitation in the surveyed geometry
+################################################################################
+
+########################################
+# Show the pump position, attenuation and propagation delay
+########################################
+fig  = plt.figure(figsize = (10.5, 6.))
+grid = fig.add_gridspec(2, 2, height_ratios = [1.4, 1.], width_ratios = [1., .035])
+ax   = fig.add_subplot(grid[0, 0])
+pump_position = pump.nominal_frame.XYZ
+pump_distance = np.linalg.norm(positions - pump_position, axis = 1)
+distance_map = np.sqrt((Z - pump_position[2])**2 + (X - pump_position[0])**2
+                       + pump_position[1]**2)
+gain_map  = np.exp(-distance_map / PUMP_DECAY_M)
+delay_map = distance_map / WAVE_SPEED_M_S * 1e3
+contours  = ax.contourf(Z, X, gain_map, levels = np.linspace(0., 1., 11), cmap = 'Blues')
+lag_lines = ax.contour(Z, X, delay_map, levels = [50., 100., 200.], colors = '.4',
+                       linestyles = 'dashed', linewidths = .8)
+ax.clabel(lag_lines, fmt = '%g ms', fontsize = 8)
+for index, (X_body, _, Z_body) in enumerate(positions):
+    ax.add_patch(Rectangle(
+        (Z_body - SUPPORT_LENGTH_M / 2, X_body - SUPPORT_WIDTH_M / 2),
+        SUPPORT_LENGTH_M, SUPPORT_WIDTH_M,
+        facecolor = 'white', edgecolor = '.25', zorder = 3,
+    ))
+    ax.text(Z_body, X_body - SUPPORT_WIDTH_M / 2 - .3, targets[index],
+            ha = 'center', va = 'top', fontsize = 8)
+ax.plot(pump_position[2], pump_position[0], '*', color = 'tab:orange', mec = '.2',
+        ms = 13, zorder = 5)
+ax.annotate(
+    'Pump',
+    xy         = (pump_position[2], pump_position[0]),
+    xytext     = (pump_position[2] - 1.6, pump_position[0] + 2.1),
+    arrowprops = dict(arrowstyle = '->', color = '.15'),
+    ha         = 'center',
+)
+ax.set(
+    xlabel = 'World Z [m]',
+    ylabel = 'World X [m]',
+    title  = f'Point excitation: gain exp(−r/{PUMP_DECAY_M:g} m), delay r/({WAVE_SPEED_M_S:g} m/s)',
+    xlim   = (z[0], z[-1]),
+    ylim   = (x[0], x[-1]),
+    aspect = 'equal',
+)
+cax = fig.add_subplot(grid[0, 1])
+fig.colorbar(contours, cax = cax, label = 'Displacement gain [m/m]')
+
+########################################
+# Compare the propagated waveform at two actual supports
+########################################
+ax = fig.add_subplot(grid[1, 0])
+pump_mask = times <= 2 / PUMP_FREQUENCY_HZ
+input_y   = pump_waveform.evaluate(time_s = times[pump_mask], positions_m = pump_position[None, :])
+ax.plot(times[pump_mask] * 1e3, input_y[:, 0] * 1e9, '--', color = '.5', label = 'At pump')
+for index in (near, adjacent):
+    delay_ms = 1e3 * pump_distance[index] / WAVE_SPEED_M_S
+    gain     = np.exp(-pump_distance[index] / PUMP_DECAY_M)
+    ax.plot(times[pump_mask] * 1e3, pump_y[pump_mask, index] * 1e9,
+            label = f'{targets[index]}: gain {gain:.2f}, delay {delay_ms:.1f} ms')
+ax.set(
+    xlabel = 'Physical time [ms]',
+    ylabel = 'Vertical motion [nm]',
+    title  = 'Same pump waveform at two support centres',
+)
+ax.legend(ncol = 3, loc = 'upper center', bbox_to_anchor = (.5, -.22),
+          fontsize = 9, frameon = False)
 fig.tight_layout()
 plt.show()

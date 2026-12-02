@@ -39,6 +39,7 @@ def test_mixed_native_kernel_reduces_interleaved_rows_in_declared_order(test_con
         source_data=upload(data.ravel()),
         sample_values=upload(samples.ravel()),
         time_s=0.2,
+        time_s_error=0.,
         dynamic_local=output,
     )
     actual = test_context.nparray_from_context_array(output).reshape(3, 12)

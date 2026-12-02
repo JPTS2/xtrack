@@ -43,7 +43,8 @@ def compile_kernels(context):
             pointer('values'), pointer('dynamic_local')], n_threads='n'),
         'mechanics_sources': xo.Kernel(args=[xo.Arg(xo.Int64, name='n'),
             pointer('source_starts', xo.Int64), pointer('source_data'),
-            xo.Arg(xo.Float64, name='time_s'), pointer('dynamic_local')], n_threads='n'),
+            xo.Arg(xo.Float64, name='time_s'), xo.Arg(xo.Float64, name='time_s_error'),
+            pointer('dynamic_local')], n_threads='n'),
         'mechanics_body_update': xo.Kernel(args=[xo.Arg(xo.Int64, name='n'),
             pointer('paths_offsets', xo.Int64), pointer('paths', xo.Int64),
             pointer('relations'), pointer('static_local'), pointer('dynamic_local'),
@@ -153,17 +154,21 @@ def test_prepared_analytic_source_order_and_small_rotations(test_context):
         [0, 2e-9, 3., .1, 0., 0., 0., 0.], [2, -4e-9, 7., -.2, 0., 0., 0., 0.],
         [3, .1, 5., .8, 0., 0., 0., 0.], [4, -.2, 1., .6, 0., 0., 0., 0.],
         [5, .3, 9., .1, 0., 0., 0., 0.], [3, 1e-12, 4., .5, 0., 0., 0., 0.]])
+    # Preserve the original test's angular frequencies while the runtime now
+    # stores frequencies in Hz for compensated phase reduction.
+    rows[:, 2] /= 2*np.pi
     starts = np.array([0, 3, 6, 7, 7], dtype='i8')
     times = (-.1, 0., 3.)
     for time_s in times:
         output = test_context.zeros(4*12, dtype=np.float64)
         test_context.kernels.mechanics_sources(n=4, source_starts=to_context(starts),
-            source_data=to_context(rows.ravel()), time_s=time_s, dynamic_local=output)
+            source_data=to_context(rows.ravel()), time_s=time_s, time_s_error=0.,
+            dynamic_local=output)
         expected = np.zeros((4, 12))
         for body in range(4):
-            for component, amplitude, omega, phase, delay, px, py, pz in rows[starts[body]:starts[body+1]]:
+            for component, amplitude, frequency, phase, delay, px, py, pz in rows[starts[body]:starts[body+1]]:
                 component = int(component)
-                value = amplitude*np.sin(omega*(time_s-delay)+phase)
+                value = amplitude*np.sin(2*np.pi*frequency*(time_s-delay)+phase)
                 if component == -1:
                     expected[body, :3] += value*np.array([px, py, pz])
                 elif component < 3:

@@ -41,6 +41,31 @@ def test_table_selection_preserves_context_and_individual_element_poses():
                                    actual.get_frame(name, which='elem_start').matrix, atol=2e-14)
 
 
+def test_attachment_table_joins_native_prototypes_and_physical_parent():
+    """Element family and physical ownership remain independent information."""
+    env = xt.Environment()
+    env.new('arc.qf', xt.Quadrupole, length=.4)
+    env.new('qf', 'arc.qf')
+    env.new('q1', 'qf')
+    env.new('b1', xt.Bend, length=1.)
+    line = env.new_line(name='line', components=['q1', 'b1'])
+    view = line.mechanics
+    env.mechanics.new_girder('girder', anchor=xt.Frame())
+    view.new_body('assembly', kind='assembly', parent='girder',
+                  elements=['q1', 'b1'])
+
+    for model_env in (env, env.copy(with_progress=False)):
+        model_line = model_env['line']
+        table = model_line.mechanics.get_table()
+        native = model_line.get_table().rows[list(table.name)]
+        for column in ('element_type', 'prototype', 'base_prototype', 'length'):
+            np.testing.assert_array_equal(table[column], native[column])
+        assert table['base_prototype', 'q1'] == 'arc.qf'
+        assert list(table.body) == ['assembly', 'assembly']
+        assert list(table.body_kind) == ['assembly', 'assembly']
+        assert list(table.body_parent) == ['girder', 'girder']
+
+
 def test_selected_history_has_inherited_lever_arm_and_finite_relative_rotations():
     env, line = model()
     times = np.linspace(0, .5, 31)

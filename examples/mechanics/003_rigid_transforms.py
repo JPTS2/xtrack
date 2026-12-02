@@ -20,23 +20,23 @@ import xtrack as xt
 ########################################
 # Illustrative physical assembly
 ########################################
-QUAD_LENGTH_M   = .5
-GAP_M           = .5
-MAGNET_HEIGHT_M = .4
-MAGNET_WIDTH_M  = .28
-GIRDER_HEIGHT_M = .25
-GIRDER_WIDTH_M  = .36
-STAND_HEIGHT_M  = .5
-STAND_WIDTH_M   = .25
-MOUNT_HEIGHT_M  = .08
+QUAD_LENGTH_M    = .5
+GAP_M            = .5
+MAGNET_HEIGHT_M  = .4
+MAGNET_WIDTH_M   = .28
+GIRDER_HEIGHT_M  = .25
+GIRDER_WIDTH_M   = .36
+STAND_HEIGHT_M   = .5
+STAND_WIDTH_M    = .25
+MOUNT_HEIGHT_M   = .08
 
 ########################################
 # Frozen translations and rotations
 ########################################
-SHIFT_M   = 50e-9
-PITCH_RAD = 200e-9
-YAW_RAD   = 300e-9
-ROLL_RAD  = 400e-9
+SHIFT_M          = 50e-9
+PITCH_RAD        = 200e-9
+YAW_RAD          = 300e-9
+ROLL_RAD         = 400e-9
 
 ########################################
 # Display magnification (not used in tracking)
@@ -64,6 +64,9 @@ line = env.new_line(
 line.set_particle_ref('proton', p0c = 7e12)
 line.build_tracker()
 
+########################################
+# Survey the nominal mechanical placement
+########################################
 design     = line.survey(include_element_frames = True).rows['q.*']
 centres_s  = .5 * (design.Z_elem_start + design.Z_elem_end)
 length_m   = design.Z_elem_end[-1] - design.Z_elem_start[0]
@@ -77,27 +80,29 @@ mech      = env.mechanics
 line_mech = line.mechanics
 line_mech.adopt_reference()
 
-# Locate the floor-level support origin from the nominal span of both magnets.
-# The elements will be attached to their individual child bodies below.
+# The stand is centred below the gap, at the floor-level rotation anchor.
+# Its location is not an element attachment.
 support = line_mech.new_girder(
     'support',
-    elements      = ['q1', 'q2'],
-    anchor        = 'center',
+    at            = 'gap@center',
     anchor_offset = (0., -height_m, 0.),
-    attach        = False,
 )
 
-# q1 rotates about its bottom mounting point; q2 rotates about its centre.
+# q1: locate the magnet's bottom mounting point from the existing survey.
+# q2: explicitly locate its rotation centre in the support's local frame.
+# Both methods establish a complete nominal mounting frame.
 magnets = line_mech.new_bodies(
     {
         'magnet.q1': dict(
             elements      = ['q1'],
             parent        = support,
+            at            = 'q1@center',
             anchor_offset = (0., -MAGNET_HEIGHT_M / 2, 0.),
         ),
         'magnet.q2': dict(
             elements = ['q2'],
             parent   = support,
+            mount    = (0., height_m, (GAP_M + QUAD_LENGTH_M) / 2),
         ),
     },
     kind = 'magnet',

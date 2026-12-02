@@ -16,7 +16,7 @@ and leaves the Xsuite objects available for inspection after `%run`.
 | [002_installation_errors.py](002_installation_errors.py) | Convert supplied world survey poses and generate independent girder/magnet installation cases; retain the adopted design |
 | [003_rigid_transforms.py](003_rigid_transforms.py) | Specify physical mounts, all six rigid coordinates, and rotations about the support base, magnet mount and magnetic axis |
 | [004_shared_supports.py](004_shared_supports.py) | Use one support in opposite beam directions with independent revolution clocks |
-| [005_motion_sources.py](005_motion_sources.py) | Supply sampled histories, harmonics, a plane wave, correlated PSDs, a noisy region and a localized source |
+| [005_motion_sources.py](005_motion_sources.py) | Define time series, deterministic spectra and scalar/joint PSDs; compare a travelling plane wave, regional excess and point excitation |
 | [006_mechanical_responses.py](006_mechanical_responses.py) | Fit floor contacts, apply loaded transfer functions, and bind differential magnet and pickup motion |
 | [007_flexible_supports.py](007_flexible_supports.py) | Use prescribed asymmetric bending and torsion of a cantilever carrying two rigid magnets |
 | [008_tracked_bpm_centroids.py](008_tracked_bpm_centroids.py) | Acquire weighted centroids at several BPMs on every turn, with moving pickup references and different launch phases |
@@ -48,9 +48,18 @@ only the diagrams. First use may compile kernels in a source installation.
   `element@anchor`. The centre is a chord midpoint with the entrance axes.
   Specify a world `Frame` or parent-local `mount` for arbitrary pivots.
   `anchor_offset` translates/orients the resolved nominal anchor locally;
-  it can be shared by a batch and overridden per body. With `attach=False`,
-  `new_girders()` uses the element span to locate the parent support without
-  claiming the elements, so independent child bodies can be assigned next.
+  it can be shared by a batch and overridden per body. As for aperture pipes,
+  `at='element@anchor'` locates a body using a line survey reference
+  without attaching the element. Only an explicit `elements` list or
+  `line.mechanics.attach()` / `attach_bodies()` binds tracking maps.
+  Explicit world anchors and parent-local mounts can be constructed in
+  bulk before a line even exists. `new_girders()` / `new_bodies()` accept
+  native definition tables with a `name` column and construction options.
+  Scalar `anchor_offset_x/y/s` columns [m] can replace the vector offset.
+  Element and body namespaces are separate: names may match, but attachment
+  always requires an explicit mapping, `elements`, or a table with element
+  `name` and `body` columns. Keep engineering
+  catalogue dimensions separate from required kinematic inputs.
 - Body-local coordinates are `(x, y, s, pitch, yaw, roll)` in metres and
   survey radians, with rotation `Ry(yaw) Rx(-pitch) Rz(roll)`. A child always
   inherits its parent's motion. A source on a mounted child supplies relative
@@ -77,6 +86,14 @@ only the diagrams. First use may compile kernels in a source installation.
 - Computed records are bounded. Built-in continuous sources evaluate at the
   requested time; measured inputs retain their interpolation, and FFT spectra
   retain their prepared realization. Finite records do not extrapolate.
+- `TimeSeries`, `Spectrum` and `PSD` are the primitive motion inputs.
+  `Harmonic`, `PlaneWave` and `PointSource` are convenience helpers. PSD density
+  can be scalar or a joint 6×6 matrix at each frequency in the canonical rigid
+  coordinate order. Use explicit linear or log-log density interpolation;
+  spatial correlation, regional amplitude, and propagation delay are separate.
+  `replace_source()` and `remove_source()` require automatic updates to be
+  frozen first; they invalidate prepared records and leave the installed pose
+  held until it is explicitly applied again or restored.
 - The supplied response and modal examples are kinematic or conditional linear
   models, not a structural stiffness/eigenmode solver. Specify port frames,
   reaction-loading assumptions and units when supplying external responses.
