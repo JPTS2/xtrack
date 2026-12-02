@@ -4,6 +4,7 @@
 # ######################################### #
 """Static installation errors, independent of dynamic source seeds."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 
@@ -15,7 +16,7 @@ from .motion import COORDINATES, frozen_array
 
 @dataclass
 class RigidOffset:
-    """Static parent-local displacement and survey angles [m, rad]."""
+    """Static displacement and survey angles in the carried body frame [m, rad]."""
 
     shift_x: float = 0.0
     shift_y: float = 0.0
@@ -55,7 +56,12 @@ class InstallationErrors:
         object.__setattr__(self, 'values', values)
 
     def apply(self, manager):
-        """Set the installation layer only; call manager.apply for tracking fields."""
+        """Replace all six installation coordinates of the named bodies.
+
+        Unnamed bodies, deliberate alignment and dynamic sources are unchanged.
+        Coordinates refer to each body's existing anchor and carried frame.
+        Call manager.apply to update the tracking fields.
+        """
         if not set(self.names).issubset(manager.bodies):
             raise ValueError('Installation case contains unknown bodies')
         from .model import _check_transverse_values
@@ -69,13 +75,53 @@ class InstallationErrors:
     def corrected(self, correction):
         """Return a new static case without changing the as-installed record.
 
-        correction is (bodies,6) in the same local small-error coordinates. This
-        operation represents alignment trims, not arbitrary finite SE(3) addition.
+        correction is (bodies,6) or a named sparse column table in the same
+        local small-error coordinates. This represents alignment trims,
+        not arbitrary finite SE(3) addition.
         """
+        if isinstance(correction, (Table, Mapping)):
+            return self._updated(correction, additive=True)
         correction = frozen_array(correction)
         if correction.shape != self.values.shape:
             raise ValueError('Correction must match installation body coordinates')
         return InstallationErrors(self.names, self.values + correction, self.seed)
+
+    def patched(self, patch):
+        """Return a case with only the supplied named coordinates replaced.
+
+        Accept a Table or column dictionary with name and any subset of the
+        six installation fields. Unspecified rows/coordinates are unchanged.
+        """
+        return self._updated(patch, additive=False)
+
+    def _updated(self, patch, *, additive):
+        if not isinstance(patch, (Table, Mapping)):
+            raise TypeError('Supply a patch Table or a dictionary of columns')
+        columns = set(patch._col_names if isinstance(patch, Table) else patch)
+        fields = columns.intersection(COORDINATES)
+        if 'name' not in columns or not fields or columns - {'name', *COORDINATES}:
+            raise ValueError('Patch requires name and named installation coordinate columns')
+        names = np.asarray(patch['name'], dtype=object)
+        if names.ndim != 1 or not len(names) or any(
+            not isinstance(name, str) for name in names
+        ):
+            raise ValueError('Patch requires nonempty body names')
+        rows = {name: index for index, name in enumerate(self.names)}
+        if len(set(names)) != len(names) or not set(names).issubset(rows):
+            raise ValueError('Patch requires unique names already in the case')
+        indices = [rows[name] for name in names]
+        values = self.values.copy()
+        for index, field in enumerate(COORDINATES):
+            if field not in fields:
+                continue
+            data = frozen_array(patch[field])
+            if data.shape != (len(names),):
+                raise ValueError('Patch columns must match the named body rows')
+            if additive:
+                values[indices, index] += data
+            else:
+                values[indices, index] = data
+        return InstallationErrors(self.names, values, self.seed)
 
     def get_table(self):
         return Table(
@@ -87,6 +133,157 @@ class InstallationErrors:
                 },
             )
         )
+
+
+def _measurement_frames(manager, names, survey_at):
+    """Resolve local fiducial frames, including single-line reference shortcuts."""
+    from ..survey import Frame
+    from ..general import parse_anchor_spec
+    from .model import _frame, _span_anchor
+
+    if isinstance(survey_at, Mapping):
+        if not set(survey_at).issubset(names):
+            raise ValueError('Measurement frames must refer to selected survey bodies')
+        points = {name: survey_at.get(name) for name in names}
+    else:
+        points = dict.fromkeys(names, survey_at)
+    shortcuts = {
+        name for name, point in points.items()
+        if isinstance(point, str) and point != 'anchor'
+    }
+    spans = {name: [] for name in shortcuts}
+    if shortcuts:
+        for view in manager._line_views.values():
+            if not view._attachments:
+                continue
+            groups = {}
+            for element in view._element_names:
+                attachment = view._attachments.get(element)
+                if attachment is not None and attachment['body'] in shortcuts:
+                    groups.setdefault(attachment['body'], []).append(attachment)
+            if groups:
+                view._check(allow_built_aperture=True)
+            for name, group in groups.items():
+                spans[name].append(group)
+    result = {}
+    identity = Frame()
+    for name, point in points.items():
+        if point is None or (isinstance(point, str) and point == 'anchor'):
+            result[name] = identity
+        elif isinstance(point, str):
+            candidates = spans[name]
+            if '@' in point:
+                element, _ = parse_anchor_spec(point)
+                candidates = [
+                    group for group in candidates
+                    if any(a['element'] == element for a in group)
+                ]
+            if len(candidates) != 1:
+                raise ValueError(
+                    f'{name}: measurement anchor needs one attached line span; '
+                    'supply an explicit body-local measurement Frame'
+                )
+            world = _span_anchor(candidates[0], point)
+            nominal = manager[name].nominal_frame
+            result[name] = Frame.from_survey(
+                nominal.E_matrix.T @ (world.XYZ - nominal.XYZ),
+                nominal.E_matrix.T @ world.E_matrix,
+            )
+        else:
+            result[name] = _frame(point)
+    return result
+
+
+def installation_errors_from_survey(manager, survey, *, survey_at=None):
+    """Convert measured world body origins (and optional poses) to a static case.
+
+    Columns: name, X, Y, Z [m], optionally all of phi, theta, psi [survey rad].
+    Names identify physical bodies. By default rows describe their anchors.
+    survey_at selects the measurement frame, either an explicit body-local
+    Frame/XYZ, a nominal attached start/center/centre/end or element@anchor,
+    or a mapping of body names to such specifications. A shortcut requires
+    a unique attached line span; it does not infer physical envelope dimensions.
+    Missing angles retain the orientation of the carried mount. Selected
+    parents use their supplied poses; unselected ancestors retain their
+    current static placement. Dynamic sources never enter the conversion.
+    Angles, if present, must describe measured orientations, not nominal
+    survey orientations. Returned local offsets inherit later parent changes.
+    """
+    from .local_deformations import compose, inherit, rotation_increment, static_local
+    from .model import _reference_values, _check_transverse_values
+    from .motion import angles_from_matrix
+
+    if not isinstance(survey, (Table, Mapping)):
+        raise TypeError('Supply a survey Table or a dictionary of columns')
+    position_columns = ('X', 'Y', 'Z')
+    angle_columns = ('phi', 'theta', 'psi')
+    if not all(column in survey for column in ('name', *position_columns)):
+        raise ValueError('Survey requires name, X, Y, Z columns')
+    has_angles = [column in survey for column in angle_columns]
+    if any(has_angles) and not all(has_angles):
+        raise ValueError('Supply all three survey angles phi, theta, psi or none')
+    names = np.asarray(survey['name'], dtype=object)
+    if names.ndim != 1 or not len(names) or any(
+        not isinstance(name, str) for name in names
+    ):
+        raise ValueError('Survey names must identify a nonempty set of bodies')
+    names = tuple(names)
+    needed = manager._body_closure(names)
+
+    def columns(fields):
+        values = [frozen_array(survey[field]) for field in fields]
+        if any(value.shape != (len(names),) for value in values):
+            raise ValueError('Survey columns must match the named body rows')
+        return np.column_stack(values)
+
+    positions = columns(position_columns)
+    angles = columns(angle_columns) if all(has_angles) else None
+    measurement_frames = _measurement_frames(manager, names, survey_at)
+    rows = {name: index for index, name in enumerate(names)}
+    values = np.zeros((len(names), 6))
+    deformations = {}
+    # Bodies are defined parent-first, independently of input survey row order.
+    for name, body in manager.bodies.items():
+        if name not in needed:
+            continue
+        reference = static_local(_reference_values(body), np.zeros(6))
+        if body.parent is None:
+            carried = reference
+        else:
+            parent = manager[body.parent]
+            carried = compose(
+                inherit(deformations[parent.name], parent._nominal, body._nominal),
+                reference,
+            )
+
+        if name in rows:
+            row = rows[name]
+            nominal = body._nominal
+            basis = nominal[:3, :3]
+            axes = basis @ (np.eye(3) + carried[1])
+            measurement = measurement_frames[name]
+            target_axes = axes
+            if angles is not None:
+                measured = np.eye(3) + rotation_increment(*angles[row])
+                target_axes = measured @ measurement.E_matrix.T
+                values[row, 3:] = angles_from_matrix(axes.T @ target_axes)
+            # Take the world position difference once, then use local increments.
+            values[row, :3] = axes.T @ (
+                (positions[row] - nominal[:3, 3])
+                - target_axes @ measurement.XYZ
+                - basis @ carried[0]
+            )
+            _check_transverse_values(body, values[row])
+            installation = values[row]
+        else:
+            installation = body.installation.values()
+            _check_transverse_values(body, installation)
+        deformations[name] = compose(
+            carried,
+            (installation[:3], rotation_increment(*installation[3:])),
+        )
+
+    return InstallationErrors(names, values)
 
 
 def generate_installation_errors(

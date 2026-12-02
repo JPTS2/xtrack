@@ -204,3 +204,78 @@ def test_invalid_existing_body_batch_is_atomic(assignments):
         line.mechanics.attach_bodies(assignments)
     assert not line.mechanics._attachments
     assert env.mechanics._revision == revision
+
+
+def test_bulk_reference_spans_and_common_local_anchor_offset(monkeypatch):
+    """Create support spans first, then independent child magnets in one survey."""
+    env, line = make_line()
+    reference = xt.Frame.from_survey_angles(X=3., Y=1., Z=8., theta=.2, psi=.08)
+    line.mechanics.set_reference_frame(reference)
+    nominal = line.survey(include_element_frames=True)
+    calls = []
+    survey = line.survey
+
+    def counted_survey(*args, **kwargs):
+        calls.append(None)
+        return survey(*args, **kwargs)
+
+    monkeypatch.setattr(line, 'survey', counted_survey)
+    girders = line.mechanics.new_girders(
+        {'g1': ['q1', 'd'], 'g2': ['q2']},
+        anchor_offset=(0., -1., 0.), attach=False, support_class='stand')
+    assert len(calls) == 1
+    assert not line.mechanics._attachments
+    # Reference spans can include a drift without claiming its alignment.
+    expected = reference @ nominal.get_frame('q1', which='ref_start')
+    expected.XYZ[:] = .5 * (
+        (reference @ nominal.get_frame('q1', which='ref_start')).XYZ
+        + (reference @ nominal.get_frame('d', which='ref_end')).XYZ)
+    expected.translate_y(-1.)
+    np.testing.assert_allclose(girders['g1'].nominal_frame.matrix,
+                               expected.matrix, atol=2e-14, rtol=0)
+
+    magnets = line.mechanics.new_bodies({
+        'm1': dict(elements=['q1'], parent=girders['g1']),
+        'm2': dict(elements=['q2'], parent=girders['g2'],
+                   anchor_offset=(.03, -.3, .01)),
+    }, kind='magnet', anchor_offset=(0., -.2, 0.), support_class='quad')
+    assert len(calls) == 2
+    assert list(line.mechanics._attachments) == ['q1', 'q2']
+    for name, quad, offset in [
+            ('m1', 'q1', [0., -.2, 0.]), ('m2', 'q2', [.03, -.3, .01])]:
+        expected = reference @ nominal.get_frame(quad, which='ref_start')
+        expected.translate_s(.2)
+        expected.transform(displacement=offset)
+        np.testing.assert_allclose(magnets[name].nominal_frame.matrix,
+                                   expected.matrix, atol=2e-14, rtol=0)
+
+    girders['g1'].installation.shift_y = 2e-6
+    magnets['m1'].installation.shift_y = 3e-6
+    env.mechanics.apply()
+    assert line['q1'].shift_y == pytest.approx(5e-6)
+    assert line['q2'].shift_y == pytest.approx(0.)
+    copied = env.copy(with_progress=False)
+    for name, body in env.mechanics.bodies.items():
+        np.testing.assert_array_equal(
+            copied.mechanics[name].nominal_frame.matrix, body.nominal_frame.matrix)
+
+
+def test_reference_only_span_and_invalid_offset_are_atomic():
+    env, line = make_line()
+    with pytest.raises(ValueError, match='finite XYZ'):
+        line.mechanics.new_girders({
+            'g1': ['q1'], 'g2': dict(elements=['q2'], anchor_offset=(0., np.nan, 0.)),
+        }, attach=False)
+    assert not env.mechanics.bodies
+    assert not line.mechanics._attachments
+
+    stand = line.mechanics.new_girder(
+        'stand', elements=['q1'], anchor='start', anchor_offset=(0., -1., 0.),
+        attach=False)
+    assert not line.mechanics._attachments
+    magnet = env.mechanics.new_body(
+        'magnet', elements=['q1'], line=line, parent=stand,
+        anchor_offset=(0., -.2, 0.))
+    np.testing.assert_allclose(magnet.nominal_frame.XYZ, [0., -.2, .2],
+                               atol=2e-14, rtol=0)
+    assert list(line.mechanics._attachments) == ['q1']

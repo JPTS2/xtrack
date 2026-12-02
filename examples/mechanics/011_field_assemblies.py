@@ -3,18 +3,12 @@
 # Copyright (c) CERN, 2026.                 #
 # ######################################### #
 
-# A longitudinal solenoid field and the multipoles inside it can have parallel
-# but different mechanical axes. Bind the two physical owners once, rather
-# than assigning an independent magnet to each integration segment.
-
 ################################################################################
 # Required packages
 ################################################################################
-
 import matplotlib.pyplot as plt
 import numpy as np
 import xtrack as xt
-from time import perf_counter
 
 ################################################################################
 # User parameters
@@ -40,24 +34,13 @@ AXIS_VIBRATION_M     = 6e-6
 AXIS_VIBRATION_HZ    = 27.
 INSPECT_TIME_S       = .05
 
-########################################
-# Optional execution-cost output
-########################################
-PRINT_TIMINGS       = False
-
 ################################################################################
 # Describe the existing field model
 ################################################################################
 
 ########################################
-# Separate setup, pose application and transport timings
-########################################
-timings = {}
-
-########################################
 # One solenoid profile, with multipoles in its central interval
 ########################################
-started = perf_counter()
 env = xt.Environment()
 names = ['sol.entrance', 'sol.overlap', 'sol.exit']
 profiles = [(0., KS_PER_M), (KS_PER_M, KS_PER_M), (KS_PER_M, 0.)]
@@ -69,16 +52,13 @@ for name, profile in zip(names, profiles):
 line = env.new_line(name = 'line', components = names)
 line.set_particle_ref('positron', p0c = 45.6e9)
 line.build_tracker()
-timings['Field construction and tracker'] = perf_counter() - started
 
 ########################################
 # Track through the design field
 ########################################
 launch = line.build_particles(x = 2e-5, y = 1e-5)
 particles = launch.copy()
-started = perf_counter()
 line.track(particles)
-timings['Design one-pass tracking'] = perf_counter() - started
 design_exit = np.array([particles.x[0], particles.px[0],
                         particles.y[0], particles.py[0]])
 
@@ -90,7 +70,6 @@ design_exit = np.array([particles.x[0], particles.px[0],
 # Adopt the existing chart alignment and relative solenoid centres
 ########################################
 mech = env.mechanics
-started = perf_counter()
 line.mechanics.adopt_reference()
 
 # The chart carries the multipoles and the entire tracking coordinate system.
@@ -101,19 +80,16 @@ chart = line.mechanics.new_girder('multipole_chart', elements = names)
 axis = line.mechanics.new_solenoid_axis('solenoid_axis', elements = names)
 chart.installation.shift_x = CHART_INSTALL_X_M
 axis.installation.shift_x = AXIS_INSTALL_X_M
-timings['Chart and axis binding'] = perf_counter() - started
 
 ########################################
 # Add motion common to both fields, and motion relative to the chart
 ########################################
-started = perf_counter()
 mech.add_source('support_sway', xt.mechanics.Harmonic(
     amplitude = CHART_VIBRATION_M, frequency_hz = CHART_VIBRATION_HZ,
 ), targets = chart.name, component = 'x')
 mech.add_source('axis_motion', xt.mechanics.Harmonic(
     amplitude = AXIS_VIBRATION_M, frequency_hz = AXIS_VIBRATION_HZ,
 ), targets = axis.name, component = 'x')
-timings['Source definition'] = perf_counter() - started
 
 # The relative axis accepts transverse x/y only. For a common finite rigid
 # rotation or longitudinal shift, move the chart body. Independent tilt or
@@ -126,45 +102,33 @@ timings['Source definition'] = perf_counter() - started
 ########################################
 # Apply installation only
 ########################################
-started = perf_counter()
 mech.apply(disabled_sources = tuple(mech.sources))
-timings['Installed pose application'] = perf_counter() - started
 installed_chart = line['sol.overlap'].shift_x
 installed_x0 = line['sol.overlap'].x0
 particles = launch.copy()
-started = perf_counter()
 line.track(particles)
-timings['Installed one-pass tracking'] = perf_counter() - started
 installed_exit = np.array([particles.x[0], particles.px[0],
                            particles.y[0], particles.py[0]])
 
 ########################################
 # Freeze chart vibration with the relative axis held at its installed offset
 ########################################
-started = perf_counter()
 mech.apply(time_s = INSPECT_TIME_S, disabled_sources = 'axis_motion')
-timings['Chart-only pose application'] = perf_counter() - started
 chart_only_shift = line['sol.overlap'].shift_x
 chart_only_x0 = line['sol.overlap'].x0
 particles = launch.copy()
-started = perf_counter()
 line.track(particles)
-timings['Chart-only one-pass tracking'] = perf_counter() - started
 chart_only_exit = np.array([particles.x[0], particles.px[0],
                            particles.y[0], particles.py[0]])
 
 ########################################
 # Freeze both fields at a chosen physical time
 ########################################
-started = perf_counter()
 mech.apply(time_s = INSPECT_TIME_S)
-timings['Dynamic pose application'] = perf_counter() - started
 moving_chart = line['sol.overlap'].shift_x
 moving_x0 = line['sol.overlap'].x0
 particles = launch.copy()
-started = perf_counter()
 line.track(particles)
-timings['Frozen-vibration one-pass tracking'] = perf_counter() - started
 moving_exit = np.array([particles.x[0], particles.px[0],
                         particles.y[0], particles.py[0]])
 
@@ -276,16 +240,8 @@ ax_history.set(xlabel = 'Physical time [s]', ylabel = 'Horizontal position [µm]
 ax_history.grid(alpha = .2)
 
 ################################################################################
-# Display figures and optional execution costs
+# Display figures
 ################################################################################
-
-########################################
-# Print diagnostic costs only when requested
-########################################
-if PRINT_TIMINGS:
-    print('\nSeparate operation costs [ms]\n-----------------------------')
-    for label, elapsed in timings.items():
-        print(f'{label:<38} {elapsed*1e3:9.3f}')
 
 ########################################
 # Display the physical field and axis comparisons
