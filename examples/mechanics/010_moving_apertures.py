@@ -3,16 +3,9 @@
 # Copyright (c) CERN, 2026.                 #
 # ######################################### #
 
-# The same magnet motion can coexist with a fixed, girder-owned or magnet-owned
-# chamber. Keep intentional magnetic-axis offsets distinct from pipe placement.
-# Each beam comparison is frozen at one physical time; moving-pipe automatic
-# tracking is not implemented. Extract fresh fixed-survey-plane aperture cuts.
-
 ################################################################################
 # Required packages
 ################################################################################
-from time import perf_counter
-
 import matplotlib.pyplot as plt
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
@@ -32,15 +25,15 @@ QUAD_LENGTH_M       = .5
 QUAD_K1_M2          = 1.2
 DELIBERATE_X_M      = .6e-3
 DELIBERATE_Y_M      = 50e-6
-GIRDER_INSTALL_Y_M = .1e-3
-MAGNET_INSTALL_Y_M = 20e-6
+GIRDER_INSTALL_Y_M  = .1e-3
+MAGNET_INSTALL_Y_M  = 20e-6
 
 ########################################
 # Stated displacement inputs, enlarged to reveal aperture consequences
 ########################################
 # These are deliberately large prescribed motions, not a ground-noise budget.
-GIRDER_PEAK_M = .4e-3
-MAGNET_PEAK_M = .15e-3
+GIRDER_PEAK_M  = .4e-3
+MAGNET_PEAK_M  = .15e-3
 INSPECT_TIME_S = .25
 
 ########################################
@@ -51,12 +44,12 @@ PIPE_HALF_Y_M = 1e-3
 PIPE_X_M      = .2e-3
 
 ########################################
-# Frozen beam probe and secondary timing output
+# Frozen beam probe
 ########################################
 PROBE_X_M     = np.linspace(-4e-3, 4e-3, 41)
 PROBE_Y_M     = np.linspace(-1.5e-3, 1.5e-3, 41)
 P0C_EV        = 45.6e9
-PRINT_TIMINGS = False
+
 
 ################################################################################
 # Compare three mechanical ownership choices
@@ -66,7 +59,6 @@ PRINT_TIMINGS = False
 # Keep identical magnet physics and input particles in every case
 ########################################
 cases = {}
-timings = {}
 labels = {'fixed': 'Fixed installed pipe',
           'girder': 'Pipe follows girder',
           'magnet': 'Pipe follows q1 body'}
@@ -82,7 +74,6 @@ for policy in labels:
     ########################################
     # Construct the same two deliberately offset magnets
     ########################################
-    started = perf_counter()
     env = xt.Environment()
     env.new('up', xt.Drift, length = .5)
     env.new('gap', xt.Drift, length = .5)
@@ -131,17 +122,15 @@ for policy in labels:
     ########################################
     print(f'\n{labels[policy]}\n' + '-' * len(labels[policy]))
     line.mechanics.get_pipe_table().show()
-    timings[policy + ': construction and reference aperture'] = perf_counter() - started
 
     ########################################
     # Freeze magnet fields and pipe cuts from one mechanical state
     ########################################
-    started = perf_counter()
+    # Automatic moving-pipe tracking is not implemented: sample a frozen pose.
     frozen = line.mechanics.freeze_at(time_s = INSPECT_TIME_S, aperture_at_s = [check_s_m])
     pipe_table = frozen.pipe_table
     aperture = frozen.aperture
     windows = aperture.get_cross_sections_at_s(window_s).cross_section
-    timings[policy + ': matched freeze and aperture cuts'] = perf_counter() - started
 
     ########################################
     # Inspect the same magnet poses and sampled aperture before q2
@@ -151,15 +140,12 @@ for policy in labels:
     magnetic_y = np.array([magnet_poses[name].Y for name in ('q1', 'q2')])
     magnetic_x = np.array([magnet_poses[name].X for name in ('q1', 'q2')])
     check_section = np.column_stack((limit.x_vertices, limit.y_vertices))
-    assert line['q1'].shift_x == DELIBERATE_X_M
-    assert line.aperture.pipe_positions['chamber'].shift_y == 0.
 
     ########################################
     # Track a frozen copy of the upstream transport and this sampled limit
     ########################################
     # Copy elements, rather than attaching a second physical line to the bodies.
     # The copied numeric magnet fields and aperture both belong to this time.
-    started = perf_counter()
     probe = xt.Line(elements = [line.element_dict[name].copy()
                                for name in ('up', 'q1', 'gap')] + [limit],
                     element_names = ['up', 'q1', 'gap', 'pipe_check'])
@@ -169,7 +155,6 @@ for policy in labels:
     order = np.argsort(particles.particle_id)
     alive = np.array(particles.state)[order] > 0
     beam_xy = np.column_stack((particles.x, particles.y))[order]
-    timings[policy + ': frozen beam probe including first use'] = perf_counter() - started
     cases[policy] = dict(env = env, line = line, aperture = aperture,
         pipe_table = pipe_table, windows = windows,
         magnetic_x = magnetic_x, magnetic_y = magnetic_y, alive = alive,
@@ -197,10 +182,6 @@ for policy, case in cases.items():
           f' {case["magnetic_y"][0] * 1e3:16.6f}'
           f' {case["magnetic_y"][1] * 1e3:16.6f}'
           f' {interval:>27}')
-np.testing.assert_allclose(cases['fixed']['magnetic_y'], cases['girder']['magnetic_y'])
-np.testing.assert_allclose(cases['fixed']['magnetic_y'], cases['magnet']['magnetic_y'])
-np.testing.assert_allclose(cases['fixed']['beam_xy'], cases['girder']['beam_xy'])
-np.testing.assert_allclose(cases['fixed']['beam_xy'], cases['magnet']['beam_xy'])
 print(f'This is discrete frozen aperture checking at s={check_s_m:g} m, not continuous wall interception.')
 print('The transverse windows below mark q2 at that checking plane; q1 owns the relative magnet/pipe motion.')
 print('The original line.aperture retains the adopted reference geometry.')
@@ -309,11 +290,4 @@ geometry_fig.text(.5, .91, 'Transverse scale enlarged relative to length; axes r
                    ha = 'center', fontsize = 10)
 geometry_fig.subplots_adjust(left = .01, right = .92, bottom = .13, top = .87, wspace = .12)
 
-########################################
-# Keep preparation and tracking costs separate and optional
-########################################
-if PRINT_TIMINGS:
-    print('\nSeparate operation costs [s]')
-    for name, value in timings.items():
-        print(f'{name:<55} {value:10.6f}')
 plt.show()

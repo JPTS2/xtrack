@@ -18,6 +18,7 @@ import numpy as np
 
 from ..survey import Frame
 from ..table import Table
+from ..general import ANCHOR_NAMES, parse_anchor_spec
 from ..base_element import Replica
 from ..beam_elements.slice_base import _SliceBase
 from .sources import decode_source, encode_source, requires_time_series
@@ -54,7 +55,7 @@ def _frame(value):
             raise ValueError('Anchor coordinates must be real')
         point = np.asarray(value, dtype=float)
         if point.shape != (3,) or not np.all(np.isfinite(point)):
-            raise ValueError('Use an xt.Frame or a finite global XYZ anchor [m]')
+            raise ValueError('Use an xt.Frame or finite XYZ coordinates [m]')
         matrix = np.eye(4)
         matrix[:3, 3] = point
     rotation = matrix[:3, :3]
@@ -66,6 +67,26 @@ def _frame(value):
     ):
         raise ValueError('Frame must be a finite proper rigid transform')
     return Frame(matrix)
+
+
+def _span_anchor(candidates, anchor):
+    """Resolve a nominal attached-element span or named element anchor."""
+    if '@' in anchor:
+        name, anchor = parse_anchor_spec(anchor)
+        candidates = [c for c in candidates if c['element'] == name]
+    if anchor not in ANCHOR_NAMES or not candidates:
+        raise ValueError(
+            'Use start/center/centre/end of an attached span or element@anchor, '
+            'or supply an explicit Frame/XYZ anchor'
+        )
+    if anchor == 'end':
+        return Frame(candidates[-1]['ref_end'])
+    frame = Frame(candidates[0]['ref_start'])
+    if anchor in ('center', 'centre'):
+        frame.XYZ[:] = (
+            candidates[0]['ref_start'][:3, 3] + candidates[-1]['ref_end'][:3, 3]
+        ) / 2
+    return frame
 
 
 def _values(element, fields=_FIELDS):
@@ -490,6 +511,50 @@ class MechanicsManager:
 
         return generate_installation_errors(self, **kwargs)
 
+    def installation_errors_from_survey(self, survey, *, survey_at=None):
+        """Convert a world survey of body measurement frames to a static case.
+
+        Accept a Table or column dictionary containing name, X, Y, Z [m],
+        optionally phi, theta, psi [survey rad]. Without angles, a body
+        keeps its carried mount orientation. Parent placements are resolved
+        before child placements. Unselected ancestors retain their static
+        installation. survey_at defaults to the body anchor; use a local
+        Frame, attached span/element anchor, or dictionary by body name
+        to locate independent measurement frames. No source is sampled
+        or element changed.
+        """
+        from .installation import installation_errors_from_survey
+
+        return installation_errors_from_survey(self, survey, survey_at=survey_at)
+
+    def get_installation_errors(self, *, bodies=None):
+        """Capture an immutable static case of the selected bodies (all by default)."""
+        from .installation import InstallationErrors
+
+        names = (
+            tuple(self.bodies) if bodies is None
+            else ((bodies,) if isinstance(bodies, str) else tuple(bodies))
+        )
+        self._body_closure(names)
+        values = np.array(
+            [self[name].installation.values() for name in names]
+        ).reshape(-1, 6)
+        return InstallationErrors(names, values)
+
+    def reset_installation_errors(self, *, bodies=None):
+        """Zero selected installation offsets; retain design, sources and topology.
+
+        All bodies are selected by default. Call apply to update tracking fields.
+        """
+        from .installation import InstallationErrors
+
+        names = (
+            tuple(self.bodies) if bodies is None
+            else ((bodies,) if isinstance(bodies, str) else tuple(bodies))
+        )
+        self._body_closure(names)
+        InstallationErrors(names, np.zeros((len(names), 6))).apply(self)
+
     def _line(self, line):
         if line is None:
             if len(self.env.lines) != 1:
@@ -506,16 +571,21 @@ class MechanicsManager:
         elements=None,
         line=None,
         anchor='center',
+        anchor_offset=None,
         parent=None,
         mount=None,
+        attach=True,
         feet_local_m=None,
         kind='body',
         support_class='',
     ):
         """Create a named rigid magnet, pickup, equipment or support body.
 
-        mount is a parent-local Frame. anchor is a nominal world Frame/XYZ;
-        specify one placement convention. Attachments retain their surveyed
+        mount is a parent-local Frame. anchor is a nominal world Frame/XYZ
+        or attached span/element anchor. anchor_offset is an optional local
+        Frame or (x, y, s) offset from the resolved anchor. With attach=False,
+        elements only locate the nominal body, leaving them available for
+        child attachments. Attachments retain their surveyed
         positions relative to the body. No force law is inferred from mounting.
         kind is an explicit table-selection label (body, magnet, pickup, ...).
         """
@@ -525,7 +595,9 @@ class MechanicsManager:
             elements=elements,
             line=line,
             anchor=anchor,
+            anchor_offset=anchor_offset,
             parent=parent,
+            attach=attach,
             feet_local_m=feet_local_m,
             kind=kind,
             support_class=support_class,
@@ -535,7 +607,7 @@ class MechanicsManager:
         """Resolve one parent-local mount without changing body definitions."""
         if mount is None:
             return anchor
-        if parent is None or not isinstance(anchor, str) or anchor != 'center':
+        if parent is None or not isinstance(anchor, str) or anchor not in ('center', 'centre'):
             raise ValueError('A mount requires a parent and no explicit world anchor')
         owner = self.bodies.get(parent) if isinstance(parent, str) else parent
         if not isinstance(owner, RigidBody) or self.bodies.get(owner.name) is not owner:
@@ -549,16 +621,21 @@ class MechanicsManager:
         elements=None,
         line=None,
         anchor='center',
+        anchor_offset=None,
         parent=None,
         mount=None,
+        attach=True,
         feet_local_m=None,
         support_class='',
     ):
         """Retrofit elements, or create an explicitly anchored shared body.
 
-        'center' is the chord midpoint of the selected entrance/exit span, with
-        axes from its first nominal entrance frame. A Frame gives full world
+        'start' and 'end' select the first entrance and last exit frames;
+        'center'/'centre' is their chord midpoint with the entrance axes.
+        'element@anchor' selects an attached element. A Frame gives full world
         anchor/orientation; a three-vector gives world position with XYZ axes.
+        anchor_offset specifies a local offset from the selected anchor.
+        With attach=False, elements define the span without being attached.
         A mount gives a parent-local Frame instead of a world anchor. Parent
         names refer to existing bodies. No sublines are required.
         """
@@ -567,21 +644,33 @@ class MechanicsManager:
             elements=elements,
             line=line,
             anchor=anchor,
+            anchor_offset=anchor_offset,
             parent=parent,
             mount=mount,
+            attach=attach,
             feet_local_m=feet_local_m,
             kind='girder',
             support_class=support_class,
         )
 
-    def new_girders(self, assignments, *, line=None, support_class=''):
+    def new_girders(
+        self, assignments, *, line=None, support_class='', anchor='center',
+        anchor_offset=None, attach=True,
+    ):
         """Create several supports with one survey; see line.mechanics.new_girders."""
-        return self._line(line).new_girders(assignments, support_class=support_class)
+        return self._line(line).new_girders(
+            assignments, support_class=support_class, anchor=anchor,
+            anchor_offset=anchor_offset, attach=attach,
+        )
 
-    def new_bodies(self, assignments, *, line=None, kind='body', support_class=''):
+    def new_bodies(
+        self, assignments, *, line=None, kind='body', support_class='',
+        anchor='center', anchor_offset=None, attach=True,
+    ):
         """Create attached bodies with one survey; see line.mechanics.new_bodies."""
         return self._line(line).new_bodies(
-            assignments, kind=kind, support_class=support_class
+            assignments, kind=kind, support_class=support_class, anchor=anchor,
+            anchor_offset=anchor_offset, attach=attach,
         )
 
     def attach_bodies(self, assignments, *, line=None):
@@ -605,6 +694,7 @@ class MechanicsManager:
         support_class='',
         candidates=(),
         transverse_only=False,
+        anchor_offset=None,
     ):
         """Validate/build a body without changing the manager or line."""
         if not isinstance(kind, str) or not kind:
@@ -623,17 +713,12 @@ class MechanicsManager:
             parent = parent.name
         if parent is not None and parent not in self._bodies:
             raise ValueError('Create the parent body first')
-        if isinstance(anchor, str):
-            if anchor != 'center' or not candidates:
-                raise ValueError(
-                    "Use anchor='center' with attachments, or supply a world Frame/XYZ point"
-                )
-            nominal = Frame(candidates[0]['ref_start'])
-            nominal.matrix[:3, 3] = (
-                candidates[0]['ref_start'][:3, 3] + candidates[-1]['ref_end'][:3, 3]
-            ) / 2
-        else:
-            nominal = _frame(anchor)
+        nominal = (
+            _span_anchor(candidates, anchor)
+            if isinstance(anchor, str) else _frame(anchor)
+        )
+        if anchor_offset is not None:
+            nominal = nominal @ _frame(anchor_offset)
         frozen = np.frombuffer(nominal.matrix.tobytes(), dtype=float).reshape(4, 4)
         feet = None if feet_local_m is None else frozen_array(feet_local_m)
         if feet is not None and (feet.ndim != 2 or feet.shape[1] != 3 or not len(feet)):
@@ -655,17 +740,25 @@ class MechanicsManager:
         kind,
         support_class='',
         transverse_only=False,
+        anchor_offset=None,
+        attach=True,
     ):
         # Reject invalid names before the potentially expensive candidate survey.
         if not isinstance(name, str) or not name or name in self._bodies:
             raise ValueError('Use a new nonempty body name')
+        if not isinstance(attach, (bool, np.bool_)):
+            raise ValueError('attach must be a boolean')
         view, candidates = None, []
         if elements is not None:
             view = self._line(line)
-            candidates = view._candidates(elements)
+            candidates = (
+                view._candidates(elements) if attach
+                else view._span_candidates(elements)
+            )
         body = self._body_definition(
             name,
             anchor=anchor,
+            anchor_offset=anchor_offset,
             parent=parent,
             feet_local_m=feet_local_m,
             kind=kind,
@@ -673,7 +766,7 @@ class MechanicsManager:
             candidates=candidates,
             transverse_only=transverse_only,
         )
-        if view is not None:
+        if view is not None and attach:
             view._attach(name, candidates)
         self._bodies[name] = body
         self._revision += 1
@@ -2558,8 +2651,10 @@ class LineMechanics:
         *,
         elements,
         anchor='center',
+        anchor_offset=None,
         parent=None,
         mount=None,
+        attach=True,
         feet_local_m=None,
         support_class='',
     ):
@@ -2568,26 +2663,40 @@ class LineMechanics:
             line=self.line,
             elements=elements,
             anchor=anchor,
+            anchor_offset=anchor_offset,
             parent=parent,
             mount=mount,
+            attach=attach,
             feet_local_m=feet_local_m,
             support_class=support_class,
         )
 
-    def new_girders(self, assignments, *, support_class=''):
+    def new_girders(
+        self, assignments, *, support_class='', anchor='center',
+        anchor_offset=None, attach=True,
+    ):
         """Create an inspectable batch of supports with one full-line survey.
 
         assignments maps a new body name to element names, or to a dictionary
-        with elements and optional anchor, parent, mount, feet_local_m,
-        support_class. A mount is a parent-local Frame, as in new_body.
+        with elements and optional anchor, anchor_offset, parent, mount,
+        feet_local_m, support_class. A mount is a parent-local Frame, as in
+        new_body. A batch can share an anchor and local anchor_offset, with
+        per-body overrides. With attach=False, use element spans to define
+        supports without consuming the attachments of their child magnets.
         For example {'g1': ['q1', 's1'], 'g2': {'elements': ['q2'],
         'support_class': 'arc_quad'}}. Group members may be non-contiguous.
         All definitions are validated before any body/binding is installed.
         Existing supports may be parents; create parent levels first.
         """
-        return self.new_bodies(assignments, kind='girder', support_class=support_class)
+        return self.new_bodies(
+            assignments, kind='girder', support_class=support_class,
+            anchor=anchor, anchor_offset=anchor_offset, attach=attach,
+        )
 
-    def new_bodies(self, assignments, *, kind='body', support_class=''):
+    def new_bodies(
+        self, assignments, *, kind='body', support_class='',
+        anchor='center', anchor_offset=None, attach=True,
+    ):
         """Create attached rigid bodies in one validated batch and one survey.
 
         assignments has the same element/anchor/parent/mount/contact options as
@@ -2595,6 +2704,8 @@ class LineMechanics:
         mutually exclusive. kind labels every body, e.g. 'magnet' or 'pickup'.
         Parents must already exist. All definitions are validated before installation.
         """
+        if not isinstance(attach, (bool, np.bool_)):
+            raise ValueError('attach must be a boolean')
         if not hasattr(assignments, 'items') or not assignments:
             raise ValueError('Use a nonempty mapping from support names to assignments')
         definitions = []
@@ -2604,6 +2715,7 @@ class LineMechanics:
             unknown = set(options) - {
                 'elements',
                 'anchor',
+                'anchor_offset',
                 'parent',
                 'mount',
                 'feet_local_m',
@@ -2617,7 +2729,8 @@ class LineMechanics:
             names = (names,) if isinstance(names, str) else tuple(names)
             if not names:
                 raise ValueError('Select nonempty unique element names')
-            options.setdefault('anchor', 'center')
+            options.setdefault('anchor', anchor)
+            options.setdefault('anchor_offset', anchor_offset)
             options.setdefault('parent', None)
             options.setdefault('feet_local_m', None)
             options.setdefault('support_class', support_class)
@@ -2628,7 +2741,10 @@ class LineMechanics:
             )
             definitions.append((name, names, options))
             all_names.extend(names)
-        candidates = self._candidates(all_names)
+        candidates = (
+            self._candidates(all_names) if attach
+            else self._span_candidates(all_names)
+        )
         # _candidates returns line order once; do not rescan/sort the line per group.
         owner = {element: name for name, names, _ in definitions for element in names}
         groups = {name: [] for name, _, _ in definitions}
@@ -2644,7 +2760,8 @@ class LineMechanics:
         for body, selected in prepared:
             for candidate in selected:
                 candidate['body'] = body.name
-        self._install_candidates(candidates)
+        if attach:
+            self._install_candidates(candidates)
         for body, _ in prepared:
             self.manager._bodies[body.name] = body
         self.manager._revision += 1
@@ -2860,6 +2977,42 @@ class LineMechanics:
         self._reference_is_explicit = False
         self._reference_inputs.clear()
         self._bound_line = None
+
+    def _span_candidates(self, elements):
+        """Survey unique reference occurrences without claiming alignment fields."""
+        if self._attachments or self._pipes is not None:
+            self._check(allow_built_aperture=True)
+        names = (elements,) if isinstance(elements, str) else tuple(elements)
+        if not names or len(set(names)) != len(names):
+            raise ValueError('Select nonempty unique element names')
+        selected = set(names)
+        order = [name for name in self.line.element_names if name in selected]
+        if len(order) != len(names) or set(order) != selected:
+            raise ValueError('Select unique existing reference occurrences')
+        if (
+            not self._attachments
+            and not self._reference_is_explicit
+            and any(
+                view is not self and (view._attachments or view._pipes is not None)
+                for view in self.manager._line_views.values()
+            )
+        ):
+            raise ValueError(
+                'Set an explicit survey reference frame before using a second line'
+            )
+        survey = self.line.survey(include_element_frames=True, reverse=False)
+        return [
+            dict(
+                element=name,
+                ref_start=(
+                    self._reference @ survey.get_frame(name, which='ref_start')
+                ).matrix,
+                ref_end=(
+                    self._reference @ survey.get_frame(name, which='ref_end')
+                ).matrix,
+            )
+            for name in order
+        ]
 
     def _candidates(self, elements):
         if self._attachments or self._pipes is not None:

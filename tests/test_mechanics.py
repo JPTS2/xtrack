@@ -324,6 +324,51 @@ def test_clear_removes_all_mechanics_but_preserves_deliberate_rolls_and_offsets(
         env.mechanics.get_body_poses(time_s=.01, time_series=record)
 
 
+def test_shared_girder_placement_and_tracking_lifecycle():
+    """Vibration removal restores installation; clear restores both magnet faces and maps."""
+    env, line = make_line()
+    env['q1'].shift_x = 1e-3
+    env['q2'].rot_s_rad = .1
+    line.build_tracker()
+    launch = line.build_particles()
+
+    def measure():
+        survey = line.survey(include_element_frames=True).rows['q.*']
+        particles = launch.copy()
+        line.track(particles)
+        coordinates = np.array([getattr(particles, name)[0]
+                                for name in ('x', 'px', 'y', 'py', 'zeta', 'delta')])
+        return survey, coordinates
+
+    design, design_exit = measure()
+    line.mechanics.adopt_reference()
+    girder = line.mechanics.new_girder('girder', elements=['q1', 'q2'])
+    girder.installation.shift_y = .2e-6
+    mech = env.mechanics
+    mech.apply()
+    installed, installed_exit = measure()
+    mech.add_source('vertical', Harmonic(50e-9, 5.), targets='girder')
+    mech.apply(time_s=.05)
+    vibrating, _ = measure()
+    table = line.mechanics.get_table(time_s=.05)
+    times = np.linspace(0., .4, 17)
+    first = table.rows['q1'].get_time_series(time_s=times)
+    second = table.rows['q2'].get_time_series(time_s=times)
+    np.testing.assert_array_equal(first.dynamic_Y, second.dynamic_Y)
+
+    line.mechanics.disable_vibrations()
+    no_vibration, no_vibration_exit = measure()
+    mech.clear()
+    cleared, cleared_exit = measure()
+    for face in ('Y_elem_start', 'Y_elem_end'):
+        np.testing.assert_allclose(vibrating[face] - installed[face], 50e-9,
+                                   atol=1e-18, rtol=0)
+        np.testing.assert_array_equal(no_vibration[face], installed[face])
+        np.testing.assert_array_equal(cleared[face], design[face])
+    np.testing.assert_array_equal(no_vibration_exit, installed_exit)
+    np.testing.assert_array_equal(cleared_exit, design_exit)
+
+
 def test_line_clear_detaches_only_that_line_and_conflicts_do_not_get_erased():
     env, first = make_line()
     g = first.mechanics.new_girder('shared', elements=['q1'])
