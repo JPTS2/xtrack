@@ -211,3 +211,21 @@ def test_joint_csd_continuous_modes_share_coherent_coordinates_and_receivers():
     prepared, used = prepare_spectral_receivers(field, positions, max_bytes=1024**2)
     assert 0 < used <= 1024**2
     np.testing.assert_allclose(prepared.evaluate(times, positions), full, atol=1e-22, rtol=1e-12)
+
+
+def test_joint_csd_modes_integrate_full_rank_cross_spectrum():
+    """Frequency-dependent complex cross power retains its integrated scale."""
+    frequency = np.array([1., 5., 10.])
+    density = np.zeros((3, 6, 6), complex)
+    density[:, 0, 0] = [1e-18, 2e-18, 3e-18]
+    density[:, 1, 1] = [4e-18, 3e-18, 2e-18]
+    cross = .4*np.sqrt(density[:, 0, 0].real*density[:, 1, 1].real)
+    density[:, 0, 1] = cross*np.exp(1j*np.array([.2, .5, 1.]))
+    density[:, 1, 0] = density[:, 0, 1].conj()
+    field = xt.mechanics.PSD(frequency, density, 956, 8., method='modes', n_modes=8192)
+    coefficients = field._continuous.coefficients[:, :2]
+    actual = .5*coefficients.T @ coefficients.conj()
+    expected = np.trapezoid(density[:, :2, :2], frequency, axis=0)
+    scales = np.sqrt(np.diag(expected).real)
+    np.testing.assert_allclose(actual/(scales[:, None]*scales),
+                               expected/(scales[:, None]*scales), atol=.035, rtol=0.)

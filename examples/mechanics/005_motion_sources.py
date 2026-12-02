@@ -7,6 +7,7 @@
 # Required packages
 ################################################################################
 import matplotlib.pyplot as plt
+from matplotlib.colors import Normalize
 from matplotlib.patches import Rectangle
 import numpy as np
 import xtrack as xt
@@ -289,6 +290,13 @@ print(f'Background correlation length: {CORRELATION_M:g} m')
 print(f'Regional Gaussian width: {REGION_WIDTH_M:g} m')
 print(f'Regional response resonance: {REGION_RESONANCE_HZ:g} Hz, damping ratio {REGION_DAMPING:g}')
 
+print('\nJoint PSD\n---------')
+joint_fft = np.fft.rfft(values['joint'][:, 0, :2], axis = 0)
+peak_bin  = np.argmax(np.abs(joint_fft[:, 1]))
+xy_ratio  = joint_fft[peak_bin, 0] / joint_fft[peak_bin, 1]
+print(f'Realized X/Y amplitude ratio: {abs(xy_ratio):.3f}')
+print(f'Realized X phase lead: {np.angle(xy_ratio, deg = True):.1f} deg')
+
 print('\nLocalized displacement\n----------------------')
 print(f'Exponential attenuation length: {PUMP_DECAY_M:g} m')
 print(f'Propagation speed: {WAVE_SPEED_M_S:g} m/s')
@@ -410,20 +418,25 @@ fig.tight_layout()
 ########################################
 # Compare coherent motion in time and in the transverse plane
 ########################################
-fig, axes = plt.subplots(1, 2, figsize = (10., 4.))
+fig, axes = plt.subplots(1, 2, figsize = (9.5, 4.),
+                         gridspec_kw = {'width_ratios': [2.1, 1.]})
 xy = values['joint'][:, 0, :2] * 1e9
 mask = times <= .5
 axes[0].plot(times[mask], xy[mask, 0], label = 'X')
 axes[0].plot(times[mask], xy[mask, 1], label = 'Y')
 axes[0].set(xlabel = 'Time [s]', ylabel = 'Displacement [nm]',
             title = f'Joint motion at {targets[near]}')
-axes[0].legend()
+axes[0].legend(loc = 'upper right', frameon = False, ncol = 2)
 axes[1].plot(xy[mask, 0], xy[mask, 1], color = 'tab:purple')
-axes[1].plot(*xy[0], 'o', color = 'tab:purple', label = 'Start')
+axes[1].axhline(0., color = '.8', lw = .8, zorder = 0)
+axes[1].axvline(0., color = '.8', lw = .8, zorder = 0)
+axes[1].plot(*xy[0], 'o', color = 'tab:purple')
+axes[1].annotate('Start', xy = xy[0], xytext = (9, -5),
+                 textcoords = 'offset points', fontsize = 9)
 axes[1].set(xlabel = 'X [nm]', ylabel = 'Y [nm]', aspect = 'equal',
-            title = 'Magnetic-axis trajectory')
-axes[1].legend()
-fig.suptitle(f'{JOINT_CENTRE_HZ:g} Hz joint PSD: X/Y amplitude ratio {JOINT_X_Y_GAIN:g}, phase lead 90°')
+            title = 'Joint displacement trajectory')
+axes[1].margins(x = .35, y = .1)
+fig.suptitle(f'Coherent X/Y motion — {JOINT_CENTRE_HZ:g} Hz band, amplitude ratio {JOINT_X_Y_GAIN:g}, X leads by 90°')
 fig.tight_layout()
 
 ################################################################################
@@ -444,42 +457,65 @@ peak_nm           = AMPLITUDE_M * 1e9
 ########################################
 # Compare the phase fronts and the fixed support locations
 ########################################
-fig  = plt.figure(figsize = (12., 6.))
-grid = fig.add_gridspec(2, 3, width_ratios = [1.5, 1., .035])
-support_y = plane_wave.evaluate(time_s = wave_times, positions_m = positions)[..., 1] * 1e9
+fig  = plt.figure(figsize = (12., 4.4))
+grid = fig.add_gridspec(2, 3, width_ratios = [1., 1., .035])
+# Isolate the plane wave and read back the actual installed vertical shifts.
+disabled  = [name for name in mech.sources if name != 'plane_wave']
+support_y = []
+for time in wave_times:
+    mech.apply(time_s = time, time_series = motion, disabled_sources = disabled)
+    support_y.append([line[name].shift_y * 1e9 for name in quad_names])
+support_y = np.array(support_y)
+mech.apply(time_s = INSPECT_TIME_S, time_series = motion)
+
+axis_y     = plane_wave.evaluate(time_s = wave_times,
+                                positions_m = np.column_stack((z*0., z*0., z)))[..., 1] * 1e9
+cmap       = plt.get_cmap('RdBu_r')
+norm       = Normalize(vmin = -peak_nm, vmax = peak_nm)
+box_aspect = (x[-1] - x[0]) / (z[-1] - z[0])
 for index, time in enumerate(wave_times):
     ax = fig.add_subplot(grid[index, 0])
     wave_y = wave_field[index, :, 1].reshape(Z.shape) * 1e9
-    contours = ax.contourf(Z, X, wave_y,
-                          levels = np.linspace(-peak_nm, peak_nm, 21), cmap = 'RdBu_r')
-    for X_body, _, Z_body in positions:
+    contours = ax.pcolormesh(Z, X, wave_y, shading = 'auto', cmap = cmap, norm = norm)
+    for (X_body, _, Z_body), height in zip(positions, support_y[index]):
+        corner = (Z_body - SUPPORT_LENGTH_M / 2, X_body - SUPPORT_WIDTH_M / 2)
         ax.add_patch(Rectangle(
-            (Z_body - SUPPORT_LENGTH_M / 2, X_body - SUPPORT_WIDTH_M / 2),
-            SUPPORT_LENGTH_M, SUPPORT_WIDTH_M,
-            facecolor = 'white', edgecolor = 'black', lw = 1.8, alpha = .85,
+            corner, SUPPORT_LENGTH_M, SUPPORT_WIDTH_M,
+            facecolor = cmap(norm(height)), edgecolor = 'white', lw = 3.5,
         ))
-    ax.set(ylabel = 'World X [m]', title = f'Top view — t = {time:g} s',
+        ax.add_patch(Rectangle(
+            corner, SUPPORT_LENGTH_M, SUPPORT_WIDTH_M,
+            facecolor = 'none', edgecolor = '.15', lw = 1.2,
+        ))
+    ax.set(ylabel = 'World X [m]', title = f'Survey — t = {time:g} s',
            xlim = (z[0], z[-1]), ylim = (x[0], x[-1]), aspect = 'equal')
     if index == 1:
         arrow_start = np.array([positions[-3, 2], -3.])
         arrow_delta = WAVE_SPEED_M_S * WAVE_SNAPSHOT_S * np.array(plane_wave.direction)[[2, 0]]
         ax.annotate('', xy = arrow_start + arrow_delta, xytext = arrow_start,
-                    arrowprops = dict(arrowstyle = '->', color = 'k', lw = 2))
+                    arrowprops = dict(arrowstyle = '->', color = 'white', lw = 2.5))
+        ax.text(*arrow_start, 'Propagation', ha = 'right', va = 'top',
+                color = 'white', fontsize = 8, weight = 'bold')
         ax.set_xlabel('World Z [m]')
 
     ax = fig.add_subplot(grid[index, 1])
-    ax.axhline(0., ls = '--', color = '.5')
+    ax.set_box_aspect(box_aspect)
+    ax.axhline(0., ls = '--', color = '.65', lw = .9)
+    ax.plot(z, axis_y[index], color = '.45', lw = 1.1, alpha = .8)
     for station, height in zip(positions[:, 2], support_y[index]):
-        ax.plot([station, station], [0., height], color = '.4', lw = 1.)
-        ax.add_patch(Rectangle((station - SUPPORT_LENGTH_M/2, height - 4.),
-                               SUPPORT_LENGTH_M, 8., facecolor = 'tab:blue', edgecolor = 'k'))
-    ax.set(ylabel = 'Displacement Y [nm]', title = f'Side view — t = {time:g} s',
+        ax.add_patch(Rectangle(
+            (station - SUPPORT_LENGTH_M/2, height - 5.), SUPPORT_LENGTH_M, 10.,
+            facecolor = cmap(norm(height)), edgecolor = '.15', lw = 1.2,
+            zorder = 3,
+        ))
+    ax.set(ylabel = 'Y displacement [nm]', title = f'Elevation — t = {time:g} s',
            xlim = (z[0], z[-1]), ylim = (-1.3*peak_nm, 1.3*peak_nm))
     if index == 1:
         ax.set_xlabel('World Z [m]')
 cax = fig.add_subplot(grid[:, 2])
 fig.colorbar(contours, cax = cax, label = 'Vertical displacement [nm]')
-fig.suptitle(f'Plane wave — {FREQUENCY_HZ:g} Hz, {WAVE_SPEED_M_S:g} m/s (side-view boxes schematic)')
+fig.suptitle(f'Plane wave — {FREQUENCY_HZ:g} Hz, {WAVE_SPEED_M_S:g} m/s\n'
+             'Local displacement of each support (elevation boxes schematic)', fontsize = 12)
 fig.tight_layout()
 
 ################################################################################
