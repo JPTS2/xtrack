@@ -109,7 +109,7 @@ def test_body_hierarchy_roundtrip_and_existing_parent():
     env, line = make_line()
     parent = env.mechanics.new_girder('floor', at=xt.Frame())
     env.mechanics.new_girders({'g': {'elements': ['q1', 'b'], 'parent': parent,
-        'supports': dict(x=[-.3, .3], y=[-.5, -.5], s=[-.5, .5])}}, line=line)
+        'supports': dict(x=[-.3, .3], y=[-.5, -.5], s=[-.5, .5], contact_width=2e-3)}}, line=line)
     copied = env.copy()
     assert copied.mechanics['g'].parent == 'floor'
     assert copied.mechanics['g'].kind == 'girder'

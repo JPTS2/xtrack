@@ -7,6 +7,8 @@ from xobjects.test_helpers import for_all_test_contexts
 import xtrack as xt
 from xtrack.mechanics import Harmonic, TimeSeries, PlaneWave, RigidMotion
 
+DATUM = dict(x=[0.], y=[0.], s=[0.], contact_width=2e-3)
+
 
 FIELDS = ('shift_x', 'shift_y', 'shift_s', 'rot_x_rad', 'rot_y_rad',
           'rot_s_rad_no_frame', 'rot_shift_anchor')
@@ -18,7 +20,7 @@ def test_prepared_held_measurements_and_continuous_sources_keep_their_laws(backe
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
     line.set_particle_ref('proton', p0c=7e12)
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     env.mechanics.add_source('held', TimeSeries([0., .4, 1.], [0., 2e-6, 2e-6],
                                                    interpolation='previous'), targets='g')
     env.mechanics.add_source('continuous', Harmonic(1e-6, 1.), targets='g', component='x')
@@ -45,7 +47,7 @@ def test_fft_psd_replay_at_off_grid_phase(backend):
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
     line.set_particle_ref('proton', p0c=7e12)
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     source = xt.mechanics.PSD([0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.], 956)
     env.mechanics.add_source('floor', source, targets='g')
     times = np.arange(64) / 32
@@ -66,7 +68,7 @@ def test_compound_fft_replay_keeps_regional_mix_and_local_delay():
     env = xt.Environment()
     for index, point in enumerate(((0., 0., 0.), (3., 0., 0.))):
         X, Y, Z = point
-        env.mechanics.new_girder(f'g{index}', at=xt.Frame.from_survey_angles(X=X, Y=Y, Z=Z))
+        env.mechanics.new_girder(f'g{index}', at=xt.Frame.from_survey_angles(X=X, Y=Y, Z=Z), supports=DATUM)
     points = np.array([[0., 0., 0.], [3., 0., 0.]])
     psd_args = ([0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.])
     # A world field is sampled across each floor patch, so it needs spatial coherence.
@@ -98,7 +100,7 @@ def test_spectral_field_exact_replay_runs_natively():
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
     line.set_particle_ref('proton', p0c=7e12)
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     source = xt.mechanics.PSD(
         [0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.],
         seed=956, correlation_length_m=30., method='modes', n_modes=16,
@@ -126,7 +128,7 @@ def test_finite_replay_preflights_complete_call_before_advancing(backend, sampli
     env.new('d', xt.Drift, length=1.5)
     line = env.new_line(components=['d', 'q'])
     line.set_particle_ref('proton', p0c=7e12)
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     period = line.get_length() / (float(line.particle_ref.beta0[0]) * c)
     delay = .75 * period if sampling == 'passage' else 0.
     duration = period + delay
@@ -150,7 +152,7 @@ def test_delayed_record_preflight_includes_propagation_time():
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
     line.set_particle_ref('proton', p0c=7e12)
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     waveform = TimeSeries([0., .1], [1e-6, 2e-6])
     pump = xt.mechanics.PointSource(waveform, (0., 0., 0.), 2., 100.)
     env.mechanics.add_source('pump', pump, targets='g')
@@ -236,7 +238,7 @@ def test_prepared_tiny_motion_and_exact_zero(test_context):
     line = env.new_line(components=['q'])
     line.build_tracker(_context=test_context)
     line.mechanics.set_reference_frame(xt.Frame.from_survey_angles(X=50000., Z=-30000.))
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     env.mechanics.add_source('h', Harmonic(1e-13, 0., np.pi/2), targets='g', component='x')
     from xtrack.mechanics.runtime import PreparedMechanics
     runtime = PreparedMechanics(line.mechanics)
@@ -253,7 +255,7 @@ def test_prepared_record_and_world_source_parity(test_context):
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
     line.build_tracker(_context=test_context)
-    line.mechanics.new_girder('g', elements=['q'], at=xt.Frame.from_survey_angles(psi=.3))
+    line.mechanics.new_girder('g', elements=['q'], at=xt.Frame.from_survey_angles(psi=.3), supports=DATUM)
     env.mechanics.add_source('wave', PlaneWave(1e-9, 3., (1., 0., 0.), 100.), targets='g')
     env.mechanics.add_source('measured', TimeSeries([0., .5, 1.], [0., 1e-9, 0.]), targets='g', component='s')
     series = env.mechanics.compute_time_series(time_s=np.array([0., .5, 1.]))
@@ -277,7 +279,7 @@ def test_prepared_plane_wave_retains_phase_after_long_propagation(test_context, 
 
     line = xt.Line(elements={'q': xt.Quadrupole(length=1.)})
     line.build_tracker(_context=test_context)
-    line.mechanics.new_girder('g', elements=['q'], at=xt.Frame.from_survey_angles(X=0., Y=0., Z=0.))
+    line.mechanics.new_girder('g', elements=['q'], at=xt.Frame.from_survey_angles(X=0., Y=0., Z=0.), supports=DATUM)
     wave = PlaneWave(2e-9, 1000., (1., 0., 0.), .001,
                      origin_m=(-1e9, 0., 0.), phase_rad=.4)
     line.env.mechanics.add_source('wave', wave, targets='g')
@@ -321,7 +323,7 @@ def test_builtin_subclass_keeps_custom_evaluate_and_rejects_complex():
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
     line.build_tracker(_context=xo.ContextCpu())
-    line.mechanics.new_girder('g', elements=['q'])
+    line.mechanics.new_girder('g', elements=['q'], supports=DATUM)
     env.mechanics.add_source('custom', CustomHarmonic(1e-9, 3.), targets='g')
     runtime = PreparedMechanics(line.mechanics)
     assert not runtime.analytic
@@ -391,7 +393,7 @@ def test_fixed_scheduler_falls_back_for_reference_energy_changes():
     line = xt.Line(elements=[xt.Quadrupole(length=.5, k1=.1), xt.ReferenceEnergyIncrease(Delta_p0c=1e6)])
     line.set_particle_ref('proton', p0c=7e12)
     line.build_tracker(_context=xo.ContextCpu())
-    line.mechanics.new_girder('g', elements=['e0'])
+    line.mechanics.new_girder('g', elements=['e0'], supports=DATUM)
     line.mechanics.enable_vibrations()
     line.mechanics._prepare_for_tracking()
     assert not can_track_prepared(line.tracker, line.build_particles(), {})

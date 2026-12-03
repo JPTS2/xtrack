@@ -9,7 +9,8 @@ import xtrack as xt
 def make_manager():
     env = xt.Environment()
     for name, position in [('a', 0.0), ('b', 10.0)]:
-        env.mechanics.new_body(name, at=xt.Frame.from_survey_angles(X=position))
+        env.mechanics.new_body(name, at=xt.Frame.from_survey_angles(X=position),
+                               supports=dict(x=[0.], y=[0.], s=[0.], contact_width=2e-3))
     return env, env.mechanics
 
 

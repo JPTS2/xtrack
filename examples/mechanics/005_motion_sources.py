@@ -65,6 +65,7 @@ PUMP_OFFSET_M       = .3
 PUMP_DECAY_M        = 6.
 SUPPORT_WIDTH_M     = 1.2
 SUPPORT_LENGTH_M    = .8
+CONTACT_WIDTH_M     = .2                # Floor contact of each support stand
 
 ################################################################################
 # Setup
@@ -91,6 +92,9 @@ mech      = env.mechanics
 line_mech = line.mechanics
 girders   = line_mech.new_girders({f'g.{name}': [name] for name in quad_names})
 targets   = tuple(girders)
+# Each girder stands on one floor contact at its datum.
+mech.set_supports(targets, dict(x = [0.], y = [0.], s = [0.],
+                                contact_width = CONTACT_WIDTH_M))
 positions = np.array([girder.nominal_frame.XYZ for girder in girders.values()])
 near      = NEAR_SUPPORT_INDEX
 adjacent  = near + 1
@@ -137,11 +141,11 @@ mech.add_source(
 # supplied spectrum; log-log interpolation describes the input between knots.
 # Correlation length defines receiver coherency, not travel distance or delay.
 # As the vertical (world Y) floor field it is sampled under each girder, which
-# follows its floor patch rigidly, as for the travelling wave below.
-# For this exponential spatial covariance the patch size is a physical input
-# to the angular response (the default is 1 mm; see lesson 007 for supports).
+# follows its floor contact rigidly, as for the travelling wave below.
+# For this exponential spatial covariance the contact width is a physical
+# input to the angular response (see lesson 007 for supports).
 # A scalar PSD bound directly with component='y' instead prescribes motion
-# at the body datum, without sampling the floor patch.
+# at the body datum, without sampling the floor contact.
 background = xt.mechanics.PSD(
     frequency_hz         = PSD_F_HZ,
     density              = PSD_M2_HZ,

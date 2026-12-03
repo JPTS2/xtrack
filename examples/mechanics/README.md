@@ -72,19 +72,21 @@ only the diagrams. First use may compile kernels in a source installation.
   (the ground, for a root) and its own `supports`. Supports are a dict or
   Table of equal-length columns `x, y, s` (body frame) or `X, Y, Z` (survey
   frame) [m], with optional unit normals of the supporting surface `nx, ny,
-  ns` / `NX, NY, NZ` (default body-local +y, a floor) and a `pad` [m]
-  (default 1 mm), the half-width of the floor patch each support samples.
+  ns` / `NX, NY, NZ` (default body-local +y, a floor). Each support also
+  needs a `contact_width` [m], one value or a column: the size of its floor
+  contact, sampled at its centre and +-width/2 along two tangents.
   `set_supports()` changes them. Nothing is assigned upward; `get_connection_table(body=...)`
   derives both directions: the body's own supports and those of every body
   resting on it.
 - A world ground field is a source like any other. Bound to root bodies,
-  it is sampled across the floor patch under each support, and the body
-  takes the least-squares rigid motion of those patches, linear in the
-  displacement. One support suffices: it tilts with its patch. A body
-  without supports rests on the floor at its datum. For smooth fields the
-  pad is only a difference step; for fields with `exp(-d/L)` coherence it is
-  physical: the RMS tilt scales as `pad**-0.5` only once `n_modes` resolves
-  wavelengths near the pad, so check convergence in `n_modes`. Independent displacement
+  it is sampled across the floor contact of each support, and the body
+  takes the least-squares rigid motion of those contacts, linear in the
+  displacement. One support suffices: it tilts with its contact. A body
+  driven by a world field must declare supports. For smooth fields the
+  contact width is only a difference step; for fields with `exp(-d/L)`
+  coherence it is physical: the RMS tilt scales as `contact_width**-0.5`
+  only once `n_modes` resolves wavelengths near it, so check convergence in
+  `n_modes`. Independent displacement
   samples do not define a physical floor tilt; use scalar body-coordinate
   noise for independent body motion. Finite analytic sources (including
   PSDs with `method='modes'`) reduce to per-coordinate harmonics in the

@@ -6,7 +6,7 @@ import pytest
 import xtrack as xt
 
 M = xt.mechanics
-POINT = dict(x=[0.], y=[0.], s=[0.])
+POINT = dict(x=[0.], y=[0.], s=[0.], contact_width=2e-3)
 
 
 class RigidField:
@@ -34,22 +34,22 @@ def test_support_columns_tables_and_validation():
     mech = xt.Environment().mechanics
     frame = xt.Frame.from_survey_angles(X=2., Y=1., Z=3.)
     body = mech.new_girder('girder', at=frame,
-                           supports=dict(x=[0., 0.], y=[-.5, -.5], s=[-1., 1.]))
+                           supports=dict(contact_width=2e-3, x=[0., 0.], y=[-.5, -.5], s=[-1., 1.]))
     table = body.supports
     np.testing.assert_array_equal(table.name, ['girder::0', 'girder::1'])
     np.testing.assert_array_equal(table.y, [-.5, -.5])
     np.testing.assert_array_equal(table.ny, [1., 1.])
-    np.testing.assert_array_equal(table.pad, [1e-3, 1e-3])
+    np.testing.assert_array_equal(table.contact_width, [2e-3, 2e-3])
     np.testing.assert_array_equal(table.Y, [.5, .5])
     np.testing.assert_array_equal(table.Z, [2., 4.])
 
     world = mech.new_girder('world', at=frame, supports=dict(
-        X=table.X, Y=table.Y, Z=table.Z, NX=[1., 0.], NY=[0., 2.], NZ=[0., 0.], pad=[.2, .1]))
+        X=table.X, Y=table.Y, Z=table.Z, NX=[1., 0.], NY=[0., 2.], NZ=[0., 0.], contact_width=[.4, .2]))
     np.testing.assert_allclose(world._supports[:, :3], body._supports[:, :3], atol=1e-15)
     np.testing.assert_array_equal(world.supports.nx, [1., 0.])
     np.testing.assert_array_equal(world.supports.ny, [0., 1.])
-    np.testing.assert_array_equal(world.supports.pad, [.2, .1])
-    copied = mech.new_girders({'copy': {'at': xt.Frame(), 'supports': table.cols['x y s']}})
+    np.testing.assert_array_equal(world.supports.contact_width, [.4, .2])
+    copied = mech.new_girders({'copy': {'at': xt.Frame(), 'supports': table.cols['x y s contact_width']}})
     np.testing.assert_array_equal(copied['copy']._supports, body._supports)
     assert mech.new_girder('bare', at=xt.Frame()).supports is None
 
@@ -57,11 +57,13 @@ def test_support_columns_tables_and_validation():
         ([(0., 0., 0.)], 'dict or Table'),
         (dict(x=[0.], y=[0.]), 'all of x, y, s'),
         (dict(x=[0.], y=[0.], s=[0.], Z=[0.]), 'in one frame'),
-        (dict(x=0., y=0., s=0.), 'one-dimensional'),
-        (dict(x=[0., 1.], y=[0.], s=[0.]), 'equal lengths'),
-        (dict(x=[0.], y=[0.], s=[0.], nx=[0.]), 'all three normal'),
-        (dict(x=[0.], y=[0.], s=[0.], nx=[0.], ny=[0.], ns=[0.]), 'nonzero'),
-        (dict(x=[0.], y=[0.], s=[0.], pad=[0.]), 'pads must be finite and positive'),
+        (dict(x=0., y=0., s=0., contact_width=1.), 'one-dimensional'),
+        (dict(x=[0., 1.], y=[0.], s=[0.], contact_width=1.), 'equal lengths'),
+        (dict(x=[0.], y=[0.], s=[0.], nx=[0.], contact_width=1.), 'all three normal'),
+        (dict(x=[0.], y=[0.], s=[0.], nx=[0.], ny=[0.], ns=[0.], contact_width=1.), 'nonzero'),
+        (dict(x=[0.], y=[0.], s=[0.], contact_width=[0.]), 'contact widths must be finite and positive'),
+        (dict(x=[0.], y=[0.], s=[0.]), 'contact_width'),
+        (dict(x=[0., 1.], y=[0., 0.], s=[0., 0.], contact_width=[1., 1., 1.]), 'one per support'),
     ]:
         with pytest.raises(ValueError, match=match):
             mech.new_girder('bad', at=xt.Frame(), supports=bad)
@@ -72,12 +74,12 @@ def test_set_supports_copies_per_body_and_is_atomic():
     mech = xt.Environment().mechanics
     for name in ('a', 'b'):
         mech.new_girder(name, at=xt.Frame.from_survey_angles(Z=float(ord(name))))
-    mech.set_supports(['a', 'b'], dict(x=[-.3, .3, 0.], y=[-.5] * 3, s=[-1., -1., 1.]))
+    mech.set_supports(['a', 'b'], dict(contact_width=2e-3, x=[-.3, .3, 0.], y=[-.5] * 3, s=[-1., -1., 1.]))
     np.testing.assert_array_equal(mech['a']._supports, mech['b']._supports)
     assert mech['a']._supports is not mech['b']._supports
     revision = mech._revision
     with pytest.raises(ValueError, match='one body'):
-        mech.set_supports(['a', 'b'], dict(X=[0.], Y=[0.], Z=[0.]))
+        mech.set_supports(['a', 'b'], dict(contact_width=2e-3, X=[0.], Y=[0.], Z=[0.]))
     with pytest.raises(ValueError, match='existing'):
         mech.set_supports(['a', 'missing'], None)
     assert mech._revision == revision
@@ -101,9 +103,9 @@ def test_support_assignment_rejects_foreign_body_with_same_name():
 
 @pytest.mark.parametrize('layout', [
     POINT,
-    dict(x=[0., 0.], y=[-.5, -.5], s=[-.9, .9]),
-    dict(x=[-.3, .3, -.3, .3], y=[-.5] * 4, s=[-.9, -.9, .9, .9], pad=[.05, .1, .2, .3]),
-    dict(x=[0.], y=[-.5], s=[0.], nx=[.3], ny=[.8], ns=[-.5]),
+    dict(x=[0., 0.], y=[-.5, -.5], s=[-.9, .9], contact_width=2e-3),
+    dict(x=[-.3, .3, -.3, .3], y=[-.5] * 4, s=[-.9, -.9, .9, .9], contact_width=[.1, .2, .4, .6]),
+    dict(x=[0.], y=[-.5], s=[0.], nx=[.3], ny=[.8], ns=[-.5], contact_width=2e-3),
 ])
 def test_rigid_floor_motion_is_followed_exactly(layout):
     """Every support layout, including one point on a tilted wall, recovers a rigid field."""
@@ -126,7 +128,7 @@ def test_many_supports_retain_linear_fit_storage():
     env = xt.Environment()
     count = 1000
     angle = np.linspace(0., 2*np.pi, count, endpoint=False)
-    env.mechanics.new_girder('g', at=xt.Frame(), supports=dict(
+    env.mechanics.new_girder('g', at=xt.Frame(), supports=dict(contact_width=2e-3,
         x=np.cos(angle), y=np.full(count, -.5), s=np.sin(angle)))
     field = RigidField(np.array([1e-6, -2e-6, 3e-6]),
                        np.array([4e-6, -5e-6, 6e-6]), origin=np.zeros(3))
@@ -152,7 +154,7 @@ def test_support_residual_matches_an_independent_least_squares_fit():
 
     env = xt.Environment()
     frame = xt.Frame.from_survey_angles(X=3., Y=.2, Z=-7., theta=.4, phi=.1, psi=-.2)
-    body = env.mechanics.new_girder('g', at=frame, supports=dict(
+    body = env.mechanics.new_girder('g', at=frame, supports=dict(contact_width=2e-3,
         x=[-.3, .4, -.2, .5], y=[-.5, -.4, -.6, -.5], s=[-.7, -.5, .6, .8]))
     times = np.array([1., 2.])
     motion, residual = env.mechanics.compute_support_motion(QuadraticField(), time_s=times)
@@ -177,7 +179,7 @@ def test_structural_zeros_of_the_support_operator_are_exact():
     from xtrack.mechanics.motion import SupportOperator
 
     env = xt.Environment()
-    body = env.mechanics.new_girder('g', at=xt.Frame(), supports=dict(
+    body = env.mechanics.new_girder('g', at=xt.Frame(), supports=dict(contact_width=2e-3,
         x=[-.3, .3, 0.], y=[-.5, -.5, -.5], s=[-.8, -.8, .8]))
     matrix = SupportOperator.from_body(body._nominal, body._supports).matrix
     # Yaw is blind to vertical floor motion of a level body.
@@ -194,25 +196,25 @@ def test_point_pillars_and_table_follow_one_travelling_wave(waveform):
     mech = xt.Environment().mechanics
     feet = np.array([(-.3, 0., -.9), (.3, 0., -.9), (-.3, 0., .9), (.3, 0., .9)])
     mech.new_girder('stand', at=xt.Frame(), supports=POINT)
-    mech.new_girder('pillars', at=xt.Frame(), supports=dict(x=[0., 0.], y=[0., 0.],
+    mech.new_girder('pillars', at=xt.Frame(), supports=dict(contact_width=2e-3, x=[0., 0.], y=[0., 0.],
                                                             s=[-.9, .9]))
-    mech.new_girder('table', at=xt.Frame(), supports=dict(zip('xys', feet.T)))
+    mech.new_girder('table', at=xt.Frame(), supports=dict(zip('xys', feet.T), contact_width=2e-3))
     mech.new_girder('bare', at=xt.Frame())
     times = np.linspace(0., .2, 101)
+    with pytest.raises(ValueError, match='bare: a body driven by a world field needs supports'):
+        mech.compute_support_motion(wave(), time_s=times)
     motion, residual = mech.compute_support_motion(
-        wave(amplitude=None, frequency_hz=None, source=waveform), time_s=times)
-    assert motion.target_names == ('stand', 'pillars', 'table', 'bare')
+        wave(amplitude=None, frequency_hz=None, source=waveform),
+        targets=('stand', 'pillars', 'table'), time_s=times)
 
     k = 2 * np.pi * 10 / (35 * np.sqrt(2))
     slope = -.8e-6 * k * np.cos(2 * np.pi * 10 * times)
-    # The pad is a central difference: relative error (k pad)^2/6 ~ 1e-7.
+    # The contact is a central difference: relative error (k w/2)^2/6 ~ 1e-7.
     tolerance = dict(rtol=0, atol=1e-6 * np.abs(slope).max())
     np.testing.assert_allclose(motion.values[:, 0, 3], slope, **tolerance)
     np.testing.assert_allclose(motion.values[:, 0, 5], slope, **tolerance)
     np.testing.assert_allclose(motion.values[:, 1, 3], slope * np.sinc(k*.9/np.pi), **tolerance)
     np.testing.assert_allclose(motion.values[:, 1, 5], slope * np.cos(k*.9), **tolerance)
-    # A body without supports rests on the floor at its datum.
-    np.testing.assert_array_equal(motion.values[:, 3], motion.values[:, 0])
     assert residual[:, :2].max() < 1e-12
     assert residual[:, 2].max() > .1e-6
 
@@ -239,7 +241,7 @@ def test_single_support_tilts_with_every_world_source(source):
     """The floor slope at a single stand is the field's own central difference."""
     mech = xt.Environment().mechanics
     frame = xt.Frame.from_survey_angles(theta=.4)
-    mech.new_girder('stand', at=frame, supports=dict(x=[0.], y=[-.5], s=[0.], pad=[.01]))
+    mech.new_girder('stand', at=frame, supports=dict(x=[0.], y=[-.5], s=[0.], contact_width=[.02]))
     times = np.array([.025, .05])
     motion, _ = mech.compute_support_motion(source, time_s=times)
     foot = frame.XYZ + frame.E_matrix @ [0., -.5, 0.]
@@ -253,16 +255,16 @@ def test_single_support_tilts_with_every_world_source(source):
     np.testing.assert_allclose(motion.values[:, 0, 3], dy_ds, rtol=1e-12, atol=1e-24)
 
 
-def test_pad_sets_the_averaging_length_of_a_rough_field():
-    """With exp(-d/L) coherence the tilt is not a derivative: it scales as pad^-1/2."""
+def test_contact_width_sets_the_averaging_length_of_a_rough_field():
+    """With exp(-d/L) coherence the tilt is not a derivative: it scales as width^-1/2."""
     psd = M.PSD(frequency_hz=[.1, 1., 10., 50.], density=[1e-14, 1e-15, 1e-17, 1e-19],
                 seed=3, correlation_length_m=8., interpolation='loglog')
     field = M.VectorGroundMotion((None, psd, None))
     times = np.arange(1024) / 128
     tilts = []
-    for pad in (1e-2, 1e-4):
+    for width in (2e-2, 2e-4):
         mech = xt.Environment().mechanics
-        mech.new_girder('stand', at=xt.Frame(), supports=dict(**POINT, pad=[pad]))
+        mech.new_girder('stand', at=xt.Frame(), supports=dict(x=[0.], y=[0.], s=[0.], contact_width=width))
         motion, _ = mech.compute_support_motion(field, time_s=times)
         tilts.append(motion.values[:, 0, 5].std())
     assert tilts[1] / tilts[0] == pytest.approx(10., rel=.1)
@@ -272,7 +274,7 @@ def test_coincident_receivers_are_sampled_once_in_first_occurrence_order():
     mech = xt.Environment().mechanics
     mech.new_girder('a', at=xt.Frame.from_survey_angles(Z=2.), supports=POINT)
     mech.new_girder('b', at=xt.Frame.from_survey_angles(Z=1.), supports=POINT)
-    mech.new_girder('c', at=xt.Frame.from_survey_angles(Z=2.))
+    mech.new_girder('c', at=xt.Frame.from_survey_angles(Z=2.), supports=POINT)
     seen = []
 
     class Ground(RigidField):
@@ -296,9 +298,9 @@ def test_connection_table_shows_both_directions_and_round_trips():
     mech = xt.Environment().mechanics
     mech.new_bodies({
         'stand': dict(at=xt.Frame.from_survey_angles(Y=1.),
-                      supports=dict(x=[0., 0.], y=[-1., -1.], s=[-1., 1.])),
+                      supports=dict(contact_width=2e-3, x=[0., 0.], y=[-1., -1.], s=[-1., 1.])),
         'girder': dict(parent='stand', offset=(0., .3, 0.),
-                       supports=dict(x=[0.], y=[-.2], s=[.4])),
+                       supports=dict(contact_width=2e-3, x=[0.], y=[-.2], s=[.4])),
         'magnet': dict(parent='girder', offset=(0., .2, 0.)),
         'free': dict(at=xt.Frame()),
     })
@@ -330,7 +332,8 @@ def line_with_supported_girders():
     line = env.new_line(name='line', components=['q1', 'd', 'q2'])
     line.set_particle_ref('proton', p0c=7e12)
     girders = line.mechanics.new_girders({'g1': ['q1'], 'g2': ['q2']})
-    env.mechanics.set_supports(['g1'], dict(x=[0., 0.], y=[-.5, -.5], s=[-.5, .5]))
+    env.mechanics.set_supports(['g1'], dict(contact_width=2e-3, x=[0., 0.], y=[-.5, -.5], s=[-.5, .5]))
+    env.mechanics.set_supports(['g2'], POINT)
     return env, line, list(girders)
 
 
@@ -366,7 +369,7 @@ def test_native_rows_are_the_same_support_operator(ground):
     line.mechanics._prepare_for_tracking()
     assert line.mechanics._runtime.native_sources
     # 1e5 s is a whole number of periods of every line. The native rows keep
-    # the phase exact; the host pad difference amplifies phase roundoff there.
+    # the phase exact; the host contact difference amplifies phase roundoff there.
     for time_s in (.013, 1e5 + .013):
         line.mechanics._apply_for_tracking(time_s)
         actual = [getattr(line[name], field) for name in ('q1', 'q2') for field in fields]
