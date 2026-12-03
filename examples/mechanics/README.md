@@ -51,7 +51,12 @@ only the diagrams. First use may compile kernels in a source installation.
   attached span, and a body with only a `parent` uses the parent's datum.
   `at='element@start|centre|end'` and `at=s` use the reference path,
   `at='parent'` the parent's datum, and `at=Frame` a world placement. Every
-  centre lies on the reference path, including on curved elements. As for
+  centre lies on the reference path, including on curved elements. On a
+  closed ring, the attached span wraps across the origin if necessary;
+  ambiguous spans require an explicit `at`. Once a line has placed or
+  attached anything, `line.cycle()` of a closed ring keeps every world frame
+  and moves only the turn boundary; any other sequence or geometry change
+  requires reconstruction. As for
   aperture pipes, `at` never attaches anything. Only an explicit `elements`
   list or `line.mechanics.attach()` / `attach_bodies()` binds tracking maps.
   World and parent placements can be constructed in bulk before a line even
@@ -78,12 +83,18 @@ only the diagrams. First use may compile kernels in a source installation.
   displacement. One support suffices: it tilts with its patch. A body
   without supports rests on the floor at its datum. For smooth fields the
   pad is only a difference step; for fields with `exp(-d/L)` coherence it is
-  physical, and the tilt scales as `pad**-0.5`. Analytic waves (Harmonic or
-  Spectrum through PlaneWave or PointSource) reduce to exact per-coordinate
-  harmonics in the tracking kernel. A scalar field such as a PSD becomes a
-  floor field as a component of `VectorGroundMotion`; bound with
+  physical: the RMS tilt scales as `pad**-0.5` only once `n_modes` resolves
+  wavelengths near the pad, so check convergence in `n_modes`. Independent displacement
+  samples do not define a physical floor tilt; use scalar body-coordinate
+  noise for independent body motion. Finite analytic sources (including
+  PSDs with `method='modes'`) reduce to per-coordinate harmonics in the
+  tracking context. Correlated FFT fields use a dense spatial covariance;
+  finite modes avoid that quadratic receiver-space cost. A scalar field such
+  as a PSD becomes a floor field as a component of `VectorGroundMotion`; bound with
   `component=...` instead, a scalar source prescribes that body coordinate
-  directly and samples no supports. `compute_support_motion()` returns the
+  directly and samples no supports. The scalar component defaults to `y`;
+  omit `component` for world fields or six-coordinate sources.
+  `compute_support_motion()` returns the
   same motion with the fit residual, without binding anything. `mech.disable(source=...)` and
   `mech.enable(source=...)` take a name, regular expression, list or `True`,
   as for match targets.

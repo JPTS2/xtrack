@@ -127,7 +127,13 @@ for index, name in enumerate(bpm_names):
           f' {np.max(np.abs(bpm_y[:, index])) * 1e6:20.6f}'
           f' {weights[-1, index]:15.3f}')
 print('For pure vertical translation: measured y = fixed-frame y - BPM displacement.')
-print(f'Maximum discrepancy [nm]: {np.max(np.abs(bpm_y[valid]-expected[valid])) * 1e9:.6g}')
+
+# Report rounding-level differences as a bound, not as significant digits.
+discrepancy_nm = np.max(np.abs(bpm_y[valid] - expected[valid])) * 1e9
+if discrepancy_nm < 1e-10:
+    print('Maximum discrepancy [nm]: < 1e-10')
+else:
+    print(f'Maximum discrepancy [nm]: {discrepancy_nm:.6g}')
 
 ################################################################################
 # Sample a second independent launch at a different physical phase

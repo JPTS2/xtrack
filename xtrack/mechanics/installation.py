@@ -167,13 +167,13 @@ def _measurement_frames(manager, names, survey_at):
         for view in manager._line_views.values():
             if not view._attachments:
                 continue
+            # Validate first: a followed cycle updates the stored sequence.
+            view._check(allow_built_aperture=True)
             groups = {}
             for element in view._element_names:
                 attachment = view._attachments.get(element)
                 if attachment is not None and attachment['body'] in shortcuts:
                     groups.setdefault(attachment['body'], []).append(attachment)
-            if groups:
-                view._check(allow_built_aperture=True)
             for name, group in groups.items():
                 spans[name].append((view, group))
     result = {}

@@ -182,7 +182,7 @@ def test_mixed_sources_keep_native_evaluation_and_noncommuting_order(
 
     sources = [
         ('pitch', xt.mechanics.Harmonic(0.2, 0.0, np.pi / 2, unit='rad'), 'pitch'),
-        ('custom', CustomYaw(), 'y'),
+        ('custom', CustomYaw(), None),
         ('roll', xt.mechanics.Harmonic(0.4, 0.0, np.pi / 2, unit='rad'), 'roll'),
     ]
     for name, source, component in reversed(sources) if reverse else sources:
@@ -416,7 +416,8 @@ def _rigid_psd():
     (xt.mechanics.PointSource(_mode_psd(8), (2., 1., 12.), 10., 80.), {}),
 ], ids=['harmonic', 'spectrum', 'scalar_modes', 'floor_modes', 'region', 'rigid_modes',
         'plane_wave', 'point_spectrum', 'point_modes'])
-def test_native_sinusoids_equal_host_evaluation(source, options):
+@for_all_test_contexts
+def test_native_sinusoids_equal_host_evaluation(source, options, test_context):
     """Every finite analytic binding runs natively and equals its host evaluation."""
     env = xt.Environment()
     names = []
@@ -426,7 +427,7 @@ def test_native_sinusoids_equal_host_evaluation(source, options):
         names += [f'q{i}', f'd{i}']
     line = env.new_line(name='beam', components=names)
     line.set_particle_ref('proton', p0c=7e12)
-    line.build_tracker()
+    line.build_tracker(_context=test_context)
     supports = dict(x=[-.3, .3, 0.], y=[-.5]*3, s=[-.2, -.2, .3])
     for i in range(4):
         line.mechanics.new_girder(f'g{i}', elements=[f'q{i}'], supports=supports if i % 2 else None)
@@ -468,3 +469,30 @@ def test_native_plane_wave_fit_is_exact_at_a_large_travel_delay():
         index = list(runtime.names).index('floor')
         # The body's s axis follows the fitted floor slope dy/ds: rotation entry R[1, 2].
         assert local[index, 3 + 5] == pytest.approx(slope, rel=1e-10, abs=1e-20)
+
+
+@for_all_test_contexts
+def test_shared_phasors_and_zero_analytic_sources(test_context):
+    """Identical phase blocks are reused without merging source rotations."""
+    env, line = make_line(test_context)
+    mech = env.mechanics
+    mech.add_source('first', xt.mechanics.Harmonic(1e-7, 5., .2), targets='floor')
+    mech.add_source('second', xt.mechanics.Harmonic(2e-7, 5., .4), targets='g',
+                    component='x')
+    mech.add_source('zero', xt.mechanics.Harmonic(0., 9.), targets='g')
+    line.mechanics.apply(time_s=.1)
+    expected = alignment(line)
+    runtime = PreparedMechanics(line.mechanics)
+    assert runtime.n_phasors == 1
+    runtime.apply(.1)
+    runtime.finish()
+    np.testing.assert_allclose(alignment(line), expected, atol=3e-17, rtol=0.)
+
+    mech.disable(source=['first', 'second'])
+    line.mechanics.apply(time_s=.1)
+    expected = alignment(line)
+    runtime = PreparedMechanics(line.mechanics)
+    assert runtime.n_phasors == 0
+    runtime.apply(.1)
+    runtime.finish()
+    np.testing.assert_array_equal(alignment(line), expected)

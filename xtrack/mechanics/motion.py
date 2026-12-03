@@ -501,8 +501,9 @@ def _patch_points(supports):
     """Support points and their in-plane patch points, support-major.
 
     Each support adds four points at +-pad along two tangents of its surface.
-    The square's second moment is isotropic in the plane, so the fit does not
-    depend on which tangents are chosen.
+    The patch's second moment is isotropic in the plane. For an affine
+    displacement field the fit does not depend on which tangents are chosen;
+    a finite patch in a nonlinear field can depend on that choice.
     """
     points, normals, pads = supports[:, :3], supports[:, 3:6], supports[:, 6]
     other = np.where(np.abs(normals[:, :1]) < .9, [[1., 0., 0.]], [[0., 1., 0.]])
@@ -525,7 +526,8 @@ class SupportOperator:
 
     receivers: np.ndarray
     matrix: np.ndarray
-    misfit: np.ndarray
+    support_points: np.ndarray
+    axes: np.ndarray
 
     @classmethod
     def from_body(cls, frame, supports):
@@ -541,17 +543,28 @@ class SupportOperator:
         if np.linalg.matrix_rank(design, tol=1e-12 * np.linalg.norm(design, 2)) < 6:
             raise ValueError('Support patches do not determine a rigid motion')
         fit = np.linalg.pinv(design, rcond=1e-12)
-        world_to_local = np.kron(np.eye(len(local)), axes.T)
-        # Misfit is evaluated at the support points, the first of each patch.
-        rows = (np.arange(0, len(local), 5)[:, None] * 3 + np.arange(3)).ravel()
-        misfit = (np.eye(len(design)) - design @ fit)[rows] @ world_to_local
         # Survey pitch has the opposite sign to a right-handed X rotation.
         fit[3] *= -1.
+        matrix = fit.reshape(6, len(local), 3) @ axes.T
+        # A world component a coordinate cannot see leaves only rounding residue;
+        # zero the whole block so it is neither stored nor evaluated natively.
+        block = np.abs(matrix).max(axis=1)
+        blind = block <= 64 * np.finfo(float).eps * block.max(axis=1, keepdims=True)
+        matrix = np.where(blind[:, None, :], 0., matrix)
         return cls(
             receivers=frozen_array(local @ axes.T + frame[:3, 3]),
-            matrix=frozen_array((fit @ world_to_local).reshape(6, len(local), 3)),
-            misfit=frozen_array(misfit.reshape(-1, 3, len(local), 3)),
+            matrix=frozen_array(matrix),
+            support_points=frozen_array(supports[:, :3]),
+            axes=frozen_array(axes),
         )
+
+    def residual(self, values, coordinates):
+        """RMS misfit at support centres without a dense residual projector."""
+        measured = values[:, ::5] @ self.axes
+        rotation = coordinates[:, 3:] * [-1., 1., 1.]
+        fitted = coordinates[:, None, :3] + np.cross(
+            rotation[:, None, :], self.support_points[None, :, :])
+        return np.sqrt(np.mean(np.sum((measured - fitted)**2, axis=2), axis=1))
 
 
 @dataclass(frozen=True)
@@ -582,10 +595,9 @@ class WorldPlan:
         return np.stack([np.einsum('irj,trj->ti', operator.matrix, values[:, index])
                          for operator, index in zip(self.operators, self.indices)], axis=1)
 
-    def residual(self, values):
+    def residual(self, values, coordinates):
         """RMS support displacement each body cannot follow rigidly (times, bodies) [m]."""
-        return np.stack([
-            np.sqrt(np.mean(np.sum(np.einsum(
-                'sirj,trj->tsi', operator.misfit, values[:, index])**2, axis=2), axis=1))
-            for operator, index in zip(self.operators, self.indices)], axis=1)
+        return np.stack([operator.residual(values[:, index], coordinates[:, i])
+                         for i, (operator, index) in enumerate(
+                             zip(self.operators, self.indices))], axis=1)
 

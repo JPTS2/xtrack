@@ -317,6 +317,7 @@ class PreparedMechanics:
         self.live_values = {}
         offset = 0
         phasors, coefficients = [], []
+        phase_blocks = {}
         coefficient_count = 0
 
         for item in self.sources:
@@ -336,19 +337,25 @@ class PreparedMechanics:
             self.native_sources.append(item)
             self._bounded_native |= item.name in recorded
             frequencies, delays, values = sinusoids
-            shared = not np.any(delays)
-            if shared:
-                first = len(phasors)
-                phasors.extend((frequency, 0.) for frequency in frequencies)
+            # Keep contiguous mode rows for the dot products. Reuse an
+            # identical frequency block and delay across bodies/bindings.
+            frequency_key = frequencies.tobytes()
             used = np.any(values != 0, axis=0)
             coefficients.append(values.transpose(1, 2, 0)[used].ravel())
             del sinusoids, values
             for column, body in enumerate(item.indices):
-                if not shared:
+                components = np.flatnonzero(used[column])
+                if not len(components):
+                    continue
+                key = (frequency_key, float(delays[column]))
+                if key not in phase_blocks:
                     first = len(phasors)
+                    phase_blocks[key] = first
                     phasors.extend((frequency, delays[column]) for frequency in frequencies)
+                else:
+                    first = phase_blocks[key]
                 # One source contributes one increment: -1 starts it, -2 continues.
-                for index, component in enumerate(np.flatnonzero(used[column])):
+                for index, component in enumerate(components):
                     rows[body].append((-1 if index == 0 else -2,
                                        (component, first, len(frequencies), coefficient_count)))
                     coefficient_count += len(frequencies)
@@ -370,6 +377,8 @@ class PreparedMechanics:
         packed = (coefficients[0] if len(coefficients) == 1
                   else np.concatenate(coefficients or [np.zeros(1, complex)]))
         del coefficients
+        if not packed.size:
+            packed = np.zeros(1, complex)
         self.source_coefficients = array(packed.view(np.float64))
         del packed
         self.n_phasors = len(phasors)

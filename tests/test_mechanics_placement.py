@@ -115,18 +115,39 @@ def test_survey_centre_shortcut_matches_the_construction_datum_on_a_bend():
     np.testing.assert_allclose(recovered.values, expected.values, atol=2e-14, rtol=0)
 
 
-def test_spans_across_the_ring_origin_need_an_explicit_at():
+def test_ring_span_midpoint_is_invariant_under_cycling():
+    """A unique short span retains its physical reference across the origin."""
+    def make_ring():
+        env = xt.Environment()
+        env.new('b', xt.Bend, length=1., angle=np.pi / 2)
+        for index in range(4):
+            env.new(f'q{index}', xt.Quadrupole, length=.4)
+        return env.new_line(components=[name for index in range(4)
+                            for name in (f'q{index}', 'b')])
+
+    nominal = make_ring()
+    survey = nominal.survey(include_element_frames=True)
+    expected = nominal.mechanics.new_girder('g', elements=['q3', 'q0'])
+    for first in ('q0', 'q1', 'q2', 'q3'):
+        cycled = make_ring()
+        cycled.cycle(first, inplace=True)
+        cycled.mechanics.set_reference_frame(survey.get_frame(first, which='ref_start'))
+        body = cycled.mechanics.new_girder('g', elements=['q3', 'q0'])
+        np.testing.assert_allclose(body.nominal_frame.matrix, expected.nominal_frame.matrix,
+                                   atol=2e-14, rtol=0)
+
+
+def test_ambiguous_ring_span_needs_an_explicit_at():
     env = xt.Environment()
     env.new('b', xt.Bend, length=1., angle=np.pi / 2)
     for index in range(4):
         env.new(f'q{index}', xt.Quadrupole, length=.4)
     ring = env.new_line(components=[name for index in range(4) for name in (f'q{index}', 'b')])
     line_mech = ring.mechanics
-    assert line_mech.new_girder('inside', elements=['q1', 'q2']).nominal_frame is not None
-    with pytest.raises(ValueError, match='ring origin'):
-        line_mech.new_girder('across', elements=['q3', 'q0'])
-    assert 'across' not in env.mechanics.bodies
-    line_mech.new_girder('across', elements=['q3', 'q0'], at='q0@start')
+    with pytest.raises(ValueError, match='ambiguous circular span'):
+        line_mech.new_girder('ambiguous', elements=['q0', 'q2'])
+    assert not env.mechanics.bodies
+    line_mech.new_girder('explicit', elements=['q0', 'q2'], at='q0@start')
     # An open line has no origin to cross.
     env = xt.Environment()
     env.new('q0', xt.Quadrupole, length=.4)
@@ -134,3 +155,69 @@ def test_spans_across_the_ring_origin_need_an_explicit_at():
     env.new('d', xt.Drift, length=1.)
     open_line = env.new_line(components=['q0', 'd', 'd', 'd', 'q1'])
     open_line.mechanics.new_girder('long', elements=['q0', 'q1'])
+
+
+def cycle_ring():
+    env = xt.Environment()
+    env.new('b', xt.Bend, length=1., angle=np.pi / 2)
+    for index in range(4):
+        env.new(f'q{index}', xt.Quadrupole, length=.4, k1=.01)
+    line = env.new_line(name='ring', components=[
+        name for index in range(4) for name in (f'q{index}', 'b')])
+    line.set_particle_ref('proton', p0c=7e12)
+    line.build_tracker()
+    return env, line
+
+
+def cycle_fields(line):
+    from xtrack.mechanics.runtime import FIELDS
+    return np.array([[getattr(line[name], field) for field in FIELDS]
+                     for name in ('q1', 'q2')])
+
+
+@pytest.mark.parametrize('first', ['q1', 'q2', 'q3'])
+def test_cycling_a_ring_keeps_world_frames(first):
+    env, line = cycle_ring()
+    datum = env.mechanics.new_girder('datum', at='q2@centre', line=line)
+    line.mechanics.new_girder('g', elements=['q1', 'q2'])
+    rigid = np.zeros((2, 1, 6))
+    rigid[:, 0] = [2e-6, -1e-6, 3e-6, 4e-6, -5e-6, 6e-6]
+    env.mechanics.add_source('tilt', xt.mechanics.RigidMotion([0., 1e3], rigid), targets='g')
+    line.mechanics.enable_vibrations()
+    line.track(line.build_particles(), num_turns=1)
+    expected = cycle_fields(line)
+    assert np.count_nonzero(expected) > 10
+    _, fresh = cycle_ring()
+    later = fresh.mechanics.new_girder('later', elements=['q3']).nominal_frame.matrix
+
+    line.cycle(first)
+    again = env.mechanics.new_girder('again', at='q2@centre', line=line)
+    np.testing.assert_allclose(again.nominal_frame.matrix, datum.nominal_frame.matrix,
+                               atol=1e-14, rtol=0)
+    np.testing.assert_allclose(line.mechanics.new_girder('later', elements=['q3'])
+                               .nominal_frame.matrix, later, atol=1e-14, rtol=0)
+    line.track(line.build_particles(), num_turns=1)
+    assert line.mechanics._runtime is not None
+    np.testing.assert_allclose(cycle_fields(line), expected, atol=1e-20, rtol=1e-12)
+
+
+def test_cycling_after_placement_alone_keeps_the_datum():
+    env, line = cycle_ring()
+    datum = env.mechanics.new_girder('datum', at='q2@centre', line=line)
+    with pytest.raises(ValueError, match='before placing or attaching'):
+        line.mechanics.set_reference_frame(xt.Frame())
+    line.cycle('q1')
+    again = env.mechanics.new_girder('again', at='q2@centre', line=line)
+    np.testing.assert_allclose(again.nominal_frame.matrix, datum.nominal_frame.matrix,
+                               atol=1e-14, rtol=0)
+
+
+def test_cycling_an_open_line_after_placement_is_rejected():
+    env = xt.Environment()
+    env.new('q0', xt.Quadrupole, length=.4)
+    env.new('q1', xt.Quadrupole, length=.4)
+    line = env.new_line(components=['q0', 'q1'])
+    env.mechanics.new_girder('datum', at='q1@centre', line=line)
+    line.cycle('q1')
+    with pytest.raises(ValueError, match='Line sequence changed'):
+        env.mechanics.new_girder('again', at='q1@centre', line=line)

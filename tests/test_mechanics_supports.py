@@ -86,6 +86,19 @@ def test_set_supports_copies_per_body_and_is_atomic():
     assert mech['b'].supports is not None
 
 
+def test_support_assignment_rejects_foreign_body_with_same_name():
+    """The same name in another environment is not the same physical body."""
+    env, other = xt.Environment(), xt.Environment()
+    first = env.mechanics.new_girder('g', at=xt.Frame())
+    foreign = other.mechanics.new_girder('g', at=xt.Frame())
+    with pytest.raises(ValueError, match='belong to this environment'):
+        env.mechanics.set_supports(foreign, POINT)
+    with pytest.raises(ValueError, match='belong to this environment'):
+        env.mechanics.get_connection_table(body=foreign)
+    assert first.supports is None
+    assert foreign.supports is None
+
+
 @pytest.mark.parametrize('layout', [
     POINT,
     dict(x=[0., 0.], y=[-.5, -.5], s=[-.9, .9]),
@@ -106,6 +119,70 @@ def test_rigid_floor_motion_is_followed_exactly(layout):
     np.testing.assert_allclose(motion.values[0, 0, 3:], local_rotation * [-1., 1., 1.],
                                rtol=0, atol=1e-18)
     assert residual.max() < 1e-18
+
+
+def test_many_supports_retain_linear_fit_storage():
+    """A detailed support layout needs no square receiver projector."""
+    env = xt.Environment()
+    count = 1000
+    angle = np.linspace(0., 2*np.pi, count, endpoint=False)
+    env.mechanics.new_girder('g', at=xt.Frame(), supports=dict(
+        x=np.cos(angle), y=np.full(count, -.5), s=np.sin(angle)))
+    field = RigidField(np.array([1e-6, -2e-6, 3e-6]),
+                       np.array([4e-6, -5e-6, 6e-6]), origin=np.zeros(3))
+    motion, residual = env.mechanics.compute_support_motion(field, time_s=[0., 1.])
+    np.testing.assert_allclose(motion.values[0, 0],
+                               [1e-6, -2e-6, 3e-6, -4e-6, -5e-6, 6e-6],
+                               rtol=0, atol=1e-18)
+    assert residual.max() < 1e-18
+
+
+class QuadraticField:
+    frame, unit = 'world', 'm'
+
+    def evaluate(self, time_s, positions_m):
+        x, y, z = np.asarray(positions_m).T
+        u = np.stack([1e-6 * z**2, 2e-6 * x * z + 3e-7 * x**2, -1e-6 * y * x], axis=1)
+        return np.asarray(time_s)[:, None, None] * u[None]
+
+
+def test_support_residual_matches_an_independent_least_squares_fit():
+    """A curved floor leaves a misfit; it is the rigid fit's, not a projector's."""
+    from xtrack.mechanics.motion import _patch_points
+
+    env = xt.Environment()
+    frame = xt.Frame.from_survey_angles(X=3., Y=.2, Z=-7., theta=.4, phi=.1, psi=-.2)
+    body = env.mechanics.new_girder('g', at=frame, supports=dict(
+        x=[-.3, .4, -.2, .5], y=[-.5, -.4, -.6, -.5], s=[-.7, -.5, .6, .8]))
+    times = np.array([1., 2.])
+    motion, residual = env.mechanics.compute_support_motion(QuadraticField(), time_s=times)
+    local = _patch_points(body._supports)
+    axes, origin = body._nominal[:3, :3], body._nominal[:3, 3]
+    design = np.concatenate([np.concatenate([np.eye(3), np.array(
+        [[0, z, -y], [-z, 0, x], [y, -x, 0]])], axis=1) for x, y, z in local])
+    for k, displacement in enumerate(
+            QuadraticField().evaluate(times, local @ axes.T + origin) @ axes):
+        solution = np.linalg.lstsq(design, displacement.ravel(), rcond=None)[0]
+        misfit = (displacement - (design @ solution).reshape(-1, 3))[::5]
+        expected = np.sqrt(np.mean(np.sum(misfit**2, axis=1)))
+        assert expected > 1e-8
+        np.testing.assert_allclose(residual[k, 0], expected, rtol=1e-12, atol=0)
+        np.testing.assert_allclose(motion.values[k, 0, :3], solution[:3], rtol=1e-12, atol=0)
+        np.testing.assert_allclose(motion.values[k, 0, 3:], solution[3:] * [-1., 1., 1.],
+                                   rtol=1e-12, atol=0)
+
+
+def test_structural_zeros_of_the_support_operator_are_exact():
+    """Rounding residue must not keep an unused coordinate in the native stream."""
+    from xtrack.mechanics.motion import SupportOperator
+
+    env = xt.Environment()
+    body = env.mechanics.new_girder('g', at=xt.Frame(), supports=dict(
+        x=[-.3, .3, 0.], y=[-.5, -.5, -.5], s=[-.8, -.8, .8]))
+    matrix = SupportOperator.from_body(body._nominal, body._supports).matrix
+    # Yaw is blind to vertical floor motion of a level body.
+    assert not np.any(matrix[4, :, 1])
+    assert np.all(np.abs(matrix[4, :, [0, 2]]).max(axis=1) > 0)
 
 
 @pytest.mark.parametrize('waveform', [

@@ -129,8 +129,8 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
     return 6.283185307179586476925286766559 * ((fraction - rint(fraction)) + (residual - rint(residual))) + phase;
 }
 
-/* One phase per distinct (frequency, delay): sin and cos, shared by every
- * analytic row that refers to it. The delay is subtracted from time first. */
+/* One phase per prepared (frequency, delay) entry: sin and cos, shared by
+ * every analytic row referring to it. The delay is subtracted from time first. */
 /*gpukern*/ void mechanics_source_phasors(
         const int64_t n,
         /*gpuglmem*/ const double* phasors,
