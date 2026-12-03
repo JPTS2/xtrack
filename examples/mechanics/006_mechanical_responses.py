@@ -7,6 +7,7 @@
 # Required packages
 ################################################################################
 import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle
 import numpy as np
 import xtrack as xt
 
@@ -15,162 +16,326 @@ import xtrack as xt
 ################################################################################
 
 ########################################
-# Contact footprint and floor input
+# Illustrative mechanical assembly
 ########################################
-FEET_LOCAL_M = [(-.3,-.5,-1.), (.3,-.5,-1.), (-.3,-.5,1.), (.3,-.5,1.)]
-FLOOR_PEAK_M = 50e-9
-FLOOR_HZ     = 10.
-N_SAMPLES    = 1001
-DURATION_S   = 2.                       # Integer cycles for periodic response replay
-DT_S         = DURATION_S / N_SAMPLES
-INSPECT_S    = .12
+QUAD_LENGTH_M   = .5
+BPM_GAP_M       = .15
+GIRDER_Y_M      = -.35
+GIRDER_HEIGHT_M = .2
+GIRDER_LENGTH_M = 2.2
+MAGNET_HEIGHT_M = .3
+FLOOR_Y_M       = -.75
 
 ########################################
-# Illustrative vertical response of a loaded two-mass support
+# Floor displacement and record grid
 ########################################
-GIRDER_MASS_KG = 500.
-MAGNET_MASS_KG = 150.
-GIRDER_HZ      = 12.
-MAGNET_HZ      = 35.
-BPM_HZ         = 80.
-DAMPING        = .15
+FLOOR_PEAK_M    = [50e-9, 20e-9, 10e-9]
+FLOOR_HZ        = [10., 35., 80.]
+N_SAMPLES       = 1000
+DURATION_S      = 2.                    # Integer cycles for periodic replay
+DT_S            = DURATION_S / N_SAMPLES
+INSPECT_TIME_S  = .12
+
+########################################
+# Illustrative conditional response parameters
+########################################
+GIRDER_MASS_KG  = 500.
+MAGNET_MASS_KG  = 150.
+GIRDER_HZ       = 12.                   # Unloaded frequency used to set stiffness
+MAGNET_HZ       = 35.
+BPM_HZ          = 80.
+DAMPING         = .15
 
 ################################################################################
-# Build the mounting hierarchy
+# Setup
 ################################################################################
+
+########################################
+# Build the design line
+########################################
 env = xt.Environment()
-env.new('q', xt.Quadrupole, length = .5, k1 = .1)
+env.new('q', xt.Quadrupole, length = QUAD_LENGTH_M, k1 = .1)
+env.new('gap', xt.Drift, length = BPM_GAP_M)
 env.elements['bpm'] = xt.BeamStatsMonitor(stop_at_turn = 1, stats = ['mean_y'])
-line = env.new_line(name = 'line', components = ['q', 'bpm'])
-mech = env.mechanics
-girder = mech.new_girder('girder', anchor = xt.Frame.from_survey_angles(Z = .25),
-                         feet_local_m = FEET_LOCAL_M)
-magnet = mech.new_body('magnet', parent = girder, kind = 'magnet',
-                        mount = xt.Frame(), elements = ['q'], line = line)
-pickup = mech.new_body('pickup', parent = magnet, kind = 'pickup',
-                        mount = xt.Frame.from_survey_angles(Z = .25), elements = ['bpm'], line = line)
+line = env.new_line(
+    name       = 'line',
+    components = ['q', 'gap', 'bpm'],
+)
+
+########################################
+# Define the mechanical hierarchy
+########################################
+mech      = env.mechanics
+line_mech = line.mechanics
+line_mech.adopt_reference()
+
+girder = line_mech.new_girder(
+    'girder',
+    at            = 'q@center',
+    anchor_offset = (0., GIRDER_Y_M, 0.),
+)
+magnet = line_mech.new_body(
+    'magnet',
+    parent   = girder,
+    kind     = 'magnet',
+    mount    = (0., -GIRDER_Y_M, 0.),
+    elements = ['q'],
+)
+pickup = line_mech.new_body(
+    'pickup',
+    parent   = magnet,
+    kind     = 'pickup',
+    mount    = (0., 0., QUAD_LENGTH_M / 2 + BPM_GAP_M),
+    elements = ['bpm'],
+)
 
 ################################################################################
-# Sample the floor and fit a rigid support at its four contacts
+# Specify the input ground motion
 ################################################################################
-times = np.arange(N_SAMPLES) * DT_S
-wave = xt.mechanics.PlaneWave(
+
+########################################
+# Sample the ground field at the girder reference
+########################################
+# This example uses uniform vertical motion and an effective floor input.
+# Contact geometry is not required. No rotation is inferred from a single point.
+times    = np.arange(N_SAMPLES) * DT_S
+waveform = xt.mechanics.Spectrum(
     amplitude    = FLOOR_PEAK_M,
     frequency_hz = FLOOR_HZ,
-    speed_m_s    = 40.,
-    direction    = (1., 0., 1.),
-    polarization = (0., 1., 0.),
 )
-floor = xt.mechanics.sample_field(wave, time_s = times, positions_m = girder.nominal_feet_m)
-fitted, residual = floor.fit_rigid_bodies(
-    frames = [girder.nominal_frame], feet_local_m = FEET_LOCAL_M,
+floor = xt.mechanics.sample_field(
+    waveform,
+    time_s      = times,
+    positions_m = [girder.nominal_frame.XYZ],
+)
+base = floor.to_rigid_motion(
+    frames       = [girder.nominal_frame],
     target_names = (girder.name,),
 )
 
-########################################
-# Isolate translation y for the scalar response model
-########################################
-# The fit also returns rotations and contact mismatch. Here the three response
-# stages are defined for vertical translation only, not for all six channels.
-vertical = np.zeros_like(fitted.values)
-vertical[:, :, 1] = fitted.values[:, :, 1]
-base = xt.mechanics.RigidMotion(times, vertical, (girder.name,))
+################################################################################
+# Define the transfer functions
+################################################################################
 
-################################################################################
-# Define the loaded girder, magnet and pickup responses
-################################################################################
+########################################
+# Loaded girder and magnet model
+########################################
+# The two-mass model supplies conditional absolute displacement ratios.
+# It accounts for the magnet loading the girder, with no independent magnet force.
 omega_g = 2 * np.pi * GIRDER_HZ
 omega_m = 2 * np.pi * MAGNET_HZ
+
 parameters = dict(
     girder_mass_kg       = GIRDER_MASS_KG,
     magnet_mass_kg       = MAGNET_MASS_KG,
-    floor_stiffness_n_m = GIRDER_MASS_KG * omega_g**2,
+    floor_stiffness_n_m  = GIRDER_MASS_KG * omega_g**2,
     magnet_stiffness_n_m = MAGNET_MASS_KG * omega_m**2,
-    floor_damping_ns_m  = 2 * DAMPING * GIRDER_MASS_KG * omega_g,
-    magnet_damping_ns_m = 2 * DAMPING * MAGNET_MASS_KG * omega_m,
+    floor_damping_ns_m   = 2 * DAMPING * GIRDER_MASS_KG * omega_g,
+    magnet_damping_ns_m  = 2 * DAMPING * MAGNET_MASS_KG * omega_m,
 )
-floor_to_girder = xt.mechanics.LoadedTwoMass(**parameters, stage = 'floor_to_girder')
+floor_to_girder  = xt.mechanics.LoadedTwoMass(**parameters, stage = 'floor_to_girder')
 girder_to_magnet = xt.mechanics.LoadedTwoMass(**parameters, stage = 'girder_to_magnet')
 
 ########################################
-# Supply a sampled complex pickup transfer function
+# Supply a tabulated complex BPM response
 ########################################
-# Illustrative table generated from an oscillator; measured complex response
-# data can be supplied in the same way. Include the complete record band.
+# A response table contains complex H(f), not just the gain. Here it is generated
+# from an illustrative oscillator; a measured response can be supplied instead.
+# The pickup is taken to have negligible reaction loading on the magnet.
+bpm_oscillator = xt.mechanics.BaseExcitedOscillator(
+    frequency_hz  = BPM_HZ,
+    damping_ratio = DAMPING,
+)
 response_f = np.linspace(0., .5 / DT_S, 251)
-response_h = xt.mechanics.BaseExcitedOscillator(BPM_HZ, DAMPING).evaluate(response_f)
-magnet_to_pickup = xt.mechanics.TabulatedResponse(response_f, response_h)
+response_h = bpm_oscillator.evaluate(response_f)
+
+magnet_to_pickup = xt.mechanics.TabulatedResponse(
+    frequency_hz = response_f,
+    response     = response_h,
+)
+
+################################################################################
+# Propagate the motion through the hierarchy
+################################################################################
 
 ########################################
-# Propagate one common record through all three stages
+# Compute the absolute response at each physical reference point
 ########################################
-# These are conditional responses: no separate force acts on the magnet and
-# pickup reaction loading is neglected. FFT filtering uses periodic replay.
+# Offline FFT filtering assumes periodic replay of the supplied record.
 girder_motion = base.through(floor_to_girder)
-magnet_carried = girder_motion.transport(from_frames = [girder.nominal_frame],
-    to_frames = [magnet.nominal_frame], target_names = (magnet.name,))
+
+# Transport the carried motion to the magnet's nominal reference frame.
+magnet_carried = girder_motion.transport(
+    from_frames  = [girder.nominal_frame],
+    to_frames    = [magnet.nominal_frame],
+    target_names = (magnet.name,),
+)
 magnet_motion = magnet_carried.through(girder_to_magnet)
-pickup_carried = magnet_motion.transport(from_frames = [magnet.nominal_frame],
-    to_frames = [pickup.nominal_frame], target_names = (pickup.name,))
+
+# The BPM is at a different longitudinal port on the magnet assembly.
+pickup_carried = magnet_motion.transport(
+    from_frames  = [magnet.nominal_frame],
+    to_frames    = [pickup.nominal_frame],
+    target_names = (pickup.name,),
+)
 pickup_motion = pickup_carried.through(magnet_to_pickup)
 
 ########################################
-# Bind the differential child responses, not the absolute response twice
+# Apply only the relative motion at child mounts
 ########################################
-for name, motion in [('girder_response', girder_motion),
-                     ('magnet_relative', magnet_motion.relative_to(magnet_carried)),
-                     ('pickup_relative', pickup_motion.relative_to(pickup_carried))]:
-    mech.add_source(name, motion, targets = motion.target_names)
-mech.apply(time_s = INSPECT_S)
+# Children already inherit the motion of their parent. Binding their total
+# response again would count the parent's motion twice.
+magnet_relative = magnet_motion.relative_to(magnet_carried)
+pickup_relative = pickup_motion.relative_to(pickup_carried)
+
+mech.add_source('girder_response', girder_motion, targets = [girder.name])
+mech.add_source('magnet_relative', magnet_relative, targets = [magnet.name])
+mech.add_source('pickup_relative', pickup_relative, targets = [pickup.name])
+mech.apply(time_s = INSPECT_TIME_S)
 
 ################################################################################
-# Compare all response stages and the contact mismatch
+# Inspect the response and installed alignments
 ################################################################################
+
+########################################
+# Compare the absolute and differential motion
+########################################
 records = (base, girder_motion, magnet_motion, pickup_motion)
-labels  = ('Fitted floor y', 'Girder', 'Magnet', 'Pickup')
-print('Loaded support: one scalar vertical response path\n------------------------------------------------')
-print(f'Four-contact rigid-fit residual RMS [nm]: {np.sqrt(np.mean(residual**2))*1e9:.3f}')
-print('The fitted rotations are not passed through the vertical transfer model.')
-print(f'{"Port":<18} {"Record RMS [nm]":>18} {"At selected time [nm]":>23}')
-for label, motion in zip(labels, records):
-    y = motion.values[:,0,1]
-    print(f'{label:<18} {np.std(y)*1e9:18.3f} {np.interp(INSPECT_S,times,y)*1e9:23.3f}')
-print('The child source contains only motion relative to its carried parent port.')
+labels  = ('Floor input', 'Girder', 'Magnet', 'BPM')
+colours = ('.35', '#c39040', 'tab:blue', 'tab:green')
+print('Mechanical hierarchy\n--------------------')
+mech.get_table().cols['name kind parent'].show()
+print('\nGround input\n------------')
+print('Uniform vertical displacement; no explicit contact geometry.')
+print('See example 007 for explicit support and contact arrangements.')
+
+rms     = np.array([np.std(record.values[:, 0, 1]) for record in records]) * 1e9
+at_time = np.array([np.interp(INSPECT_TIME_S, times, record.values[:, 0, 1])
+                    for record in records]) * 1e9
+response_table = xt.Table(
+    data = {
+        'name':     np.array(labels),
+        'RMS [nm]': rms,
+        'Y [nm]':   at_time,
+    },
+)
+print(f'\nAbsolute vertical response at t = {INSPECT_TIME_S:g} s\n'
+      '--------------------------------------------')
+response_table.show(maxwidth = 'full', digits = 3, fixed = 'f')
 
 ########################################
-# Plot contact geometry and the absolute and relative response
+# Read the applied element poses
 ########################################
-fig, axes = plt.subplots(2, 2, figsize = (10, 6.5))
-ax = axes[0,0]
-feet = np.asarray(FEET_LOCAL_M)
-ax.scatter(feet[:,2], feet[:,0], color = 'tab:blue', s = 55, label = 'Floor contacts')
-ax.scatter(0., 0., marker = 'D', color = '0.3', label = 'Girder reference')
-index = np.argmin(np.abs(times - INSPECT_S))
-for name, foot, dy in zip('ABCD', feet, floor.values[index,:,1]):
-    ax.annotate(f'{name}: {dy*1e9:+.1f} nm', (foot[2], foot[0]),
-                xytext = (5, 8), textcoords = 'offset points', fontsize = 8)
-ax.set(xlabel = 'Local s [m]', ylabel = 'Local x [m]', title = f'Floor inputs at {times[index]*1e3:.1f} ms',
-       xlim = (-1.3,1.5), ylim = (-.5,.55))
-ax.set_aspect('equal')
-ax.legend(fontsize = 9)
-ax = axes[0,1]
-freq = np.geomspace(.5, 100., 300)
-for response, label in [(floor_to_girder,'Floor → girder'), (girder_to_magnet,'Girder → magnet'),
-                        (magnet_to_pickup,'Magnet → pickup')]:
-    ax.semilogx(freq, np.abs(response.evaluate(freq)), label = label)
-ax.set(xlabel = 'Frequency [Hz]', ylabel = '|H| [m/m]', title = 'Conditional stage gains')
-ax.legend(fontsize = 9)
-mask = times <= .5
-ax = axes[1,0]
-for label, motion in zip(labels, records):
-    ax.plot(times[mask], motion.values[mask,0,1]*1e9, label = label)
-ax.set(xlabel = 'Time [s]', ylabel = 'Displacement [nm]', title = 'Absolute vertical motion')
-ax.legend(fontsize = 8)
-ax = axes[1,1]
-for label, motion in [('Magnet relative to girder', magnet_motion.relative_to(magnet_carried)),
-                      ('Pickup relative to magnet', pickup_motion.relative_to(pickup_carried))]:
-    ax.plot(times[mask], motion.values[mask,0,1]*1e9, label = label)
-ax.set(xlabel = 'Time [s]', ylabel = 'Displacement [nm]', title = 'Differential motion at the mounts')
-ax.legend(fontsize = 8)
+applied = line_mech.get_applied_table()
+readback = xt.Table(
+    data = {
+        'name':            applied.name,
+        'body':            applied.body,
+        'Expected Y [nm]': at_time[2:],
+        'Applied Y [nm]':  applied.Y * 1e9,
+    },
+)
+print('\nRequested versus applied dynamic placement\n------------------------------------------')
+readback.show(maxwidth = 'full', digits = 3, fixed = 'f')
+
+################################################################################
+# Plot the physical response hierarchy
+################################################################################
+
+########################################
+# Show the nominal bodies and effective floor input in elevation
+########################################
+fig, ax = plt.subplots(figsize = (8., 4.))
+ax.add_patch(Rectangle((-1.2, FLOOR_Y_M-.07), 2.4, .07,
+                       facecolor = '.75', edgecolor = '.4'))
+
+# The dashed arrow denotes the input to the response, not a specified footing.
+ax.annotate('', xy = (0., GIRDER_Y_M-GIRDER_HEIGHT_M/2),
+            xytext = (0., FLOOR_Y_M), arrowprops = dict(arrowstyle = '->',
+            linestyle = '--', color = '.3'))
+ax.text(.08, (FLOOR_Y_M + GIRDER_Y_M - GIRDER_HEIGHT_M/2)/2,
+        'Effective response\n(support geometry unspecified)', va = 'center', fontsize = 9)
+ax.add_patch(Rectangle((-GIRDER_LENGTH_M/2, GIRDER_Y_M-GIRDER_HEIGHT_M/2),
+                       GIRDER_LENGTH_M, GIRDER_HEIGHT_M,
+                       facecolor = colours[1], edgecolor = '.25'))
+ax.add_patch(Rectangle((-.075, GIRDER_Y_M+GIRDER_HEIGHT_M/2), .15,
+                       -MAGNET_HEIGHT_M/2-GIRDER_Y_M-GIRDER_HEIGHT_M/2,
+                       facecolor = '.55', edgecolor = '.3'))
+ax.add_patch(Rectangle((-QUAD_LENGTH_M/2, -MAGNET_HEIGHT_M/2),
+                       QUAD_LENGTH_M, MAGNET_HEIGHT_M,
+                       facecolor = colours[2], edgecolor = '.25'))
+bpm_s = QUAD_LENGTH_M/2 + BPM_GAP_M
+
+# Illustrative bracket carries the BPM from the magnet assembly.
+ax.plot([QUAD_LENGTH_M/2, bpm_s, bpm_s], [-.12, -.12, -.08],
+        color = '.4', lw = 5, solid_capstyle = 'butt')
+ax.add_patch(Rectangle((bpm_s-.035, -.08), .07, .16,
+                       facecolor = colours[3], edgecolor = '.25'))
+ax.axhline(0., ls = '--', lw = .8, color = '.4', zorder = 0)
+ax.text(0., GIRDER_Y_M, 'Girder', ha = 'center', va = 'center', color = 'white')
+ax.text(0., .19, 'Magnet', ha = 'center', color = colours[2])
+ax.text(bpm_s+.065, .085, 'BPM', va = 'bottom', color = colours[3])
+ax.text(0., FLOOR_Y_M-.035, 'Floor input', va = 'center', ha = 'center', fontsize = 9)
+ax.set(xlabel = 'Local s [m]', ylabel = 'World Y [m]',
+       title = 'Floor → girder → magnet → BPM',
+       xlim = (-1.5, 1.5), ylim = (-.9, .35), aspect = 'equal')
+fig.tight_layout()
+
+################################################################################
+# Plot the transfer functions
+################################################################################
+
+########################################
+# Compare gain and phase of the conditional responses
+########################################
+fig, axes = plt.subplots(1, 2, figsize = (10., 4.))
+freq = np.geomspace(.5, 150., 400)
+for response, label, colour in [
+    (floor_to_girder, 'Floor → girder', colours[1]),
+    (girder_to_magnet, 'Girder → magnet', colours[2]),
+    (magnet_to_pickup, 'Magnet → BPM', colours[3]),
+]:
+    transfer = response.evaluate(freq)
+    axes[0].loglog(freq, np.abs(transfer), color = colour, label = label)
+    axes[1].semilogx(freq, np.unwrap(np.angle(transfer))*180/np.pi, color = colour)
+axes[0].axhline(1., ls = ':', color = '.6')
+axes[0].set(xlabel = 'Frequency [Hz]', ylabel = 'Gain |H| [m/m]', title = 'Displacement gain')
+axes[1].set(xlabel = 'Frequency [Hz]', ylabel = 'Phase [deg]', title = 'Response phase')
+for ax in axes:
+    for f in FLOOR_HZ:
+        ax.axvline(f, ls = '--', color = '.6', lw = .9)
+handles, labels_ = axes[0].get_legend_handles_labels()
+fig.legend(handles, labels_, loc = 'lower center', ncol = 3, frameon = False)
+fig.suptitle('Conditional transfer functions (dashed: floor excitation frequencies)')
+fig.tight_layout(rect = (0., .09, 1., 1.))
+
+################################################################################
+# Plot the absolute and differential motion
+################################################################################
+
+########################################
+# Separate inherited motion from additional movement at each mount
+########################################
+fig, axes = plt.subplots(3, 1, figsize = (9., 7.7), sharex = True)
+mask = times <= .4
+for label, record, colour, style in zip(labels, records, colours, ('--', '-', '-', '--')):
+    axes[0].plot(times[mask], record.values[mask, 0, 1]*1e9,
+                 label = label, color = colour, ls = style)
+axes[0].set(ylabel = 'Displacement [nm]')
+axes[0].set_title('Absolute vertical motion', pad = 26)
+axes[0].legend(loc = 'lower center', bbox_to_anchor = (.5, 1.),
+               ncol = 4, frameon = False, fontsize = 9)
+
+for ax, label, record, colour in [
+    (axes[1], 'Magnet relative to girder', magnet_relative, colours[2]),
+    (axes[2], 'BPM relative to magnet', pickup_relative, colours[3]),
+]:
+    ax.plot(times[mask], record.values[mask, 0, 1]*1e9, color = colour)
+    ax.set(ylabel = 'Displacement [nm]', title = label)
+    ax.axhline(0., ls = ':', color = '.6', lw = .8)
+
+axes[2].set_xlabel('Physical time [s]')
+for ax in axes:
+    ax.axvline(INSPECT_TIME_S, ls = ':', color = '.5')
 fig.tight_layout()
 plt.show()

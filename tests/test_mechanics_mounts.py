@@ -116,3 +116,68 @@ def test_scalar_and_batch_girders_accept_the_same_local_mount():
         np.testing.assert_array_equal(copied.mechanics['upper'].nominal_frame.matrix,
                                       body.nominal_frame.matrix)
     np.testing.assert_array_equal(matrices[0], matrices[1])
+
+
+def test_complete_hierarchy_in_one_batch_uses_one_survey(monkeypatch):
+    """An unordered mixed-kind inventory resolves all mounts before installation."""
+    env, line, _ = mounted_line()
+    calls = []
+    original = line.survey
+
+    def survey(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(line, 'survey', survey)
+    inventory = xt.Table(data=dict(
+        name=np.array(['pickup', 'magnet', 'support']),
+        kind=np.array(['pickup', 'magnet', 'girder']),
+        parent=np.array(['magnet', 'support', '']),
+        at=np.array(['q2@center', 'q1@center', 'q1@center']),
+        elements=np.array(['q2', 'q1', '']),
+    ))
+    bodies = line.mechanics.new_bodies(inventory)
+    assert len(calls) == 1
+    assert list(bodies) == ['support', 'magnet', 'pickup']
+    assert bodies['pickup'].parent == 'magnet'
+    assert bodies['magnet'].parent == 'support'
+    assert bodies['support'].kind == 'girder'
+    assert bodies['pickup'].kind == 'pickup'
+    # No motion is implied by creating a root or assigning its children.
+    before = env.mechanics.get_body_poses()
+    env.mechanics.add_source('ground_example', xt.mechanics.Harmonic(
+        2e-6, 0., np.pi/2), targets='support')
+    after = env.mechanics.get_body_poses()
+    for name in ('support', 'magnet', 'pickup'):
+        assert after[name].Y - before[name].Y == pytest.approx(2e-6)
+    np.testing.assert_array_equal(before['g'].matrix, after['g'].matrix)
+
+
+@pytest.mark.parametrize('parent', ['missing', 'child'])
+def test_complete_hierarchy_invalid_parent_is_atomic(parent):
+    """Missing or cyclic parent references leave bodies and attachments untouched."""
+    env, line, _ = mounted_line()
+    revision = env.mechanics._revision
+    with pytest.raises(ValueError, match='unknown parent|Cyclic'):
+        line.mechanics.new_bodies({
+            'child': dict(parent='support', elements=['q1'], mount=(0., .2, 0.)),
+            'support': dict(parent=parent, anchor=xt.Frame()),
+        })
+    assert tuple(env.mechanics.bodies) == ('g',)
+    assert not line.mechanics._attachments
+    assert env.mechanics._revision == revision
+
+
+def test_complete_hierarchy_parent_local_mounts():
+    """Forward parent references also resolve local mounting frames exactly."""
+    env = xt.Environment()
+    reference = xt.Frame.from_survey_angles(X=3., Y=2., theta=.3)
+    magnet_mount = xt.Frame.from_survey_angles(Y=.2, Z=.4, psi=.01)
+    pickup_mount = xt.Frame.from_survey_angles(X=.1, Z=.3)
+    bodies = env.mechanics.new_bodies({
+        'pickup': dict(parent='magnet', mount=pickup_mount, kind='pickup'),
+        'magnet': dict(parent='support', mount=magnet_mount, kind='magnet'),
+        'support': dict(anchor=reference, kind='girder'),
+    })
+    expected = reference @ magnet_mount @ pickup_mount
+    np.testing.assert_array_equal(bodies['pickup'].nominal_frame.matrix, expected.matrix)

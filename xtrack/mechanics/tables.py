@@ -12,6 +12,70 @@ from ..table import Table
 from .motion import angles_from_matrix, checked_times
 
 
+def contact_table(bodies):
+    """One row per defined contact or representative root sampling point."""
+    names, owners, kinds, explicit = [], [], [], []
+    local_points, world_points = [], []
+    counterparts, counterpart_kinds, constraints, other_points, axes = [], [], [], [], []
+    for body in bodies:
+        if body._connections:
+            frame = body.nominal_frame
+            for connection in body._connections:
+                points = connection.points
+                count = len(points)
+                labels = ([connection.name] if count == 1 else
+                          [f'{connection.name}::{i+1}' for i in range(count)])
+                names.extend(f'{body.name}::{label}' for label in labels)
+                owners.extend([body.name] * count)
+                kinds.extend([body.kind] * count)
+                explicit.extend([True] * count)
+                local_points.extend(points)
+                world_points.extend(points @ frame.E_matrix.T + frame.XYZ)
+                counterparts.extend([connection.counterpart or 'ground'] * count)
+                counterpart_kinds.extend(['ground' if connection.counterpart is None
+                                          else 'body'] * count)
+                constraints.extend([connection.constraint] * count)
+                other_points.extend(connection.counterpart_points)
+                axes.extend([connection.axis or (np.nan,)*3] * count)
+            continue
+        points = body.feet_local_m
+        defined = points is not None
+        if not defined and body.parent is not None:
+            continue
+        if not defined:
+            points = np.zeros((1, 3))
+        frame = body.nominal_frame
+        count = len(points)
+        names.extend(f'{body.name}::contact.{index + 1}' for index in range(count))
+        owners.extend([body.name] * count)
+        kinds.extend([body.kind] * count)
+        explicit.extend([defined] * count)
+        local_points.extend(points)
+        world_points.extend(points @ frame.matrix[:3, :3].T + frame.XYZ)
+        counterparts.extend([''] * count)
+        counterpart_kinds.extend([''] * count)
+        constraints.extend(['fit' if defined else ''] * count)
+        other_points.extend([(np.nan,)*3] * count)
+        axes.extend([(np.nan,)*3] * count)
+    local = np.asarray(local_points, dtype=float).reshape(-1, 3)
+    world = np.asarray(world_points, dtype=float).reshape(-1, 3)
+    other = np.asarray(other_points, dtype=float).reshape(-1, 3)
+    axis = np.asarray(axes, dtype=float).reshape(-1, 3)
+    return Table(data=dict(
+        name=np.asarray(names, dtype=str),
+        body=np.asarray(owners, dtype=str),
+        kind=np.asarray(kinds, dtype=str),
+        explicit=np.asarray(explicit, dtype=bool),
+        to=np.asarray(counterparts, dtype=str),
+        to_kind=np.asarray(counterpart_kinds, dtype=str),
+        constraint=np.asarray(constraints, dtype=str),
+        x=local[:, 0], y=local[:, 1], s=local[:, 2],
+        X=world[:, 0], Y=world[:, 1], Z=world[:, 2],
+        to_x=other[:, 0], to_y=other[:, 1], to_s=other[:, 2],
+        axis_x=axis[:, 0], axis_y=axis[:, 1], axis_s=axis[:, 2],
+    ))
+
+
 def pose_columns(nominal, reference, static, total):
     """World positions and finite relative rotations, never Euler subtraction."""
     from scipy.spatial.transform import Rotation

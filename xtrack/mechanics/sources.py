@@ -609,6 +609,33 @@ class PlaneWave(_PropagatedMotion):
         return self._evaluate_propagated(time_s, positions_m, np.array([self.origin_m]),
                                          np.ones(len(positions_m)), self._delays(positions_m))
 
+    def evaluate_floor_tilt(self, time_s, positions_m):
+        """Linearised tilt of a horizontal floor about world X/Y/Z [rad].
+
+        A surface normal does not determine yaw. Harmonics and deterministic
+        spectra supply analytical spatial derivatives; other waveforms do not
+        supply tilt through this interface.
+        """
+        if type(self.waveform) is Harmonic:
+            lines = [(self.waveform.frequency_hz, self.waveform.amplitude,
+                      self.waveform.phase_rad)]
+        elif type(self.waveform) is Spectrum:
+            lines = zip(self.waveform.frequency_hz, self.waveform.amplitude,
+                        self.waveform.phase_rad)
+        else:
+            return None
+
+        times = np.asarray(time_s)[:, None]
+        delays = self._delays(positions_m)
+        derivative = np.zeros((len(times), len(delays)))
+        for frequency, amplitude, phase in lines:
+            derivative += (2 * np.pi * frequency * amplitude
+                           * _sine_phase(frequency, times, phase + np.pi / 2, delays))
+        dy_gradient = (-np.asarray(self.direction) * self.polarization[1]
+                       / self.speed_m_s)
+        # omega_x = -dY/dZ and omega_z = dY/dX; yaw is not inferred.
+        return derivative[..., None] * [-dy_gradient[2], 0., dy_gradient[0]]
+
     def to_dict(self):
         return dict(waveform=encode_source(self.waveform), direction=self.direction,
                     speed_m_s=self.speed_m_s, polarization=self.polarization, origin_m=self.origin_m)
