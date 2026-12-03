@@ -227,3 +227,34 @@ def test_joint_csd_modes_integrate_full_rank_cross_spectrum():
     scales = np.sqrt(np.diag(expected).real)
     np.testing.assert_allclose(actual/(scales[:, None]*scales),
                                expected/(scales[:, None]*scales), atol=.035, rtol=0.)
+
+
+def test_sinusoid_terms_reproduce_each_finite_source():
+    """Native coefficients are the very lines each source's evaluate sums."""
+    from xtrack.mechanics.sources import sinusoid_terms
+
+    def modes(seed, **kwargs):
+        return xt.mechanics.PSD([0., 1., 20., 30.], [0., 1e-18, 1e-18, 0.], seed=seed,
+                                correlation_length_m=30., method='modes', n_modes=32, **kwargs)
+    coherent = np.zeros((3, 6, 6), complex)
+    coherent[:, 0, 0], coherent[:, 1, 1] = 1e-18, .25e-18
+    coherent[:, 1, 0], coherent[:, 0, 1] = .5j*1e-18, -.5j*1e-18
+    sources = [
+        xt.mechanics.Harmonic(1e-9, 3.3, .4),
+        xt.mechanics.Spectrum([1., 7.], [1e-9, 2e-9], [.1, -.3]),
+        modes(1),
+        modes(2, region_center_m=(3., 0., 1.), region_width_m=20.),
+        xt.mechanics.VectorGroundMotion((modes(4), modes(5), None),
+                                        mixing=[[1, .2, 0], [0, 1, 0], [.3, 0, 1]]),
+        xt.mechanics.PSD([1., 5., 10.], coherent, 956, 8., method='modes', n_modes=32),
+    ]
+    positions = np.random.default_rng(3).normal(0., 50., (7, 3))
+    times = np.array([0., .013, .57, 3.1])
+    for source in sources:
+        frequencies, coefficients = sinusoid_terms(source, positions)
+        phasors = np.exp(2j*np.pi*np.outer(times, frequencies))
+        actual = np.einsum('tm,mr...->tr...', phasors, coefficients).imag
+        expected = source.evaluate(times, positions)
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-13*np.max(np.abs(expected)))
+    fft = xt.mechanics.PSD([0., 1., 2.], [0., 1e-18, 0.], seed=1)
+    assert sinusoid_terms(fft, positions) is None
