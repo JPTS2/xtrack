@@ -135,8 +135,15 @@ class InstallationErrors:
         )
 
 
-def _span_reference(group, point):
+def _span_reference(view, group, point):
     """Express a start/centre/end span shortcut as a resolver reference."""
+    if point in ('start', 'end'):
+        from .model import _ring_span
+
+        # On a ring the span's ends are those of its arc, not of line order.
+        survey = view.line.survey(include_element_frames=True, reverse=False)
+        first, _ = _ring_span(survey, [survey.rows.get_index(a['element']) for a in group])
+        group = group[first:] + group[:first]
     if point == 'start':
         return f"{group[0]['element']}@start"
     if point == 'end':
@@ -199,7 +206,7 @@ def _measurement_frames(manager, names, survey_at):
                 )
             view, group = candidates[0]
             if '@' not in point:
-                point = _span_reference(group, point)
+                point = _span_reference(view, group, point)
             named_references.setdefault(view, []).append(point)
             named_owners[name] = (view, point)
         else:
