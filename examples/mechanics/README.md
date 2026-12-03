@@ -17,8 +17,8 @@ and leaves the Xsuite objects available for inspection after `%run`.
 | [003_rigid_transforms.py](003_rigid_transforms.py) | Specify physical mounts, all six rigid coordinates, and rotations about the support base, magnet mount and magnetic axis |
 | [004_shared_supports.py](004_shared_supports.py) | Use one support in opposite beam directions with independent revolution clocks |
 | [005_motion_sources.py](005_motion_sources.py) | Define time series, deterministic spectra and scalar/joint PSDs; compare a travelling plane wave, regional excess and point excitation |
-| [006_mechanical_responses.py](006_mechanical_responses.py) | Fit floor contacts, apply loaded transfer functions, and bind differential magnet and pickup motion |
-| [007_flexible_supports.py](007_flexible_supports.py) | Use prescribed asymmetric bending and torsion of a cantilever carrying two rigid magnets |
+| [006_mechanical_responses.py](006_mechanical_responses.py) | Apply loaded transfer functions to an effective floor input, and bind differential magnet and pickup motion |
+| [007_flexible_supports.py](007_flexible_supports.py) | Connect stands, pillars and tables to the ground; compare tilt, sway and wavelength response; prescribe bending and torsion of a cantilever carrying two rigid magnets |
 | [008_tracked_bpm_centroids.py](008_tracked_bpm_centroids.py) | Acquire weighted centroids at several BPMs on every turn, with moving pickup references and different launch phases |
 | [009_live_motion.py](009_live_motion.py) | Supply live applied control positions, remove vibration and replay bounded recorded history |
 | [010_moving_apertures.py](010_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |

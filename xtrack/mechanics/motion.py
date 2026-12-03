@@ -597,3 +597,96 @@ def sample_field(
     elif getattr(source, 'frame', None) != 'world':
         raise ValueError('A vector displacement source must declare frame=world')
     return FieldMotion(times, positions, values)
+
+
+def _compute_support_motion(source, bodies, *, time_s, floor_tilt, max_memory_bytes):
+    """Small-displacement contact fit with floor tilt in unconstrained axes.
+
+    Sample all distinct contact positions together to retain spatial coherence.
+    The positional fit determines all observable rigid coordinates. Floor
+    tilt supplies rotations not determined by positions.
+    """
+    from .local_deformations import rotation_increment
+
+    times = checked_times(time_s)
+    if floor_tilt not in ('auto', 'required', 'ignore'):
+        raise ValueError("floor_tilt must be 'auto', 'required' or 'ignore'")
+
+    frames = checked_frames([body.nominal_frame for body in bodies])
+    contacts = [np.zeros((1, 3)) if body.feet_local_m is None
+                else body.feet_local_m for body in bodies]
+    counts = np.array([len(feet) for feet in contacts])
+    positions = np.concatenate([
+        feet @ frame[:3, :3].T + frame[:3, 3]
+        for feet, frame in zip(contacts, frames)
+    ])
+    receivers, first_occurrence, inverse = np.unique(
+        positions, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first_occurrence)
+    receivers = receivers[order]
+    inverse = np.argsort(order)[inverse]
+    # Reserve additional workspace beyond the guard in sample_field.
+    # Include the per-body finite rotation workspace as well as the output
+    # records and optional tilt values.
+    reserved = len(times) * (160 * len(bodies) + 160 * len(positions) + 512)
+    if not isinstance(max_memory_bytes, int) or max_memory_bytes <= reserved:
+        raise ValueError('Support motion exceeds max_memory_bytes')
+    field = sample_field(
+        source, time_s=times, positions_m=receivers,
+        max_memory_bytes=max_memory_bytes - reserved,
+    )
+
+    # Eliminate translation using the centroid. The remaining design matrix
+    # describes omega cross r in local right-handed rigid-body coordinates.
+    fits = []
+    for feet in contacts:
+        centroid = feet.mean(axis=0)
+        centered = feet - centroid
+        design = np.cross(np.eye(3)[:, None, :], centered[None, :, :])
+        design = design.reshape(3, -1).T
+        # Use the same numerical rank for the inverse and the null space.
+        singular_values = np.linalg.svd(design, compute_uv=False)
+        rank = np.count_nonzero(singular_values > 1e-12 * singular_values[0])
+        inverse_design = np.linalg.pinv(design, rcond=1e-12)
+        missing_rotation = np.eye(3) - inverse_design @ design
+        fits.append((centroid, inverse_design, missing_rotation, rank))
+
+    need_tilt = any(rank < 3 for _, _, _, rank in fits)
+    tilt = None
+    if need_tilt and floor_tilt != 'ignore':
+        provider = getattr(source, 'evaluate_floor_tilt', None)
+        if provider is not None:
+            supplied = provider(time_s=times, positions_m=receivers)
+            if supplied is not None:
+                tilt = frozen_array(supplied)
+                if tilt.shape != field.values.shape:
+                    raise ValueError('Floor tilt must have shape (times, receivers, 3)')
+        if tilt is None and floor_tilt == 'required':
+            raise ValueError('The ground source does not supply floor tilt')
+
+    values = np.zeros((len(times), len(bodies), 6))
+    residual = np.empty((len(times), len(bodies)))
+    first = 0
+    for ib, (feet, frame, fit, count) in enumerate(zip(contacts, frames, fits, counts)):
+        centroid, inverse_design, missing_rotation, rank = fit
+        indices = inverse[first:first + count]
+        first += count
+        axes = frame[:3, :3]
+        displacement = field.values[:, indices] @ axes
+        mean = displacement.mean(axis=1)
+        centered = displacement - mean[:, None, :]
+        omega = centered.reshape(len(times), -1) @ inverse_design.T
+        if rank < 3 and tilt is not None:
+            reference = tilt[:, indices].mean(axis=1) @ axes
+            omega += reference @ missing_rotation.T
+        # Survey pitch has the opposite sign to a right-handed X rotation.
+        angles = omega * [-1., 1., 1.]
+        rotation = rotation_increment(*angles.T)
+        # Preserve the centroid exactly under the finite tracking transform.
+        translation = mean - rotation @ centroid
+        values[:, ib, :3] = translation
+        values[:, ib, 3:] = angles
+        fitted = translation[:, None, :] + np.einsum('tij,fj->tfi', rotation, feet)
+        residual[:, ib] = np.sqrt(np.mean(np.sum((fitted - displacement)**2, axis=2), axis=1))
+
+    return RigidMotion(times, values, tuple(body.name for body in bodies)), residual
