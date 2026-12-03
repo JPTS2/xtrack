@@ -36,7 +36,8 @@ def test_support_columns_tables_and_validation():
     body = mech.new_girder('girder', at=frame,
                            supports=dict(contact_width=2e-3, x=[0., 0.], y=[-.5, -.5], s=[-1., 1.]))
     table = body.supports
-    np.testing.assert_array_equal(table.name, ['girder::0', 'girder::1'])
+    np.testing.assert_array_equal(table.name, ['girder', 'girder'])
+    np.testing.assert_array_equal(table.rows['girder::1'].s, [1.])
     np.testing.assert_array_equal(table.y, [-.5, -.5])
     np.testing.assert_array_equal(table.ny, [1., 1.])
     np.testing.assert_array_equal(table.contact_width, [2e-3, 2e-3])
@@ -68,6 +69,34 @@ def test_support_columns_tables_and_validation():
         with pytest.raises(ValueError, match=match):
             mech.new_girder('bad', at=xt.Frame(), supports=bad)
     assert 'bad' not in mech.bodies
+
+
+def test_named_supports_preserve_names_and_independent_layouts():
+    """Contact labels survive tables, reuse, and serialization."""
+    mech = xt.Environment().mechanics
+    layout = xt.Table({
+        'name': np.array(['foot.left', 'foot.right']),
+        'x': np.array([-.3, .3]),
+        'y': np.array([-.5, -.5]),
+        's': np.array([0., 0.]),
+        'contact_width': np.array([.2, .2]),
+    })
+    first = mech.new_girder('g1', at=xt.Frame(), supports=layout)
+    second = mech.new_girder('g2', at=xt.Frame.from_survey_angles(Z=3.),
+                            supports=layout)
+    np.testing.assert_array_equal(first.supports.name, layout.name)
+    np.testing.assert_array_equal(mech.get_connection_table(body='g2').name, layout.name)
+    mech.set_supports('g1', dict(name=['new.foot'], x=[0.], y=[-.5], s=[0.],
+                                contact_width=.1))
+    np.testing.assert_array_equal(first.supports.name, ['new.foot'])
+    np.testing.assert_array_equal(second.supports.name, layout.name)
+    with pytest.raises(ValueError, match='one nonempty name per support'):
+        mech.set_supports('g2', dict(name=['wrong'], x=[0., 0.], y=[0., 0.],
+                                    s=[0., 1.], contact_width=.1))
+    copied = xt.Environment().mechanics
+    copied.from_dict(mech.to_dict())
+    np.testing.assert_array_equal(copied['g1'].supports.name, ['new.foot'])
+    np.testing.assert_array_equal(copied['g2'].supports.name, layout.name)
 
 
 def test_set_supports_copies_per_body_and_is_atomic():
@@ -306,12 +335,15 @@ def test_connection_table_shows_both_directions_and_round_trips():
     })
     whole = mech.get_connection_table()
     np.testing.assert_array_equal(whole.name, [
-        'stand::0', 'stand::1', 'free::datum', 'girder::0', 'magnet::datum'])
+        'stand', 'stand', 'free', 'girder', 'magnet'])
+    np.testing.assert_array_equal(whole.rows['stand'].name, ['stand', 'stand'])
+    np.testing.assert_array_equal(whole.rows['stand::1'].s, [1.])
+    np.testing.assert_array_equal(mech['stand'].supports.rows['stand::1'].s, [1.])
     np.testing.assert_array_equal(whole.to, ['ground', 'ground', 'ground', 'stand', 'girder'])
     np.testing.assert_array_equal(whole.explicit, [True, True, False, True, False])
     assert np.all(np.isnan(whole.to_y[:3]))
     girder = mech.get_connection_table(body='girder')
-    np.testing.assert_array_equal(girder.name, ['girder::0', 'magnet::datum'])
+    np.testing.assert_array_equal(girder.name, ['girder', 'magnet'])
     np.testing.assert_array_equal(girder.to, ['stand', 'girder'])
     np.testing.assert_allclose([girder.to_y[0], girder.to_s[0]], [.1, .4])
     with pytest.raises(ValueError, match='Unknown body'):

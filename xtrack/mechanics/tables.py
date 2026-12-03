@@ -35,7 +35,7 @@ def support_table(body):
     """Supports of one body in its own frame and the survey frame [m]."""
     local, world = _support_rows(body)
     return Table(data=dict(
-        name=np.array([f'{body.name}::{index}' for index in range(len(local))]),
+        name=np.array(body._support_names or [body.name] * len(local)),
         **_coordinate_columns(local, world),
     ))
 
@@ -54,8 +54,7 @@ def connection_table(manager, body=None, *, names=None):
         local, world = _support_rows(item)
         explicit = item._supports is not None
         count = len(local)
-        rows['name'].extend([f'{item.name}::{index}' for index in range(count)]
-                            if explicit else [f'{item.name}::datum'])
+        rows['name'].extend(item._support_names or [item.name] * count)
         rows['body'].extend([item.name] * count)
         rows['kind'].extend([item.kind] * count)
         rows['to'].extend([below or 'ground'] * count)
