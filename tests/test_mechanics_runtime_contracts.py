@@ -14,9 +14,9 @@ def nested_line(context):
     line.set_particle_ref('proton', p0c=7e12)
     line.build_tracker(_context=context)
     manager = line.env.mechanics
-    manager.new_girder('support', anchor=[0., 0., .25])
+    manager.new_girder('support', at=xt.Frame.from_survey_angles(X=0., Y=0., Z=.25))
     manager.new_body('magnet', line=line, elements=['q'], parent='support', kind='magnet')
-    manager.new_body('pickup', anchor=[0., 0., .3], parent='magnet', kind='pickup')
+    manager.new_body('pickup', at=xt.Frame.from_survey_angles(X=0., Y=0., Z=.3), parent='magnet', kind='pickup')
     manager.add_source('ground', xt.mechanics.Harmonic(2e-8, 100., .3),
                        targets='support', component='y')
     manager.add_source('local', xt.mechanics.Harmonic(1e-9, 300., .4, unit='rad'),

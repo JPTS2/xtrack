@@ -98,8 +98,8 @@ def test_explicit_disabled_control_updates_held_pose_to_zero():
 
 def test_mounted_body_rejects_replacement_motion():
     env = xt.Environment()
-    env.mechanics.new_girder('parent', anchor=(0.0, 0.0, 0.0))
-    env.mechanics.new_body('child', parent='parent', anchor=(0.0, 0.0, 1.0))
+    env.mechanics.new_girder('parent', at=xt.Frame.from_survey_angles(X=0.0, Y=0.0, Z=0.0))
+    env.mechanics.new_body('child', parent='parent', at=xt.Frame.from_survey_angles(X=0.0, Y=0.0, Z=1.0))
     motion = xt.mechanics.RigidMotion([0., 1.], np.zeros((2, 6)))
     with pytest.raises(ValueError, match='mounted body inherits parent motion'):
         env.mechanics.add_source('plant', motion, targets='child', reference='absolute')
@@ -110,9 +110,9 @@ def test_downstream_control_mover_composes_with_plant():
     env = xt.Environment()
     env.new('q', xt.Quadrupole, length=0.3, k1=0.1, shift_y=3e-6)
     line = env.new_line(name='ring', components=['q'])
-    env.mechanics.new_girder('plant', anchor=(0.0, 0.0, 0.0))
+    env.mechanics.new_girder('plant', at=xt.Frame.from_survey_angles(X=0.0, Y=0.0, Z=0.0))
     env.mechanics.new_body(
-        'mover', parent='plant', anchor=(0.0, 0.0, 0.15), line=line, elements=['q']
+        'mover', parent='plant', at=xt.Frame.from_survey_angles(X=0.0, Y=0.0, Z=0.15), line=line, elements=['q']
     )
     values = np.zeros((2, 6))
     values[:, 1] = 1e-6
@@ -259,9 +259,9 @@ def test_shared_rigid_provider_buffers_are_owned_before_next_binding(live):
     env = xt.Environment()
     env.new('q', xt.Quadrupole, length=0.3)
     line = env.new_line(name='ring', components=['q'])
-    env.mechanics.new_girder('floor', anchor=(0.0, 0.0, 1.0))
+    env.mechanics.new_girder('floor', at=xt.Frame.from_survey_angles(X=0.0, Y=0.0, Z=1.0))
     env.mechanics.new_body(
-        'g', parent='floor', anchor=(0.0, 0.0, 2.0), elements=['q'], line=line
+        'g', parent='floor', at=xt.Frame.from_survey_angles(X=0.0, Y=0.0, Z=2.0), elements=['q'], line=line
     )
     source = ReusedRigid()
     for name, target in [('a', 'floor'), ('b', 'g')]:

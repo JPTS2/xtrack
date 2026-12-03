@@ -184,8 +184,7 @@ def test_diagonal_joint_psd_continuous_modes_keep_receiver_identity():
     np.testing.assert_allclose(source.evaluate(times, positions[[2, 0]]), full[:, [2, 0]],
                                rtol=1e-13, atol=1e-22)
     assert not np.any(full[..., 2:])
-    provider, used = prepare_spectral_receivers(source, positions, max_bytes=100000)
-    assert 0 < used <= 100000
+    provider = prepare_spectral_receivers(source, positions)
     np.testing.assert_allclose(provider.evaluate(times, positions), full, rtol=1e-13, atol=1e-22)
 
 
@@ -208,8 +207,7 @@ def test_joint_csd_continuous_modes_share_coherent_coordinates_and_receivers():
     full = field.evaluate(times, positions)
     np.testing.assert_allclose(field.evaluate(times, positions[[2, 0]]), full[:, [2, 0]],
                                atol=1e-22, rtol=1e-12)
-    prepared, used = prepare_spectral_receivers(field, positions, max_bytes=1024**2)
-    assert 0 < used <= 1024**2
+    prepared = prepare_spectral_receivers(field, positions)
     np.testing.assert_allclose(prepared.evaluate(times, positions), full, atol=1e-22, rtol=1e-12)
 
 

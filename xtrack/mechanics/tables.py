@@ -12,68 +12,72 @@ from ..table import Table
 from .motion import angles_from_matrix, checked_times
 
 
-def contact_table(bodies):
-    """One row per defined contact or representative root sampling point."""
-    names, owners, kinds, explicit = [], [], [], []
-    local_points, world_points = [], []
-    counterparts, counterpart_kinds, constraints, other_points, axes = [], [], [], [], []
-    for body in bodies:
-        if body._connections:
-            frame = body.nominal_frame
-            for connection in body._connections:
-                points = connection.points
-                count = len(points)
-                labels = ([connection.name] if count == 1 else
-                          [f'{connection.name}::{i+1}' for i in range(count)])
-                names.extend(f'{body.name}::{label}' for label in labels)
-                owners.extend([body.name] * count)
-                kinds.extend([body.kind] * count)
-                explicit.extend([True] * count)
-                local_points.extend(points)
-                world_points.extend(points @ frame.E_matrix.T + frame.XYZ)
-                counterparts.extend([connection.counterpart or 'ground'] * count)
-                counterpart_kinds.extend(['ground' if connection.counterpart is None
-                                          else 'body'] * count)
-                constraints.extend([connection.constraint] * count)
-                other_points.extend(connection.counterpart_points)
-                axes.extend([connection.axis or (np.nan,)*3] * count)
-            continue
-        points = body.feet_local_m
-        defined = points is not None
-        if not defined and body.parent is not None:
-            continue
-        if not defined:
-            points = np.zeros((1, 3))
-        frame = body.nominal_frame
-        count = len(points)
-        names.extend(f'{body.name}::contact.{index + 1}' for index in range(count))
-        owners.extend([body.name] * count)
-        kinds.extend([body.kind] * count)
-        explicit.extend([defined] * count)
-        local_points.extend(points)
-        world_points.extend(points @ frame.matrix[:3, :3].T + frame.XYZ)
-        counterparts.extend([''] * count)
-        counterpart_kinds.extend([''] * count)
-        constraints.extend(['fit' if defined else ''] * count)
-        other_points.extend([(np.nan,)*3] * count)
-        axes.extend([(np.nan,)*3] * count)
-    local = np.asarray(local_points, dtype=float).reshape(-1, 3)
-    world = np.asarray(world_points, dtype=float).reshape(-1, 3)
-    other = np.asarray(other_points, dtype=float).reshape(-1, 3)
-    axis = np.asarray(axes, dtype=float).reshape(-1, 3)
-    return Table(data=dict(
-        name=np.asarray(names, dtype=str),
-        body=np.asarray(owners, dtype=str),
-        kind=np.asarray(kinds, dtype=str),
-        explicit=np.asarray(explicit, dtype=bool),
-        to=np.asarray(counterparts, dtype=str),
-        to_kind=np.asarray(counterpart_kinds, dtype=str),
-        constraint=np.asarray(constraints, dtype=str),
+def _support_rows(body):
+    """Body-local and survey-frame supports; a body without supports rests at its datum."""
+    from .model import _DATUM_SUPPORT
+
+    frame = body._nominal
+    local = np.asarray(_DATUM_SUPPORT if body._supports is None else body._supports)
+    world = np.column_stack([local[:, :3] @ frame[:3, :3].T + frame[:3, 3],
+                             local[:, 3:6] @ frame[:3, :3].T])
+    return local, world
+
+
+def _coordinate_columns(local, world):
+    return dict(
         x=local[:, 0], y=local[:, 1], s=local[:, 2],
+        nx=local[:, 3], ny=local[:, 4], ns=local[:, 5], pad=local[:, 6],
         X=world[:, 0], Y=world[:, 1], Z=world[:, 2],
-        to_x=other[:, 0], to_y=other[:, 1], to_s=other[:, 2],
-        axis_x=axis[:, 0], axis_y=axis[:, 1], axis_s=axis[:, 2],
+        NX=world[:, 3], NY=world[:, 4], NZ=world[:, 5],
+    )
+
+
+def support_table(body):
+    """Supports of one body in its own frame and the survey frame [m]."""
+    local, world = _support_rows(body)
+    return Table(data=dict(
+        name=np.array([f'{body.name}::{index}' for index in range(len(local))]),
+        **_coordinate_columns(local, world),
     ))
+
+
+def connection_table(manager, body=None, *, names=None):
+    """How each body rests on its parent or the ground; filtered both ways by body."""
+    bodies = manager.bodies
+    rows = dict(name=[], body=[], kind=[], to=[], to_kind=[], explicit=[])
+    locals_, worlds, others = [], [], []
+    for item in bodies.values():
+        if names is not None and item.name not in names:
+            continue
+        below = item.parent
+        if body is not None and body not in (item.name, below):
+            continue
+        local, world = _support_rows(item)
+        explicit = item._supports is not None
+        count = len(local)
+        rows['name'].extend([f'{item.name}::{index}' for index in range(count)]
+                            if explicit else [f'{item.name}::datum'])
+        rows['body'].extend([item.name] * count)
+        rows['kind'].extend([item.kind] * count)
+        rows['to'].extend([below or 'ground'] * count)
+        rows['to_kind'].extend(['ground' if below is None else bodies[below].kind] * count)
+        rows['explicit'].extend([explicit] * count)
+        if below is None:
+            other = np.full((count, 3), np.nan)
+        else:
+            support = bodies[below]._nominal
+            other = (world[:, :3] - support[:3, 3]) @ support[:3, :3]
+        locals_.append(local)
+        worlds.append(world)
+        others.append(other)
+    local = np.concatenate(locals_) if locals_ else np.zeros((0, 7))
+    world = np.concatenate(worlds) if worlds else np.zeros((0, 6))
+    other = np.concatenate(others) if others else np.zeros((0, 3))
+    data = {key: np.asarray(value, dtype=bool if key == 'explicit' else str)
+            for key, value in rows.items()}
+    data.update(_coordinate_columns(local, world))
+    data.update(to_x=other[:, 0], to_y=other[:, 1], to_s=other[:, 2])
+    return Table(data=data)
 
 
 def pose_columns(nominal, reference, static, total):
@@ -481,7 +485,6 @@ class MechanicsTable(Table):
         time_series=None,
         applied_history=None,
         disabled_sources=None,
-        max_memory_bytes=128 * 1024**2,
     ):
         """Compose one selected entity over explicit times, on the host.
 
@@ -541,12 +544,6 @@ class MechanicsTable(Table):
         if applied_history is not None:
             applied_history.at(float(times[0]))
             applied_history.at(float(times[-1]))
-        if not isinstance(max_memory_bytes, int) or max_memory_bytes <= 0:
-            raise ValueError('max_memory_bytes must be a positive integer')
-        # Conservative bound for one output table and transient query columns.
-        # Only one time slice is composed at a time; no all-body history cache.
-        if 2048 * len(times) > max_memory_bytes:
-            raise MemoryError('Selected pose history exceeds max_memory_bytes')
         if record is not None:
             record._check(manager)
 

@@ -9,12 +9,12 @@ import xtrack as xt
 def make_manager():
     env = xt.Environment()
     for name, position in [('a', 0.0), ('b', 10.0)]:
-        env.mechanics.new_body(name, anchor=xt.Frame.from_survey_angles(X=position))
+        env.mechanics.new_body(name, at=xt.Frame.from_survey_angles(X=position))
     return env, env.mechanics
 
 
 def fft_field(seed=246, *, length=1.0):
-    return xt.mechanics.DisplacementPSD(
+    return xt.mechanics.PSD(
         [0.0, 1.0, 10.0, 11.0],
         [0.0, 1e-18, 1e-18, 0.0],
         seed,
@@ -57,13 +57,9 @@ def test_independent_fft_seeds_remain_supported():
     assert tuple(manager.sources) == ('first', 'second')
 
 
-@pytest.mark.parametrize('wrapper', ['regional', 'vector'])
-def test_repeated_fft_field_inside_wrapper_is_rejected(wrapper):
+def test_repeated_fft_field_inside_wrapper_is_rejected():
     env, manager = make_manager()
-    if wrapper == 'regional':
-        source = xt.mechanics.RegionalGroundMotion(fft_field(), ())
-    else:
-        source = xt.mechanics.VectorGroundMotion((None, fft_field(), None))
+    source = xt.mechanics.VectorGroundMotion((None, fft_field(), None))
     manager.add_source('first', source, targets='a')
     with pytest.raises(ValueError, match='joint receiver binding'):
         manager.add_source('second', source, targets='b')
@@ -71,11 +67,12 @@ def test_repeated_fft_field_inside_wrapper_is_rejected(wrapper):
 
 def test_continuous_field_is_stable_across_separate_bindings():
     env, manager = make_manager()
-    source = xt.mechanics.SpectralGroundMotion(
+    source = xt.mechanics.PSD(
         [0.0, 1.0, 10.0, 11.0],
         [0.0, 1e-18, 1e-18, 0.0],
         246,
         1.0,
+        method='modes',
         n_modes=32,
     )
     manager.add_source('first', source, targets='a')
@@ -93,7 +90,7 @@ def test_continuous_field_is_stable_across_separate_bindings():
 
 def test_located_fft_waveform_remains_a_reusable_temporal_excitation():
     env, manager = make_manager()
-    source = xt.mechanics.LocatedSource(
+    source = xt.mechanics.PointSource(
         fft_field(),
         position_m=(0.0, 0.0, 0.0),
         decay_length_m=20.0,
@@ -103,10 +100,8 @@ def test_located_fft_waveform_remains_a_reusable_temporal_excitation():
     manager.add_source('second_path', source, targets='b')
     times = np.arange(128) / 128
     record = manager.compute_time_series(time_s=times)
-    expected = source.evaluate(times, np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]))
-    np.testing.assert_allclose(
-        record.values['first_path'][:, 0, :3], expected[:, 0], atol=1e-24
-    )
-    np.testing.assert_allclose(
-        record.values['second_path'][:, 0, :3], expected[:, 1], atol=1e-24
-    )
+    # Each path is the same excitation sampled over its own floor patch.
+    for name, target in (('first_path', 'a'), ('second_path', 'b')):
+        plan = manager._world_plan((target,))
+        expected = plan.apply(source.evaluate(times, plan.receivers))
+        np.testing.assert_allclose(record.values[name], expected, rtol=0, atol=1e-24)

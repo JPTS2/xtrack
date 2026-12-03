@@ -13,7 +13,7 @@ def mounted_line():
     env.new('d', xt.Drift, length=.5)
     line = env.new_line(name='line', components=['q1', 'd', 'q2'])
     line.mechanics.adopt_reference()
-    parent = env.mechanics.new_girder('g', anchor=xt.Frame.from_survey_angles(
+    parent = env.mechanics.new_girder('g', at=xt.Frame.from_survey_angles(
         X=10., Y=-.7, Z=3., theta=.2, psi=-.03))
     return env, line, parent
 
@@ -24,7 +24,8 @@ def test_batch_magnet_and_pickup_mounts_match_scalar_nested_geometry():
     cases = []
     for batch in (False, True):
         env, line, parent = mounted_line()
-        assignments = {f'm.{name}': dict(elements=[name], parent=parent, mount=mount)
+        assignments = {f'm.{name}': dict(elements=[name], parent=parent, at='parent',
+                                          offset=mount)
                        for name, mount in zip(('q1', 'q2'), mounts)}
         if batch:
             bodies = line.mechanics.new_bodies(assignments, kind='magnet')
@@ -36,7 +37,7 @@ def test_batch_magnet_and_pickup_mounts_match_scalar_nested_geometry():
                                           (parent.nominal_frame @ mount).matrix)
         # A pickup is another physical child, even without a beam-element binding.
         pickup = env.mechanics.new_body('bpm', parent=bodies['m.q1'],
-            mount=xt.Frame.from_survey_angles(Y=.1, Z=.2), kind='pickup')
+            offset=xt.Frame.from_survey_angles(Y=.1, Z=.2), kind='pickup')
         parent.installation.shift_y = 3e-6
         bodies['m.q1'].installation.rot_s_rad = .002
         env.mechanics.add_source('girder', xt.mechanics.Harmonic(
@@ -69,28 +70,29 @@ def test_batch_mounts_use_one_survey(monkeypatch):
 
     monkeypatch.setattr(line, 'survey', survey)
     env.mechanics.new_bodies({
-        'm1': dict(elements=['q1'], parent=parent, mount=(0., .7, .25)),
-        'm2': dict(elements=['q2'], parent='g', mount=(0., .7, 1.25)),
+        'm1': dict(elements=['q1'], parent=parent, at='parent', offset=(0., .7, .25)),
+        'm2': dict(elements=['q2'], parent='g', at='parent', offset=(0., .7, 1.25)),
     }, line=line, kind='magnet')
     assert len(calls) == 1
 
 
 @pytest.mark.parametrize('invalid', [
-    dict(mount=(0., .7, 0.)),
-    dict(parent='g', mount=(0., .7, 0.), anchor=(0., 0., 0.)),
-    dict(parent='unknown', mount=(0., .7, 0.)),
-    dict(parent='foreign', mount=(0., .7, 0.)),
-    dict(parent='g', mount=(0., .7j, 0.)),
+    dict(at='parent', offset=(0., .7, 0.)),
+    dict(parent='g', at='q2', offset=(0., .7, 0.)),
+    dict(parent='g', at=(0., .7, 0.)),
+    dict(parent='unknown', offset=(0., .7, 0.)),
+    dict(parent='foreign', offset=(0., .7, 0.)),
+    dict(parent='g', offset=(0., .7j, 0.)),
 ])
 def test_invalid_batch_mount_is_rejected_before_any_attachment(invalid):
     env, line, parent = mounted_line()
     options = dict(invalid)
     if options.get('parent') == 'foreign':
-        options['parent'] = xt.Environment().mechanics.new_girder('g', anchor=xt.Frame())
+        options['parent'] = xt.Environment().mechanics.new_girder('g', at=xt.Frame())
     revision = env.mechanics._revision
     with pytest.raises(ValueError):
         line.mechanics.new_bodies({
-            'valid': dict(elements=['q1'], parent=parent, mount=(0., .7, .25)),
+            'valid': dict(elements=['q1'], parent=parent, at='parent', offset=(0., .7, .25)),
             'invalid': dict(elements=['q2'], **options),
         }, kind='magnet')
     assert tuple(env.mechanics.bodies) == ('g',)
@@ -106,11 +108,12 @@ def test_scalar_and_batch_girders_accept_the_same_local_mount():
         mount = xt.Frame.from_survey_angles(Y=.4, Z=.8, theta=.03)
         if batch:
             body = line.mechanics.new_girders({
-                'upper': dict(elements=['q1', 'q2'], parent=parent, mount=mount)
+                'upper': dict(elements=['q1', 'q2'], parent=parent, at='parent',
+                              offset=mount)
             })['upper']
         else:
             body = line.mechanics.new_girder('upper', elements=['q1', 'q2'],
-                                             parent=parent, mount=mount)
+                                             parent=parent, at='parent', offset=mount)
         matrices.append(body.nominal_frame.matrix)
         copied = env.copy()
         np.testing.assert_array_equal(copied.mechanics['upper'].nominal_frame.matrix,
@@ -160,8 +163,8 @@ def test_complete_hierarchy_invalid_parent_is_atomic(parent):
     revision = env.mechanics._revision
     with pytest.raises(ValueError, match='unknown parent|Cyclic'):
         line.mechanics.new_bodies({
-            'child': dict(parent='support', elements=['q1'], mount=(0., .2, 0.)),
-            'support': dict(parent=parent, anchor=xt.Frame()),
+            'child': dict(parent='support', elements=['q1'], at='parent', offset=(0., .2, 0.)),
+            'support': dict(parent=parent, at=xt.Frame()),
         })
     assert tuple(env.mechanics.bodies) == ('g',)
     assert not line.mechanics._attachments
@@ -175,9 +178,9 @@ def test_complete_hierarchy_parent_local_mounts():
     magnet_mount = xt.Frame.from_survey_angles(Y=.2, Z=.4, psi=.01)
     pickup_mount = xt.Frame.from_survey_angles(X=.1, Z=.3)
     bodies = env.mechanics.new_bodies({
-        'pickup': dict(parent='magnet', mount=pickup_mount, kind='pickup'),
-        'magnet': dict(parent='support', mount=magnet_mount, kind='magnet'),
-        'support': dict(anchor=reference, kind='girder'),
+        'pickup': dict(parent='magnet', offset=pickup_mount, kind='pickup'),
+        'magnet': dict(parent='support', offset=magnet_mount, kind='magnet'),
+        'support': dict(at=reference, kind='girder'),
     })
     expected = reference @ magnet_mount @ pickup_mount
     np.testing.assert_array_equal(bodies['pickup'].nominal_frame.matrix, expected.matrix)

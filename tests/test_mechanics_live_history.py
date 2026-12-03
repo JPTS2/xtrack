@@ -26,12 +26,13 @@ def model(*, role='control', live=True, target='support.live'):
     env.new('q.quiet', xt.Quadrupole, length=0.5, k1=-0.1)
     line = env.new_line(name='ring', components=['q.live', 'd', 'q.quiet'])
     line.mechanics.adopt_reference()
-    root = env.mechanics.new_girder('support.live', anchor=xt.Frame())
+    root = env.mechanics.new_girder('support.live', at=xt.Frame())
     env.mechanics.new_body(
         'magnet.live',
         kind='magnet',
         parent=root,
-        mount=xt.Frame().translate_s(0.25),
+        at='parent',
+        offset=xt.Frame().translate_s(0.25),
         elements=['q.live'],
         line=line,
     )
@@ -156,10 +157,10 @@ def test_explicit_binding_capability_is_not_inferred_from_provider_attribute():
 
 def test_known_recorded_command_timeline_can_be_replayed_as_nonlive_input():
     env = xt.Environment()
-    env.mechanics.new_body('mover', anchor=xt.Frame())
+    env.mechanics.new_body('mover', at=xt.Frame())
     env.mechanics.add_source(
         'recorded_command',
-        xt.mechanics.MeasuredMotion(
+        xt.mechanics.TimeSeries(
             [0.0, 0.25, 0.5], [1e-9, 3e-9, -2e-9], interpolation='previous'
         ),
         targets='mover',
@@ -458,12 +459,10 @@ def test_applied_six_coordinate_multitarget_inputs_match_actual_element_frames()
     assert snapshot.values['sixaxis'].shape == (2, 2, 6)
 
 
-def test_recorder_rejects_unbounded_or_unrelated_requests():
+def test_recorder_rejects_invalid_or_unrelated_requests():
     env, line, _ = model()
-    with pytest.raises(MemoryError, match='max_memory_bytes'):
-        line.mechanics.record_applied_sources(
-            sources='mover', max_samples=100, max_memory_bytes=1
-        )
+    with pytest.raises(ValueError, match='max_samples'):
+        line.mechanics.record_applied_sources(sources='mover', max_samples=1)
     with pytest.raises(ValueError, match='explicitly live'):
         line.mechanics.record_applied_sources(sources='ground')
 

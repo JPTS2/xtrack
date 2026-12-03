@@ -93,14 +93,13 @@ for name, members in girder_groups.items():
 
     girder = mech.new_girder(
         name,
-        anchor = xt.Frame.from_survey_angles(Y = girder_y, Z = centre_s),
+        at = xt.Frame.from_survey_angles(Y = girder_y, Z = centre_s),
     )
 
-    # Each magnet has its own anchor at the centre of its nominal element.
+    # Each magnet's datum is the centre of its attached element.
     for member in members:
         mech.new_body(
             f'm.{member}',
-            anchor   = 'center',
             parent   = girder,
             kind     = 'magnet',
             elements = [member],

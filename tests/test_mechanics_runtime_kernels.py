@@ -30,31 +30,25 @@ def test_prepared_kernel_registration_uses_portable_context_api(context_class):
     compile_runtime(context)
     compile_guard(context)
     assert len(context.registrations) == 2
-    assert 'mechanics_sources_mixed' in context.kernels
+    assert 'mechanics_sources' in context.kernels
     assert 'mechanics_guard_gather' in context.kernels
 
 
 def compile_kernels(context):
-    def pointer(name, dtype=xo.Float64):
-        return xo.Arg(dtype, name=name, pointer=True)
-    kernels = {
-        'mechanics_source_values': xo.Kernel(args=[xo.Arg(xo.Int64, name='n'),
-            pointer('source_starts', xo.Int64), pointer('source_rows', xo.Int64),
-            pointer('values'), pointer('dynamic_local')], n_threads='n'),
-        'mechanics_sources': xo.Kernel(args=[xo.Arg(xo.Int64, name='n'),
-            pointer('source_starts', xo.Int64), pointer('source_data'),
-            xo.Arg(xo.Float64, name='time_s'), xo.Arg(xo.Float64, name='time_s_error'),
-            pointer('dynamic_local')], n_threads='n'),
-        'mechanics_body_update': xo.Kernel(args=[xo.Arg(xo.Int64, name='n'),
-            pointer('paths_offsets', xo.Int64), pointer('paths', xo.Int64),
-            pointer('relations'), pointer('static_local'), pointer('dynamic_local'),
-            pointer('out')], n_threads='n'),
-        'mechanics_lower': xo.Kernel(args=[xo.Arg(xo.Int64, name='n'),
-            pointer('body_indices', xo.Int64), pointer('geometry'), pointer('baseline'),
-            pointer('offsets', xo.Int64), pointer('bodyout'),
-            pointer('buffer', xo.Int8), pointer('values')], n_threads='n')}
-    context.add_kernels(sources=[Path(__file__).resolve().parents[1]
-        /'xtrack/mechanics/runtime_src/update.h'], kernels=kernels)
+    from xtrack.mechanics.runtime import _compile
+    _compile(context)
+
+
+def run_sources(context, starts, rows, data, samples, time_s):
+    to_context = context.nparray_to_context_array
+    output = context.zeros((len(starts) - 1) * 12, dtype=np.float64)
+    context.kernels.mechanics_sources(
+        n=len(starts) - 1, source_starts=to_context(np.asarray(starts, dtype='i8')),
+        source_rows=to_context(np.asarray(rows, dtype='i8')),
+        source_data=to_context(np.asarray(data, dtype=float).ravel()),
+        sample_values=to_context(np.asarray(samples, dtype=float).ravel()),
+        time_s=time_s, time_s_error=0., dynamic_local=output)
+    return context.nparray_from_context_array(output).reshape(-1, 12)
 
 
 @for_all_test_contexts
@@ -147,31 +141,23 @@ def test_prepared_kernel_hierarchy_and_lowering(test_context):
 @allow_kernel_compilation
 def test_prepared_analytic_source_order_and_small_rotations(test_context):
     compile_kernels(test_context)
-    to_context = test_context.nparray_to_context_array
-    # A projected plane wave, two scalar translations, then ordered finite
-    # pitch/yaw/roll and a picoradian pitch. Empty bodies remain exactly zero.
-    rows = np.array([[-1, 1e-9, 12., .3, .125, .2, -.4, .8],
-        [0, 2e-9, 3., .1, 0., 0., 0., 0.], [2, -4e-9, 7., -.2, 0., 0., 0., 0.],
-        [3, .1, 5., .8, 0., 0., 0., 0.], [4, -.2, 1., .6, 0., 0., 0., 0.],
-        [5, .3, 9., .1, 0., 0., 0., 0.], [3, 1e-12, 4., .5, 0., 0., 0., 0.]])
+    # Two scalar translations, then ordered finite pitch/yaw/roll sources and
+    # a picoradian pitch. Empty bodies remain exactly zero.
+    rows = np.array([[1, 1e-9, 12., .3, .125], [0, 2e-9, 3., .1, 0.], [2, -4e-9, 7., -.2, 0.],
+        [3, .1, 5., .8, 0.], [4, -.2, 1., .6, 0.], [5, .3, 9., .1, 0.], [3, 1e-12, 4., .5, 0.]])
     # Preserve the original test's angular frequencies while the runtime now
     # stores frequencies in Hz for compensated phase reduction.
     rows[:, 2] /= 2*np.pi
     starts = np.array([0, 3, 6, 7, 7], dtype='i8')
-    times = (-.1, 0., 3.)
-    for time_s in times:
-        output = test_context.zeros(4*12, dtype=np.float64)
-        test_context.kernels.mechanics_sources(n=4, source_starts=to_context(starts),
-            source_data=to_context(rows.ravel()), time_s=time_s, time_s_error=0.,
-            dynamic_local=output)
+    for time_s in (-.1, 0., 3.):
+        actual = run_sources(test_context, starts, -np.ones(len(rows)), rows,
+                             np.zeros(6), time_s)
         expected = np.zeros((4, 12))
         for body in range(4):
-            for component, amplitude, frequency, phase, delay, px, py, pz in rows[starts[body]:starts[body+1]]:
+            for component, amplitude, frequency, phase, delay in rows[starts[body]:starts[body+1]]:
                 component = int(component)
                 value = amplitude*np.sin(2*np.pi*frequency*(time_s-delay)+phase)
-                if component == -1:
-                    expected[body, :3] += value*np.array([px, py, pz])
-                elif component < 3:
+                if component < 3:
                     expected[body, component] += value
                 else:
                     angles = np.zeros(3)
@@ -179,7 +165,6 @@ def test_prepared_analytic_source_order_and_small_rotations(test_context):
                     left = rotation_increment(*angles)
                     right = expected[body, 3:].reshape(3, 3)
                     expected[body, 3:] = (left+right+left@right).ravel()
-        actual = test_context.nparray_from_context_array(output).reshape(4, 12)
         np.testing.assert_allclose(actual, expected, atol=1e-25, rtol=2e-14)
         np.testing.assert_array_equal(actual[3], np.zeros(12))
 
@@ -217,7 +202,6 @@ def test_prepared_lowering_preserves_rotation_near_pitch_lock(test_context):
 @allow_kernel_compilation
 def test_prepared_general_source_rows_compose_in_declared_order(test_context):
     compile_kernels(test_context)
-    to_context = test_context.nparray_to_context_array
     values = np.array([[1e-9, -2e-9, 3e-9, .3, -.2, .1],
         [2e-10, 1e-10, -3e-10, -.1, .2, -.3],
         [2e-10, -1e-9, 0., 1e-12, -2e-12, 3e-12],
@@ -226,9 +210,7 @@ def test_prepared_general_source_rows_compose_in_declared_order(test_context):
         [0., 0., 0., 1e-12, -2e-12, 3e-12]])
     starts = np.array([0, 3, 4, 5, 6, 6], dtype='i8')
     rows = np.array([2, 0, 1, 3, 4, 5], dtype='i8')
-    output = test_context.zeros(5*12, dtype=np.float64)
-    test_context.kernels.mechanics_source_values(n=5, source_starts=to_context(starts),
-        source_rows=to_context(rows), values=to_context(values.ravel()), dynamic_local=output)
+    actual = run_sources(test_context, starts, rows, np.zeros((len(rows), 5)), values, 0.)
     expected = np.zeros((5, 12))
     for body in range(5):
         for row in rows[starts[body]:starts[body+1]]:
@@ -236,7 +218,6 @@ def test_prepared_general_source_rows_compose_in_declared_order(test_context):
             left = rotation_increment(*values[row, 3:])
             right = expected[body, 3:].reshape(3, 3)
             expected[body, 3:] = (left+right+left@right).ravel()
-    actual = test_context.nparray_from_context_array(output).reshape(5, 12)
     np.testing.assert_allclose(actual[:, :3], expected[:, :3], atol=1e-25, rtol=2e-14)
     # Finite rotations near pitch lock contain cancellation-sized entries;
     # test their absolute matrix error rather than relative error to zero.

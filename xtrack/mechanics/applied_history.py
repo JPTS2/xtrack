@@ -165,12 +165,11 @@ class AppliedSourceRecorder:
     running. snapshot() still exports the valid prefix with its exact bounds.
     Starting another numerical experiment requires a new recorder. Provider
     evaluation, plant advancement and GPU pose-history storage never occur here.
-    The byte budget covers owned numeric buffers, a pending block and one
-    snapshot; the already existing prescribed record is referenced, not copied.
+    The prescribed record is referenced, not copied.
     """
 
     def __init__(
-        self, view, *, sources, max_samples=4096, max_memory_bytes=32 * 1024**2,
+        self, view, *, sources, max_samples=4096,
         case_scope='affected',
     ):
         manager = view.manager
@@ -188,13 +187,8 @@ class AppliedSourceRecorder:
             isinstance(max_samples, bool)
             or not isinstance(max_samples, int)
             or max_samples < 2
-            or isinstance(max_memory_bytes, bool)
-            or not isinstance(max_memory_bytes, int)
-            or max_memory_bytes <= 0
         ):
-            raise ValueError(
-                'Use max_samples >= 2 and a positive integer max_memory_bytes'
-            )
+            raise ValueError('Use an integer max_samples >= 2')
         if not view._consumed_bodies():
             raise ValueError('Attach a line before recording its applied inputs')
         closure = manager._body_closure(view._consumed_bodies())
@@ -222,15 +216,6 @@ class AppliedSourceRecorder:
         existing = getattr(view, '_applied_source_recorder', None)
         if existing is not None and existing.active:
             raise ValueError('Stop the active applied source recorder first')
-        # Reserve space for both the live buffers and one immutable export.
-        size = (
-            8
-            * max_samples
-            * (1 + 6 * sum(len(manager.sources[n].targets) for n in names))
-        )
-        pending_bytes = 48 * sum(len(manager.sources[n].targets) for n in names)
-        if 2 * size + pending_bytes + 96 * len(closure) > max_memory_bytes:
-            raise MemoryError('Applied source recording exceeds max_memory_bytes')
         self._view = ref(view)
         self._manager = ref(manager)
         self._revision = manager._revision

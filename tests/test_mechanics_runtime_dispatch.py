@@ -12,19 +12,21 @@ from xtrack.mechanics.local_deformations import rotation_increment
 
 
 @for_all_test_contexts
-def test_mixed_native_kernel_reduces_interleaved_rows_in_declared_order(test_context):
+def test_native_kernel_reduces_each_source_once_in_declared_order(test_context):
     from xtrack.mechanics.runtime import _compile
     from xtrack.mechanics.context_arrays import to_context
 
     _compile(test_context)
-    starts = np.array([0, 3, 4, 4], dtype=np.int64)
-    rows = np.array([-1, 0, -1, 1], dtype=np.int64)
+    # Body 0: an analytic pitch, a sample, then one source with roll and yaw rows.
+    starts = np.array([0, 4, 5, 5], dtype=np.int64)
+    rows = np.array([-1, 0, -1, -2, 1], dtype=np.int64)
     data = np.array(
         [
-            [3.0, 0.2, 0.0, np.pi / 2, 0.0, 0.0, 0.0, 0.0],
-            np.zeros(8),
-            [5.0, 0.4, 0.0, np.pi / 2, 0.0, 0.0, 0.0, 0.0],
-            np.zeros(8),
+            [3.0, 0.2, 0.0, np.pi / 2, 0.0],
+            np.zeros(5),
+            [5.0, 0.4, 0.0, np.pi / 2, 0.0],
+            [4.0, 0.1, 0.0, np.pi / 2, 0.0],
+            np.zeros(5),
         ]
     )
     samples = np.array(
@@ -32,7 +34,7 @@ def test_mixed_native_kernel_reduces_interleaved_rows_in_declared_order(test_con
     )
     output = test_context.zeros(3 * 12, dtype=np.float64)
     upload = lambda values: to_context(test_context, values)
-    test_context.kernels.mechanics_sources_mixed(
+    test_context.kernels.mechanics_sources(
         n=3,
         source_starts=upload(starts),
         source_rows=upload(rows),
@@ -48,7 +50,7 @@ def test_mixed_native_kernel_reduces_interleaved_rows_in_declared_order(test_con
         [
             np.array([0.0, 0.0, 0.0, 0.2, 0.0, 0.0]),
             samples[0],
-            np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.4]),
+            np.array([0.0, 0.0, 0.0, 0.0, 0.1, 0.4]),
         ],
         [samples[1]],
         [],
@@ -69,7 +71,7 @@ def make_line(context):
     line = env.new_line(name='beam', components=['q', 'd'])
     line.set_particle_ref('proton', p0c=7e12)
     line.build_tracker(_context=context)
-    env.mechanics.new_girder('floor', anchor=xt.Frame())
+    env.mechanics.new_girder('floor', at=xt.Frame())
     line.mechanics.new_girder('g', elements=['q'], parent='floor')
     return env, line
 
@@ -83,7 +85,7 @@ def test_consumed_closure_skips_unrelated_expired_motion_and_static_settings(
     test_context,
 ):
     env, line = make_line(test_context)
-    other = env.mechanics.new_girder('other', anchor=(100.0, 0.0, 0.0))
+    other = env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100.0, Y=0.0, Z=0.0))
     env.mechanics.add_source(
         'expired',
         xt.mechanics.RigidMotion([0.0, 0.1], np.zeros((2, 1, 6))),
@@ -118,7 +120,7 @@ def test_relevant_custom_source_keeps_full_receiver_order_before_selection(
     test_context,
 ):
     env, line = make_line(test_context)
-    env.mechanics.new_girder('other', anchor=(100.0, 0.0, 0.0))
+    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100.0, Y=0.0, Z=0.0))
 
     class JointReceivers:
         frame = 'body_local'
@@ -149,28 +151,20 @@ def test_relevant_custom_source_keeps_full_receiver_order_before_selection(
     np.testing.assert_allclose(alignment(line), expected, atol=3e-17, rtol=2e-14)
 
 
-@pytest.mark.parametrize('budget', [0, 650, 32*1024**2])
 @pytest.mark.parametrize('recorded', [False, True])
-def test_composed_continuous_sources_cache_receivers_with_bounded_memory(
-    monkeypatch, budget, recorded,
-):
-    from xtrack.mechanics import runtime as runtime_module
-
-    monkeypatch.setattr(runtime_module, '_SPECTRAL_RECEIVER_BUDGET', budget)
+def test_composed_continuous_sources_prepare_receivers_once(monkeypatch, recorded):
     env, line = make_line(xo.ContextCpu())
-    env.mechanics.new_girder('other', anchor=(100., 0., 0.))
+    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100., Y=0., Z=0.))
+    def spectral_args(seed):
+        return dict(frequency_hz=[0., 3., 6., 7.], density=[0., 1e-12, 1e-12, 0.],
+                    seed=seed, correlation_length_m=30., method='modes', n_modes=16)
     def spectral(seed):
-        return xt.mechanics.SpectralGroundMotion(
-            [0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.],
-            seed=seed, correlation_length_m=30., n_modes=16,
-        )
-    regional = xt.mechanics.RegionalGroundMotion(
-        spectral(4),
-        (xt.mechanics.GaussianRegion(spectral(5), (0., 0., 0.), 20.),),
-    )
-    floor = xt.mechanics.VectorGroundMotion((None, regional, None))
-    pump = xt.mechanics.LocatedSource(spectral(6), (0., 1., 2.), 10., 300.)
-    for name, source in (('floor', floor), ('pump', pump)):
+        return xt.mechanics.PSD(**spectral_args(seed))
+    floor = xt.mechanics.VectorGroundMotion((None, spectral(4), None))
+    excess = xt.mechanics.VectorGroundMotion((None, xt.mechanics.PSD(
+        **spectral_args(5), region_center_m=(0., 0., 0.), region_width_m=20.), None))
+    pump = xt.mechanics.PointSource(spectral(6), (0., 1., 2.), 10., 300.)
+    for name, source in (('floor', floor), ('excess', excess), ('pump', pump)):
         env.mechanics.add_source(name, source, targets=('other', 'floor'))
     record = (env.mechanics.compute_time_series(time_s=np.linspace(0., 1., 51))
               if recorded else None)
@@ -181,40 +175,31 @@ def test_composed_continuous_sources_cache_receivers_with_bounded_memory(
         expected.append(alignment(line).copy())
 
     calls = {4: 0, 5: 0, 6: 0}
-    original = xt.mechanics.SpectralGroundMotion._prepare_receivers
+    original = xt.mechanics.sources._ScalarModeField._prepare_receivers
     def counted(self, positions):
         calls[self.seed] += 1
-        # The two world-field receivers retain original target identity, even
-        # though the first is not consumed by this line. The pump has one port.
-        assert len(positions) == (1 if self.seed == 6 else 2)
+        # Both floor patches retain original target identity, even though the
+        # first body is not consumed by this line. The pump has one port.
+        assert len(positions) == (1 if self.seed == 6 else 10)
         return original(self, positions)
-    monkeypatch.setattr(xt.mechanics.SpectralGroundMotion, '_prepare_receivers', counted)
+    monkeypatch.setattr(xt.mechanics.sources._ScalarModeField, '_prepare_receivers', counted)
 
     runtime = PreparedMechanics(line.mechanics)
     for time, reference in zip(times, expected):
         runtime.apply(time, record)
         runtime.finish()
         np.testing.assert_allclose(alignment(line), reference, atol=3e-18, rtol=0.)
-    assert runtime._spectral_receiver_bytes <= budget
-    if budget == 0:
-        # LocatedSource evaluates a delayed waveform for each receiver.
-        assert calls == {4: 3, 5: 3, 6: 6}
-    elif budget == 650:
-        assert calls == {4: 1, 5: 3, 6: 6}
-        assert runtime._spectral_receiver_bytes == 640
-    else:
-        assert calls == {4: 1, 5: 1, 6: 1}
-        assert runtime._spectral_receiver_bytes == 1664
+    assert calls == {4: 1, 5: 1, 6: 1}
 
 
 def test_cached_composite_exact_provider_changes_with_the_prescribed_record():
     env, line = make_line(xo.ContextCpu())
-    psd = xt.mechanics.DisplacementPSD(
+    psd = xt.mechanics.PSD(
         [0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.], seed=4,
     )
-    spectral = xt.mechanics.SpectralGroundMotion(
+    spectral = xt.mechanics.PSD(
         [0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.],
-        seed=5, correlation_length_m=30., n_modes=16,
+        seed=5, correlation_length_m=30., method='modes', n_modes=16,
     )
     source = xt.mechanics.VectorGroundMotion((psd, spectral, None))
     env.mechanics.add_source('mixed_field', source, targets='floor')
@@ -231,38 +216,10 @@ def test_cached_composite_exact_provider_changes_with_the_prescribed_record():
         runtime.finish()
         np.testing.assert_allclose(alignment(line), reference, atol=3e-18, rtol=0.)
         values.append(reference)
-        assert bool(runtime._spectral_receiver_bytes) == (record is not sampled)
+        prepared = any(value is not None for value in runtime._spectral_receivers.values())
+        assert prepared == (record is not sampled)
     assert abs(values[0][0]-values[1][0]) > 1e-12
     np.testing.assert_array_equal(values[0], values[-1])
-
-
-def test_over_budget_composite_uses_bounded_uncached_receiver_blocks(monkeypatch):
-    from xtrack.mechanics import sources, runtime as runtime_module
-
-    env, line = make_line(xo.ContextCpu())
-    env.mechanics.new_girder('other', anchor=(100., 0., 0.))
-    spectral = xt.mechanics.SpectralGroundMotion(
-        [0., 3., 6., 7.], [0., 1e-12, 1e-12, 0.],
-        seed=956, correlation_length_m=30., n_modes=16,
-    )
-    field = xt.mechanics.VectorGroundMotion((None, spectral, None))
-    env.mechanics.add_source('floor', field, targets=('other', 'floor'))
-    line.mechanics.apply(time_s=.37)
-    reference = alignment(line)
-    monkeypatch.setattr(runtime_module, '_SPECTRAL_RECEIVER_BUDGET', 0)
-    monkeypatch.setattr(sources, '_SPECTRAL_RECEIVER_SCRATCH_BYTES', 8*16*3)
-    original = xt.mechanics.SpectralGroundMotion._prepare_receivers
-    lengths = []
-    def capture(self, receivers):
-        lengths.append(len(receivers))
-        return original(self, receivers)
-    monkeypatch.setattr(xt.mechanics.SpectralGroundMotion, '_prepare_receivers', capture)
-    runtime = PreparedMechanics(line.mechanics)
-    runtime.apply(.37)
-    runtime.finish()
-    assert runtime._spectral_receiver_bytes == 0
-    assert lengths == [1, 1]
-    np.testing.assert_allclose(alignment(line), reference, atol=3e-18, rtol=0.)
 
 
 @pytest.mark.parametrize('reverse', [False, True])

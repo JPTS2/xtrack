@@ -84,16 +84,16 @@ def make_case(flexural=None, *, context=None):
     baseline = line.survey(include_element_frames=True)
     mech = env.mechanics
     line.mechanics.adopt_reference()
-    girder = mech.new_girder('reference', anchor=xt.Frame.from_survey_angles(Y=-0.6))
+    girder = mech.new_girder('reference', at=xt.Frame.from_survey_angles(Y=-0.6))
     for name, value in zip(ALIGNMENT[:6], INSTALLATION):
         # Body roll uses rot_s_rad rather than element rot_s_rad_no_frame.
         setattr(girder.installation, 'rot_s_rad' if name == 'rot_s_rad_no_frame' else name, value)
     for name, station in zip(('q1', 'q2', 'q3'), STATIONS):
         port = mech.new_body('port.' + name, parent=girder,
-                             mount=xt.Frame.from_survey_angles(Y=PORT_HEIGHT, Z=station),
+                             offset=xt.Frame.from_survey_angles(Y=PORT_HEIGHT, Z=station),
                              kind='mount')
-        mech.new_body('magnet.' + name, parent=port,
-                      mount=xt.Frame.from_survey_angles(Y=0.2),
+        mech.new_body('magnet.' + name, parent=port, at='parent',
+                      offset=xt.Frame.from_survey_angles(Y=0.2),
                       elements=[name], line=line, kind='magnet')
     mech.add_source('common_parent', xt.mechanics.RigidMotion(
         TIMES, np.tile(PARENT_VALUES, (len(TIMES), 1)), ('reference',)),
@@ -244,7 +244,7 @@ def test_grouped_modal_shapes_and_snapshot_round_trip():
 
     env = xt.Environment()
     for index, name in enumerate(targets):
-        env.mechanics.new_body(name, anchor=(0., 0., STATIONS[index]))
+        env.mechanics.new_body(name, at=xt.Frame.from_survey_angles(Z=STATIONS[index]))
     env.mechanics.add_source('flexural_mounts', motion, targets=targets)
     copied = xt.Environment.from_dict(env.to_dict())
     restored = copied.mechanics.sources['flexural_mounts'].source

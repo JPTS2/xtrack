@@ -136,6 +136,8 @@ mech.add_source(
 # One-sided density in m²/Hz. The numerical realization is separate from the
 # supplied spectrum; log-log interpolation describes the input between knots.
 # Correlation length defines receiver coherency, not travel distance or delay.
+# As the vertical (world Y) floor field it is sampled under each girder, which
+# follows its floor patch rigidly, as for the travelling wave below.
 background = xt.mechanics.PSD(
     frequency_hz         = PSD_F_HZ,
     density              = PSD_M2_HZ,
@@ -143,7 +145,8 @@ background = xt.mechanics.PSD(
     correlation_length_m = CORRELATION_M,
     interpolation        = 'loglog',
 )
-mech.add_source('ground', background, targets = targets, component = 'y')
+vertical_floor = xt.mechanics.VectorGroundMotion(components = (None, background, None))
+mech.add_source('ground', vertical_floor, targets = targets)
 
 ########################################
 # Add an independent regional PSD with a resonant response
@@ -165,7 +168,8 @@ regional = xt.mechanics.PSD(
     region_center_m      = positions[near],
     region_width_m       = REGION_WIDTH_M,
 )
-mech.add_source('regional_excess', regional, targets = targets, component = 'y')
+regional_floor = xt.mechanics.VectorGroundMotion(components = (None, regional, None))
+mech.add_source('regional_excess', regional_floor, targets = targets)
 
 ########################################
 # Supply a joint six-coordinate PSD at one support
@@ -222,7 +226,7 @@ pump = mech.new_body(
     'pump',
     parent = girders[targets[near]],
     kind   = 'equipment',
-    mount  = (PUMP_OFFSET_M, 0., 0.),
+    offset = (PUMP_OFFSET_M, 0., 0.),
 )
 pump_waveform = xt.mechanics.Harmonic(
     amplitude    = PUMP_AMPLITUDE_M,
@@ -459,14 +463,13 @@ peak_nm           = AMPLITUDE_M * 1e9
 ########################################
 fig  = plt.figure(figsize = (12., 4.4))
 grid = fig.add_gridspec(2, 3, width_ratios = [1., 1., .035])
-# Isolate the plane wave and read back the actual installed vertical shifts.
+# Isolate the plane wave and read the local vertical motion of each support.
 disabled  = [name for name in mech.sources if name != 'plane_wave']
 support_y = []
 for time in wave_times:
-    mech.apply(time_s = time, time_series = motion, disabled_sources = disabled)
-    support_y.append([line[name].shift_y * 1e9 for name in quad_names])
+    poses = mech.get_table(time_s = time, time_series = motion, disabled_sources = disabled)
+    support_y.append([poses['dynamic_Y', name] * 1e9 for name in targets])
 support_y = np.array(support_y)
-mech.apply(time_s = INSPECT_TIME_S, time_series = motion)
 
 axis_y     = plane_wave.evaluate(time_s = wave_times,
                                 positions_m = np.column_stack((z*0., z*0., z)))[..., 1] * 1e9

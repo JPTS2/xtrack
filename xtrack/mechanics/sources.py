@@ -281,6 +281,8 @@ class PSD:
     def __post_init__(self):
         if np.iscomplexobj(self.frequency_hz):
             raise ValueError('PSD frequencies must be real')
+        if np.ndim(self.density) == 1 and np.iscomplexobj(self.density):
+            raise ValueError('Scalar PSD density must be real')
         f, s = (
             np.asarray(self.frequency_hz, dtype=float),
             np.asarray(self.density),
@@ -356,7 +358,7 @@ class PSD:
                     lengths = length if isinstance(length, tuple) else (length,) * 6
                     seeds = np.random.SeedSequence(self.seed).spawn(6)
                     components = tuple(
-                        None if not np.any(diagonal[:, axis]) else SpectralGroundMotion(
+                        None if not np.any(diagonal[:, axis]) else _ScalarModeField(
                             self.frequency_hz, diagonal[:, axis],
                             int(seeds[axis].generate_state(1, dtype=np.uint64)[0]),
                             lengths[axis], n_modes=self.n_modes, interpolation=self.interpolation,
@@ -364,21 +366,11 @@ class PSD:
                     )
                     continuous = _JointModeField(components)
             else:
-                continuous = SpectralGroundMotion(
+                continuous = _ScalarModeField(
                     self.frequency_hz, self.density, self.seed, length,
                     n_modes=self.n_modes, interpolation=self.interpolation,
                 )
             object.__setattr__(self, '_continuous', continuous)
-
-    def workspace_bytes(self, n_times, n_receivers):
-        # FFT quadratures/coefficients plus the dense spatial reference path.
-        # An uncorrelated record needs no identity covariance/factorization.
-        if self.method == 'modes':
-            return self._continuous.workspace_bytes(n_times, n_receivers)
-        channels = 6 if self.frame == 'body_local_rigid' else 1
-        return 80 * n_times * n_receivers * channels + (
-            80 * n_receivers**2 if self.correlation_length_m is not None else 0
-        ) + (160 * n_times * 36 if channels == 6 else 0)
 
     def _spatial_gain(self, positions_m):
         if self.region_center_m is None:
@@ -522,10 +514,6 @@ class _PropagatedMotion:
 
     frame = 'world'
 
-    def workspace_bytes(self, n_times, n_receivers):
-        return (getattr(self.waveform, 'workspace_bytes', lambda nt, nr: 0)(n_times, 1)
-                + 48 * n_times * n_receivers)
-
     def _evaluate_propagated(self, time_s, positions_m, port, gains, delays):
         time_s = np.asarray(time_s)
         waveform = self.waveform
@@ -603,38 +591,19 @@ class PlaneWave(_PropagatedMotion):
         return self.waveform.phase_rad
 
     def _delays(self, positions_m):
-        return (np.asarray(positions_m) - self.origin_m) @ self.direction / self.speed_m_s
+        # Separate terms keep a distant origin exact when its delay is representable.
+        return (np.asarray(positions_m) @ self.direction / self.speed_m_s
+                - np.dot(self.origin_m, self.direction) / self.speed_m_s)
+
+    def _relative_delays(self, positions_m, reference_m):
+        return (np.asarray(positions_m) - reference_m) @ self.direction / self.speed_m_s
+
+    def _gains(self, positions_m):
+        return np.ones(len(positions_m))
 
     def evaluate(self, time_s, positions_m):
         return self._evaluate_propagated(time_s, positions_m, np.array([self.origin_m]),
-                                         np.ones(len(positions_m)), self._delays(positions_m))
-
-    def evaluate_floor_tilt(self, time_s, positions_m):
-        """Linearised tilt of a horizontal floor about world X/Y/Z [rad].
-
-        A surface normal does not determine yaw. Harmonics and deterministic
-        spectra supply analytical spatial derivatives; other waveforms do not
-        supply tilt through this interface.
-        """
-        if type(self.waveform) is Harmonic:
-            lines = [(self.waveform.frequency_hz, self.waveform.amplitude,
-                      self.waveform.phase_rad)]
-        elif type(self.waveform) is Spectrum:
-            lines = zip(self.waveform.frequency_hz, self.waveform.amplitude,
-                        self.waveform.phase_rad)
-        else:
-            return None
-
-        times = np.asarray(time_s)[:, None]
-        delays = self._delays(positions_m)
-        derivative = np.zeros((len(times), len(delays)))
-        for frequency, amplitude, phase in lines:
-            derivative += (2 * np.pi * frequency * amplitude
-                           * _sine_phase(frequency, times, phase + np.pi / 2, delays))
-        dy_gradient = (-np.asarray(self.direction) * self.polarization[1]
-                       / self.speed_m_s)
-        # omega_x = -dY/dZ and omega_z = dY/dX; yaw is not inferred.
-        return derivative[..., None] * [-dy_gradient[2], 0., dy_gradient[0]]
+                                         self._gains(positions_m), self._delays(positions_m))
 
     def to_dict(self):
         return dict(waveform=encode_source(self.waveform), direction=self.direction,
@@ -710,10 +679,21 @@ class PointSource(_PropagatedMotion):
     def _delays(self, positions_m):
         return np.linalg.norm(np.asarray(positions_m) - self.position_m, axis=1) / self.speed_m_s
 
+    def _relative_delays(self, positions_m, reference_m):
+        # |a| - |b| = (a - b).(a + b) / (|a| + |b|), without cancellation.
+        a = np.asarray(positions_m) - self.position_m
+        b = np.asarray(reference_m) - self.position_m
+        total = np.linalg.norm(a, axis=-1) + np.linalg.norm(b)
+        difference = np.sum((a - b) * (a + b), axis=-1)
+        return np.divide(difference, total, out=np.zeros_like(total),
+                         where=total > 0) / self.speed_m_s
+
+    def _gains(self, positions_m):
+        return np.exp(-self._delays(positions_m) * self.speed_m_s / self.decay_length_m)
+
     def evaluate(self, time_s, positions_m):
-        delays = self._delays(positions_m)
-        gains = np.exp(-delays * self.speed_m_s / self.decay_length_m)
-        return self._evaluate_propagated(time_s, positions_m, np.array([self.position_m]), gains, delays)
+        return self._evaluate_propagated(time_s, positions_m, np.array([self.position_m]),
+                                         self._gains(positions_m), self._delays(positions_m))
 
     def to_dict(self):
         return dict(
@@ -763,7 +743,7 @@ class _FourierReplay:
 
 
 @dataclass(frozen=True)
-class SpectralGroundMotion:
+class _ScalarModeField:
     """Continuous stationary approximate field with bounded random modes.
 
     One-sided displacement PSD [m²/Hz]; exp(-Euclidean d/length) amplitude
@@ -786,8 +766,8 @@ class SpectralGroundMotion:
 
     def __post_init__(self):
         if self.correlation_length_m is None:
-            raise ValueError('Spectral ground motion requires correlation_length_m')
-        specification = DisplacementPSD(
+            raise ValueError("PSD method='modes' requires correlation_length_m")
+        specification = PSD(
             self.frequency_hz, self.density, self.seed, self.correlation_length_m,
             interpolation=self.interpolation,
         )
@@ -857,9 +837,6 @@ class SpectralGroundMotion:
             object.__setattr__(self, name, value)
         object.__setattr__(self, '_amplitude', np.sqrt(2 * variance / self.n_modes))
 
-    def workspace_bytes(self, n_times, n_receivers):
-        return 32 * self.n_modes * (n_times + n_receivers) + 16 * n_times * n_receivers
-
     def evaluate(self, time_s, positions_m):
         positions = np.asarray(positions_m)
         count = len(positions)
@@ -905,12 +882,6 @@ class _JointModeField:
 
     components: tuple
 
-    def workspace_bytes(self, n_times, n_receivers):
-        return 48*n_times*n_receivers + max(
-            (source.workspace_bytes(n_times, n_receivers)
-             for source in self.components if source is not None), default=0,
-        )
-
     def evaluate(self, time_s, positions_m):
         values = np.zeros((len(time_s), len(positions_m), 6))
         for index, source in enumerate(self.components):
@@ -937,7 +908,7 @@ class _JointCSDModeField:
         proposal = np.sum(np.divide(diagonal, scales,
                                     out=np.zeros_like(diagonal), where=scales > 0), axis=1)
         seeds = np.random.SeedSequence(source.seed).spawn(2)
-        sampler = SpectralGroundMotion(
+        sampler = _ScalarModeField(
             source.frequency_hz, proposal,
             int(seeds[0].generate_state(1, dtype=np.uint64)[0]),
             source.correlation_length_m, n_modes=source.n_modes,
@@ -952,9 +923,6 @@ class _JointCSDModeField:
         coefficients *= (sampler._amplitude / np.sqrt(2*weight))[:, None]
         coefficients.flags.writeable = False
         return cls(frequencies, sampler._wavevectors, coefficients)
-
-    def workspace_bytes(self, n_times, n_receivers):
-        return 32*len(self.frequencies)*(n_times+n_receivers) + 96*n_times*n_receivers
 
     def _prepare_receivers(self, positions_m):
         spatial = np.exp(1j * (np.asarray(positions_m) @ self.wavevectors.T))
@@ -984,181 +952,6 @@ class _JointCSDReceivers:
         return output
 
 
-################################################################################
-# Compatibility inputs for the exploratory branch
-################################################################################
-
-@dataclass(frozen=True)
-class MeasuredMotion:
-    """Scalar samples [m or rad]; explicit linear or previous-sample replay.
-
-    A single channel is shared by all targets; (times, targets) values give
-    explicitly ordered channels. No extrapolation or periodic wrap is allowed.
-    """
-
-    time_s: tuple
-    displacement: tuple
-    interpolation: str = 'linear'
-    unit: str = 'm'
-    frame = 'body_local'
-
-    def __post_init__(self):
-        if self.unit not in ('m', 'rad'):
-            raise ValueError("Measured motion unit must be 'm' or 'rad'")
-        if np.iscomplexobj(self.time_s) or np.iscomplexobj(self.displacement):
-            raise ValueError('Measured displacement and time must be real')
-        times = np.asarray(self.time_s, dtype=float)
-        values = np.asarray(self.displacement, dtype=float)
-        if (
-            times.ndim != 1
-            or len(times) < 2
-            or np.any(np.diff(times) <= 0)
-            or not np.all(np.isfinite(times))
-            or values.ndim not in (1, 2)
-            or values.shape[0] != len(times)
-            or (values.ndim == 2 and values.shape[1] == 0)
-            or not np.all(np.isfinite(values))
-        ):
-            raise ValueError(
-                'Use increasing finite times and matching displacement samples'
-            )
-        if self.interpolation not in ('linear', 'previous'):
-            raise ValueError("interpolation must be 'linear' or 'previous'")
-        object.__setattr__(self, 'time_s', tuple(times))
-        object.__setattr__(
-            self,
-            'displacement',
-            tuple(values) if values.ndim == 1 else tuple(tuple(row) for row in values),
-        )
-
-    def evaluate(self, time_s, positions_m):
-        return _evaluate_samples(self.time_s, self.displacement, self.interpolation,
-                                 time_s, positions_m)
-
-
-# Compatibility names for the exploratory examples and saved definitions.
-DisplacementPSD = PSD
-
-
-@dataclass(frozen=True)
-class AngularPSD(PSD):
-    """Same one-sided convention as DisplacementPSD, density in rad²/Hz."""
-
-    unit: str = 'rad'
-
-
-# Compatibility spelling used by the earlier exploratory branch.
-LocatedSource = PointSource
-
-
-@dataclass(frozen=True)
-class GaussianRegion:
-    """An independent excess displacement field with Gaussian amplitude gain."""
-
-    source: object
-    center_m: tuple
-    sigma_m: float
-
-    def __post_init__(self):
-        object.__setattr__(self, 'sigma_m', checked_scalar(self.sigma_m, 'sigma_m'))
-        if np.iscomplexobj(self.center_m):
-            raise ValueError('Regional geometry must be real')
-        center = np.asarray(self.center_m, dtype=float)
-        if (
-            center.shape != (3,)
-            or not np.all(np.isfinite(center))
-            or self.sigma_m <= 0
-        ):
-            raise ValueError('Use finite regional centers and positive spatial widths')
-        object.__setattr__(self, 'center_m', tuple(center))
-
-
-@dataclass(frozen=True)
-class RegionalGroundMotion:
-    """Background plus independent excess spectra with smooth spatial gains.
-
-    Regional gain is exp(-r²/(2 sigma²)); its PSD contribution is gain²*S.
-    Cross terms remain for shared background. Equal seeds are rejected for
-    supposedly independent components. This is not arbitrary PSD interpolation.
-    """
-
-    background: object
-    regions: tuple
-    frame = 'body_local'
-    unit = 'm'
-
-    def __post_init__(self):
-        regions = tuple(self.regions)
-        sources = [self.background] + [r.source for r in regions]
-        if any(
-            getattr(s, 'frame', None) != 'body_local' or getattr(s, 'unit', 'm') != 'm'
-            for s in sources
-        ):
-            raise ValueError('Regional components must be scalar displacement fields')
-        seeds = [seed for source in sources for seed in _source_seeds(source)]
-        if len(seeds) != len(set(seeds)):
-            raise ValueError('Independent regional components require distinct seeds')
-        for region in regions:
-            if (
-                np.asarray(region.center_m).shape != (3,)
-                or not np.all(np.isfinite(region.center_m))
-                or not np.isfinite(region.sigma_m)
-                or region.sigma_m <= 0
-            ):
-                raise ValueError(
-                    'Use finite regional centers and positive spatial widths'
-                )
-        object.__setattr__(self, 'regions', regions)
-
-    def workspace_bytes(self, n_times, n_receivers):
-        sources = [self.background] + [r.source for r in self.regions]
-        return (
-            max(
-                (
-                    getattr(s, 'workspace_bytes', lambda nt, nr: 0)(
-                        n_times, n_receivers
-                    )
-                    for s in sources
-                ),
-                default=0,
-            )
-            + 24 * n_times * n_receivers
-        )
-
-    def evaluate(self, time_s, positions_m):
-        background = _scalar_displacement_samples(
-            self.background.evaluate(time_s=time_s, positions_m=positions_m),
-            time_s, positions_m,
-        )
-        # Own the accumulation buffer: providers may return cached or
-        # read-only samples, and scalar integer inputs need float promotion.
-        output = np.array(
-            background, dtype=np.result_type(background.dtype, float), copy=True
-        )
-        del background
-        for region in self.regions:
-            radius2 = np.sum((positions_m - region.center_m) ** 2, axis=1)
-            excess = _scalar_displacement_samples(
-                region.source.evaluate(time_s=time_s, positions_m=positions_m),
-                time_s, positions_m,
-            )
-            output += np.exp(-radius2 / (2 * region.sigma_m**2))[None, :] * excess
-        return output
-
-    def to_dict(self):
-        return dict(
-            background=encode_source(self.background),
-            regions=[
-                dict(
-                    source=encode_source(r.source),
-                    center_m=r.center_m,
-                    sigma_m=r.sigma_m,
-                )
-                for r in self.regions
-            ],
-        )
-
-
 @dataclass(frozen=True)
 class VectorGroundMotion:
     """Independent scalar XYZ latent fields, optionally mixed by a real matrix.
@@ -1166,7 +959,7 @@ class VectorGroundMotion:
     Each component is a displacement field or None. mixing maps latent XYZ to
     world XYZ and creates specified component cross spectra. PSD amplitudes do
     not define this mixing automatically. Independent seeded inputs need distinct
-    seeds; components themselves may contain their own background/region model.
+    seeds; a PSD component may carry its own Gaussian regional gain.
     """
 
     components: tuple
@@ -1206,16 +999,6 @@ class VectorGroundMotion:
         object.__setattr__(self, 'components', components)
         object.__setattr__(self, 'mixing', tuple(tuple(row) for row in mixing))
 
-    def workspace_bytes(self, n_times, n_receivers):
-        return 48 * n_times * n_receivers + max(
-            (
-                getattr(c, 'workspace_bytes', lambda nt, nr: 0)(n_times, n_receivers)
-                for c in self.components
-                if c is not None
-            ),
-            default=0,
-        )
-
     def evaluate(self, time_s, positions_m):
         values = np.zeros((len(time_s), len(positions_m), 3))
         for axis, component in enumerate(self.components):
@@ -1244,10 +1027,6 @@ SOURCE_CLASSES = {
         Harmonic,
         PlaneWave,
         PointSource,
-        MeasuredMotion,
-        AngularPSD,
-        SpectralGroundMotion,
-        RegionalGroundMotion,
         VectorGroundMotion,
     )
 }
@@ -1256,10 +1035,6 @@ SOURCE_CLASSES = {
 def _source_seeds(source):
     if hasattr(source, 'seed'):
         return [source.seed]
-    if isinstance(source, RegionalGroundMotion):
-        return _source_seeds(source.background) + [
-            seed for region in source.regions for seed in _source_seeds(region.source)
-        ]
     if isinstance(source, VectorGroundMotion):
         return [
             seed
@@ -1273,7 +1048,7 @@ def _source_seeds(source):
 def _fft_field_keys(source):
     """Finite FFT fields whose receiver basis must be sampled jointly.
 
-    LocatedSource samples its waveform at the one excitation port, independently
+    PointSource samples its waveform at the one excitation port, independently
     of the receivers. Reusing that temporal excitation is intentional and does
     not restart a receiver-dependent spatial factorization.
     """
@@ -1289,11 +1064,6 @@ def _fft_field_keys(source):
                 source.correlation_length_m,
             )
         }
-    if isinstance(source, RegionalGroundMotion):
-        return set().union(
-            _fft_field_keys(source.background),
-            *(_fft_field_keys(region.source) for region in source.regions),
-        )
     if isinstance(source, VectorGroundMotion):
         return set().union(
             *(_fft_field_keys(component) for component in source.components)
@@ -1304,10 +1074,10 @@ def _fft_field_keys(source):
 def validate_source_bindings(source, existing_bindings):
     """Reject separate bindings that restart one finite FFT receiver model.
 
-    A DisplacementPSD/AngularPSD record is defined jointly for a receiver set.
+    An FFT PSD record is defined jointly for a receiver set.
     Repeating the specification in another binding restarts its random basis;
     equal seeds alone do not preserve the requested spatial coherency. Bind the
-    receivers together, or use a continuous SpectralGroundMotion field. This
+    receivers together, or use a continuous PSD(method='modes') field. This
     check also survives copy/JSON, where shared Python identity is not retained.
     """
     incoming = _fft_field_keys(source)
@@ -1318,7 +1088,7 @@ def validate_source_bindings(source, existing_bindings):
         raise ValueError(
             'One finite FFT field needs one joint receiver binding; select all '
             'targets together or explicitly replay a jointly computed record. '
-            'For displacement fields, SpectralGroundMotion supports receiver '
+            "For displacement fields, PSD(method='modes') supports receiver "
             'subsets'
         )
 
@@ -1334,18 +1104,16 @@ def source_time_bounds(source, positions_m):
     """Replay bounds for built-in sources with finite support."""
     from .motion import ModalMotion, RigidMotion
 
-    if type(source) in (TimeSeries, MeasuredMotion, ModalMotion, RigidMotion):
+    if type(source) in (TimeSeries, ModalMotion, RigidMotion):
         return float(source.time_s[0]), float(source.time_s[-1])
-    if type(source) in (LocatedSource, PlaneWave):
-        port = source.position_m if type(source) is LocatedSource else source.origin_m
+    if type(source) in (PointSource, PlaneWave):
+        port = source.position_m if type(source) is PointSource else source.origin_m
         bounds = source_time_bounds(source.waveform, [port])
         if bounds is None:
             return None
         delay = source._delays(positions_m)
         return bounds[0] + delay.max(), bounds[1] + delay.min()
-    if type(source) is RegionalGroundMotion:
-        components = (source.background, *(region.source for region in source.regions))
-    elif type(source) is VectorGroundMotion:
+    if type(source) is VectorGroundMotion:
         components = source.components
     else:
         return None
@@ -1357,40 +1125,19 @@ def source_time_bounds(source, positions_m):
 
 
 def _source_children(source):
-    if type(source) in (LocatedSource, PlaneWave):
+    if type(source) in (PointSource, PlaneWave):
         return (source.waveform,)
-    if type(source) is RegionalGroundMotion:
-        return (source.background, *(region.source for region in source.regions))
     if type(source) is VectorGroundMotion:
         return tuple(component for component in source.components if component is not None)
     return ()
 
 
-def retained_fourier_bytes(source, n_times, n_receivers):
-    if isinstance(source, PSD) and source.method == 'fft':
-        return (n_times // 2 + 1) * (16 * n_receivers * (6 if source.frame == 'body_local_rigid' else 1)
-                                      + np.dtype(np.intp).itemsize)
-    if type(source) in (LocatedSource, PlaneWave):
-        n_receivers = 1
-    return sum(retained_fourier_bytes(child, n_times, n_receivers)
-               for child in _source_children(source))
-
-
 def _map_source_children(node, receivers, visit):
     """Rebuild a composite only when a recursively prepared child changes."""
-    if type(node) in (LocatedSource, PlaneWave):
-        port = node.position_m if type(node) is LocatedSource else node.origin_m
+    if type(node) in (PointSource, PlaneWave):
+        port = node.position_m if type(node) is PointSource else node.origin_m
         waveform = visit(node.waveform, np.array([port]))
         return node if waveform is node.waveform else replace(node, waveform=waveform)
-    if type(node) is RegionalGroundMotion:
-        background = visit(node.background, receivers)
-        parts = tuple(visit(region.source, receivers) for region in node.regions)
-        if background is node.background and all(
-            part is region.source for part, region in zip(parts, node.regions)
-        ):
-            return node
-        regions = tuple(replace(region, source=part) for region, part in zip(node.regions, parts))
-        return replace(node, background=background, regions=regions)
     if type(node) is VectorGroundMotion:
         components = tuple(None if child is None else visit(child, receivers)
                            for child in node.components)
@@ -1412,12 +1159,10 @@ class _SpatialGainReplay:
         return values * gain
 
 
-def prepare_spectral_receivers(source, positions, *, max_bytes):
-    """Prepare immutable continuous-field receiver coefficients within a budget."""
-    used = 0
+def prepare_spectral_receivers(source, positions):
+    """Prepare immutable continuous-field receiver coefficients once per run."""
 
     def prepare(node, receivers):
-        nonlocal used
         continuous = (node._continuous if isinstance(node, PSD) and node.method == 'modes' else node)
         if isinstance(continuous, _JointModeField):
             components = tuple(None if source is None else prepare(source, receivers)
@@ -1426,26 +1171,15 @@ def prepare_spectral_receivers(source, positions, *, max_bytes):
             if node.region_center_m is not None:
                 return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
             return prepared
-        if isinstance(continuous, _JointCSDModeField):
-            size = 16 * len(continuous.frequencies) * len(receivers)
-            if used + size <= max_bytes:
-                used += size
-                prepared = continuous._prepare_receivers(receivers)
-                if node.region_center_m is not None:
-                    return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
-                return prepared
-        if type(continuous) is SpectralGroundMotion:
-            size = 8 * continuous.n_modes * (2 * len(receivers) + 1)
-            if used + size <= max_bytes:
-                used += size
-                prepared = continuous._prepare_receivers(receivers)
-                if isinstance(node, PSD) and node.region_center_m is not None:
-                    return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
-                return prepared
+        if isinstance(continuous, (_JointCSDModeField, _ScalarModeField)):
+            prepared = continuous._prepare_receivers(receivers)
+            if isinstance(node, PSD) and node.region_center_m is not None:
+                return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
+            return prepared
         return _map_source_children(node, receivers, prepare)
 
     prepared = prepare(source, positions)
-    return (prepared if prepared is not source else None), used
+    return prepared if prepared is not source else None
 
 
 def prepare_source_replay(source, times, positions):
@@ -1457,14 +1191,14 @@ def prepare_source_replay(source, times, positions):
         if children:
             return all(supported(child) for child in children)
         return type(node) in (
-            Harmonic, Spectrum, TimeSeries, SpectralGroundMotion, MeasuredMotion,
-            PSD, AngularPSD, RigidMotion, ModalMotion,
+            Harmonic, Spectrum, TimeSeries, _ScalarModeField, PSD,
+            RigidMotion, ModalMotion,
         )
 
     def prepare(node, receivers):
         if not requires_time_series(node):
             return node
-        if type(node) in (PSD, AngularPSD):
+        if type(node) is PSD:
             return node._prepare_fourier(times, receivers)
         return _map_source_children(node, receivers, prepare)
 
@@ -1488,21 +1222,14 @@ def encode_source(source):
 def decode_source(stored):
     from .motion import RigidMotion, ModalMotion
 
-    classes = {**SOURCE_CLASSES, 'RigidMotion': RigidMotion, 'ModalMotion': ModalMotion,
-               'DisplacementPSD': PSD, 'LocatedSource': PointSource}
+    classes = {**SOURCE_CLASSES, 'RigidMotion': RigidMotion, 'ModalMotion': ModalMotion}
     cls = classes[stored['type']]
     parameters = dict(stored['parameters'])
-    if cls in (LocatedSource, PlaneWave) and 'waveform' in parameters:
+    if cls in (PointSource, PlaneWave) and 'waveform' in parameters:
         parameters['waveform'] = decode_source(parameters['waveform'])
-    elif cls in (PSD, AngularPSD) and 'density_imag' in parameters:
+    elif cls is PSD and 'density_imag' in parameters:
         parameters['density'] = (np.asarray(parameters['density'])
                                  + 1j*np.asarray(parameters.pop('density_imag')))
-    elif cls is RegionalGroundMotion:
-        parameters['background'] = decode_source(parameters['background'])
-        parameters['regions'] = tuple(
-            GaussianRegion(decode_source(r['source']), r['center_m'], r['sigma_m'])
-            for r in parameters['regions']
-        )
     elif cls is VectorGroundMotion:
         parameters['components'] = tuple(
             decode_source(c) if c is not None else None

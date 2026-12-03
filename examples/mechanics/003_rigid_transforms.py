@@ -84,8 +84,8 @@ line_mech.adopt_reference()
 # Its location is not an element attachment.
 support = line_mech.new_girder(
     'support',
-    at            = 'gap@center',
-    anchor_offset = (0., -height_m, 0.),
+    at     = 'gap@center',
+    offset = (0., -height_m, 0.),
 )
 
 # q1: locate the magnet's bottom mounting point from the existing survey.
@@ -94,15 +94,16 @@ support = line_mech.new_girder(
 magnets = line_mech.new_bodies(
     {
         'magnet.q1': dict(
-            elements      = ['q1'],
-            parent        = support,
-            at            = 'q1@center',
-            anchor_offset = (0., -MAGNET_HEIGHT_M / 2, 0.),
+            elements = ['q1'],
+            parent   = support,
+            at       = 'q1@center',
+            offset   = (0., -MAGNET_HEIGHT_M / 2, 0.),
         ),
         'magnet.q2': dict(
             elements = ['q2'],
             parent   = support,
-            mount    = (0., height_m, (GAP_M + QUAD_LENGTH_M) / 2),
+            at       = 'parent',
+            offset   = (0., height_m, (GAP_M + QUAD_LENGTH_M) / 2),
         ),
     },
     kind = 'magnet',

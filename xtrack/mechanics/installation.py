@@ -135,11 +135,22 @@ class InstallationErrors:
         )
 
 
+def _span_reference(group, point):
+    """Express a start/centre/end span shortcut as a resolver reference."""
+    if point == 'start':
+        return f"{group[0]['element']}@start"
+    if point == 'end':
+        return f"{group[-1]['element']}@end"
+    if point in ('center', 'centre'):
+        return ('span', tuple(attachment['element'] for attachment in group))
+    raise ValueError('Use start, centre, end or element@anchor for survey_at')
+
+
 def _measurement_frames(manager, names, survey_at):
     """Resolve local fiducial frames, including single-line reference shortcuts."""
     from ..survey import Frame
     from ..general import parse_anchor_spec
-    from .model import _frame, _span_anchor
+    from .model import _frame
 
     if isinstance(survey_at, Mapping):
         if not set(survey_at).issubset(names):
@@ -187,15 +198,14 @@ def _measurement_frames(manager, names, survey_at):
                     'supply an explicit body-local measurement Frame'
                 )
             view, group = candidates[0]
-            if '@' in point:
-                named_references.setdefault(view, []).append(point)
-                named_owners[name] = (view, point)
-                continue
-            world_frames[name] = _span_anchor(group, point)
+            if '@' not in point:
+                point = _span_reference(group, point)
+            named_references.setdefault(view, []).append(point)
+            named_owners[name] = (view, point)
         else:
             result[name] = _frame(point)
-    # Explicit element@anchor references use the same native line placement
-    # convention as body construction, including curved reference centres.
+    # All references use the body-construction resolver, so a centre is the
+    # same reference-path frame here as in placement.
     resolved = {
         view: view._resolve_at(
             refs, survey=view.line.survey(include_element_frames=True, reverse=False)

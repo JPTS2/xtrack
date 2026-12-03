@@ -30,46 +30,35 @@ def test_located_source_rejects_complex_geometry_without_discarding_it(parameter
     options = dict(position_m=(0., 0., 0.), polarization=(0., 1., 0.))
     options[parameter] = np.array([1j, 1., 0.])
     with pytest.raises(ValueError, match='real'):
-        xt.mechanics.LocatedSource(xt.mechanics.Harmonic(1e-9, 5.),
+        xt.mechanics.PointSource(xt.mechanics.Harmonic(1e-9, 5.),
             decay_length_m=10., speed_m_s=100., **options)
 
 
-def test_vector_field_and_polarization_reject_complex_coordinates():
+def test_vector_field_rejects_complex_mixing_and_samples_only_world_fields():
     scalar = xt.mechanics.Harmonic(1e-9, 5.)
     with pytest.raises(ValueError, match='real'):
         xt.mechanics.VectorGroundMotion((None, scalar, None), mixing=np.eye(3)*(1+1j))
-    with pytest.raises(ValueError, match='real'):
-        xt.mechanics.sample_field(scalar, time_s=[0., 1.], positions_m=[[0., 0., 0.]],
-                                 polarization=np.array([1j, 1., 0.]))
-
-
-def test_support_fit_rejects_complex_contacts_weights_and_frames():
-    field, feet = _field()
-    with pytest.raises(ValueError, match='real'):
-        field.fit_rigid_bodies(frames=[xt.Frame()], feet_local_m=feet*(1+1j))
-    with pytest.raises(ValueError, match='real'):
-        field.fit_rigid_bodies(frames=[xt.Frame()], feet_local_m=feet,
-                               weights=np.ones(4)*(1+1j))
-    motion = xt.mechanics.RigidMotion([0., 1.], np.zeros((2, 1, 6)))
-    with pytest.raises(ValueError, match='real'):
-        motion.transport(from_frames=[np.eye(4)*(1+1j)], to_frames=[xt.Frame()])
+    with pytest.raises(ValueError, match='VectorGroundMotion'):
+        xt.mechanics.sample_field(scalar, time_s=[0., 1.], positions_m=[[0., 0., 0.]])
 
 
 def test_regional_geometry_is_real_and_owned_by_the_definition():
-    scalar = xt.mechanics.Harmonic(1e-9, 5.)
+    def region(center):
+        return xt.mechanics.PSD([1., 2.], [1., 1.], 1, region_center_m=center,
+                                region_width_m=10.)
     with pytest.raises(ValueError, match='real'):
-        xt.mechanics.GaussianRegion(scalar, np.array([1j, 0., 0.]), 10.)
+        region(np.array([1j, 0., 0.]))
     center = np.array([1., 2., 3.])
-    region = xt.mechanics.GaussianRegion(scalar, center, 10.)
+    source = region(center)
     center[:] = 99.
-    assert region.center_m == (1., 2., 3.)
+    assert source.region_center_m == (1., 2., 3.)
 
 
 def test_installation_rejects_complex_offsets_and_distribution_widths():
     with pytest.raises(ValueError, match='real'):
         xt.mechanics.RigidOffset(shift_y=np.complex128(1e-6+1e-6j)).values()
     env = xt.Environment()
-    env.mechanics.new_girder('g', anchor=xt.Frame())
+    env.mechanics.new_girder('g', at=xt.Frame())
     for parameter in ('translation_sigma_m', 'rotation_sigma_rad'):
         with pytest.raises(ValueError, match='real'):
             env.mechanics.generate_installation_errors(
@@ -116,7 +105,7 @@ def test_invalid_response_dimensions_give_a_validation_error():
                                   np.array([.25+0j]), .25, np.array([[.25]])])
 def test_measured_motion_rejects_invalid_query_times(interpolation, times):
     """A NaN query, in particular, cannot select the last held sample."""
-    motion = xt.mechanics.MeasuredMotion([0., 1.], [1., 2.], interpolation)
+    motion = xt.mechanics.TimeSeries([0., 1.], [1., 2.], interpolation)
     with pytest.raises(ValueError, match='finite real sample times'):
         motion.evaluate(times, [[0., 0., 0.]])
 
@@ -132,7 +121,7 @@ def test_rigid_motion_rejects_invalid_query_times(times):
 def test_motion_queries_accept_unordered_finite_times():
     """Replay does not impose the construction grid's monotonicity on queries."""
     times = [1., .5, 0., .5]
-    measured = xt.mechanics.MeasuredMotion([0., 1.], [1., 2.])
+    measured = xt.mechanics.TimeSeries([0., 1.], [1., 2.])
     np.testing.assert_array_equal(measured.evaluate(times, [[0., 0., 0.]])[:, 0],
                                   [2., 1.5, 1., 1.5])
     rigid = xt.mechanics.RigidMotion([0., 1.], np.array([[1.]*6, [2.]*6]))
@@ -143,8 +132,8 @@ def test_motion_queries_accept_unordered_finite_times():
 def test_motion_records_require_at_least_one_receiver():
     with pytest.raises(ValueError, match='Rigid values'):
         xt.mechanics.RigidMotion([0., 1.], np.zeros((2, 0, 6)))
-    with pytest.raises(ValueError, match='displacement samples'):
-        xt.mechanics.MeasuredMotion([0., 1.], np.zeros((2, 0)))
+    with pytest.raises(ValueError, match='time-series samples'):
+        xt.mechanics.TimeSeries([0., 1.], np.zeros((2, 0)))
     with pytest.raises(ValueError, match='receiver XYZ'):
         xt.mechanics.FieldMotion([0., 1.], np.zeros((0, 3)), np.zeros((2, 0, 3)))
 
@@ -155,7 +144,7 @@ def test_static_alignment_coordinates_are_scalar():
         xt.mechanics.RigidOffset(*offsets).values()
 
     env = xt.Environment()
-    body = env.mechanics.new_body('body', anchor=xt.Frame())
+    body = env.mechanics.new_body('body', at=xt.Frame())
     for field, value in zip(xt.mechanics.motion.COORDINATES, offsets):
         setattr(body, field, value)
     with pytest.raises(ValueError, match='scalar coordinates'):
@@ -164,21 +153,21 @@ def test_static_alignment_coordinates_are_scalar():
 
 def test_spectral_ground_motion_requires_a_correlation_length():
     with pytest.raises(ValueError, match='correlation_length_m'):
-        xt.mechanics.SpectralGroundMotion([1., 2.], [1., 1.], 1, None)
+        xt.mechanics.PSD([1., 2.], [1., 1.], 1, None, method='modes')
 
 
 @pytest.mark.parametrize('factory, field', [
     (lambda value: xt.mechanics.Harmonic(value, 2.), 'amplitude'),
     (lambda value: xt.mechanics.PlaneWave(1., 2., (1., 0., 0.), value), 'speed_m_s'),
-    (lambda value: xt.mechanics.DisplacementPSD([1., 2.], [1., 1.], 1, value),
+    (lambda value: xt.mechanics.PSD([1., 2.], [1., 1.], 1, value),
      'correlation_length_m'),
-    (lambda value: xt.mechanics.SpectralGroundMotion([1., 2.], [1., 1.], 1, value,
-                                                     n_modes=16),
+    (lambda value: xt.mechanics.PSD([1., 2.], [1., 1.], 1, value, method='modes',
+                                    n_modes=16),
      'correlation_length_m'),
-    (lambda value: xt.mechanics.LocatedSource(xt.mechanics.Harmonic(1., 2.),
+    (lambda value: xt.mechanics.PointSource(xt.mechanics.Harmonic(1., 2.),
                                              (0., 0., 0.), value, 1.), 'decay_length_m'),
-    (lambda value: xt.mechanics.GaussianRegion(xt.mechanics.Harmonic(1., 2.),
-                                              (0., 0., 0.), value), 'sigma_m'),
+    (lambda value: xt.mechanics.PSD([1., 2.], [1., 1.], 1, region_center_m=(0., 0., 0.),
+                                    region_width_m=value), 'region_width_m'),
     (lambda value: xt.mechanics.BaseExcitedOscillator(value, .1), 'frequency_hz'),
     (lambda value: xt.mechanics.LoadedTwoMass(value, 2., 3., 4., 5., 6.), 'girder_mass_kg'),
     (lambda value: xt.mechanics.CausalResponse(
@@ -218,3 +207,12 @@ def test_empty_causal_response_block_does_not_fix_channel_layout():
     with pytest.raises(ValueError, match='nonempty finite real samples'):
         causal.process(np.empty(0))
     assert causal.get_state() == saved
+
+
+def test_supports_and_transport_reject_complex_inputs():
+    mech = xt.Environment().mechanics
+    with pytest.raises(ValueError, match='real'):
+        mech.new_girder('g', at=xt.Frame(), supports=dict(x=[1j], y=[0.], s=[0.]))
+    motion = xt.mechanics.RigidMotion([0., 1.], np.zeros((2, 1, 6)))
+    with pytest.raises(ValueError, match='real'):
+        motion.transport(from_frames=[np.eye(4)*(1+1j)], to_frames=[xt.Frame()])

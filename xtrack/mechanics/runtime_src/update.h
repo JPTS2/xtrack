@@ -111,36 +111,6 @@ GPUFUN void mechanics_rotation_increment(const double phi, const double theta,
     mechanics_rotation_product(intermediate, roll, out);
 }
 
-/* General source values are packed once per freeze, never per particle.
- * CSR source_rows preserves insertion order while the value rows retain their
- * source/target layout. Values contain local XYZ and survey pitch/yaw/roll.
- * This bounded input also supports sampled PSD/response records without an
- * implicit GPU history or per-body host matrix construction.
- */
-/*gpukern*/ void mechanics_source_values(
-        const int64_t n,
-        /*gpuglmem*/ const int64_t* source_starts,
-        /*gpuglmem*/ const int64_t* source_rows,
-        /*gpuglmem*/ const double* values,
-        /*gpuglmem*/ double* dynamic_local) {
-    VECTORIZE_OVER(body, n)
-    double result[12] = {0.};
-    for (int64_t source = source_starts[body]; source < source_starts[body+1]; source++) {
-        const int64_t row = source_rows[source];
-        for (int i = 0; i < 3; i++) result[i] += values[6*row+i];
-        double phi = values[6*row+3], theta = values[6*row+4], psi = values[6*row+5];
-        if (phi != 0. || theta != 0. || psi != 0.) {
-            double left[9], right[9], combined[9];
-            mechanics_rotation_increment(phi, theta, psi, left);
-            for (int i = 0; i < 9; i++) right[i] = result[3+i];
-            mechanics_rotation_product(left, right, combined);
-            for (int i = 0; i < 9; i++) result[3+i] = combined[i];
-        }
-    }
-    for (int i = 0; i < 12; i++) dynamic_local[12*body+i] = result[i];
-    END_VECTORIZE
-}
-
 /* Reduce the frequency-time product in cycles before conversion to radians.
  * This follows the native absolute RF phase arithmetic; the propagation
  * subtraction and compensated clock residual remain local time corrections. */
@@ -159,74 +129,14 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
     return 6.283185307179586476925286766559 * ((fraction - rint(fraction)) + (residual - rint(residual))) + phase;
 }
 
-/* Analytic sources use body-local CSR rows, in source insertion order.
- * Each source_data row is [component, amplitude, frequency, phase, delay, px, py, pz].
- * component 0..2 drives a local translation; 3..5 drives survey pitch/yaw/roll;
- * -1 drives translation with a preprojected local polarization. For plane waves
- * subtract the nominal-position propagation delay before multiplying by
- * frequency, as in the reference provider. Harmonic rows have zero delay.
- * No device buffers, body dictionaries or waveform arrays return to the host.
- */
+/* Body-local CSR rows of all sources, in binding order. source_rows >= 0
+ * selects an uploaded six-coordinate sample; -1 starts an analytic source and
+ * -2 continues it. Analytic source_data rows are [component, amplitude,
+ * frequency, phase, delay]: component 0..2 a local translation, 3..5 survey
+ * pitch/yaw/roll. The delay is subtracted from time before the phase.
+ * Each source is one finite increment, composed in binding order, because
+ * composing rotations row by row would not commute. */
 /*gpukern*/ void mechanics_sources(
-        const int64_t n,
-        /*gpuglmem*/ const int64_t* source_starts,
-        /*gpuglmem*/ const double* source_data,
-        const double time_s,
-        const double time_s_error,
-        /*gpuglmem*/ double* dynamic_local) {
-    VECTORIZE_OVER(body, n)
-    double result[12] = {0.};
-    for (int64_t source = source_starts[body]; source < source_starts[body+1]; source++) {
-        const int64_t start = 8*source;
-        int component = (int)source_data[start];
-        double value = source_data[start+1] * sin(mechanics_source_phase(
-            source_data[start+2], time_s, time_s_error, source_data[start+4], source_data[start+3]));
-        if (component == -1) {
-            for (int i = 0; i < 3; i++)
-                result[i] += value * source_data[start+5+i];
-        } else if (component < 3) {
-            result[component] += value;
-        } else {
-            double rotation[9] = {0.};
-            double sine = sin(value), half_sine = sin(value/2.);
-            double cosine_minus_one = -2.*half_sine*half_sine;
-            if (component == 3) {
-                rotation[4] = cosine_minus_one;
-                rotation[8] = cosine_minus_one;
-                rotation[5] = sine;
-                rotation[7] = -sine;
-            } else if (component == 4) {
-                rotation[0] = cosine_minus_one;
-                rotation[8] = cosine_minus_one;
-                rotation[2] = sine;
-                rotation[6] = -sine;
-            } else {
-                rotation[0] = cosine_minus_one;
-                rotation[4] = cosine_minus_one;
-                rotation[1] = -sine;
-                rotation[3] = sine;
-            }
-            double combined[9];
-            for (int i = 0; i < 3; i++) {
-                for (int j = 0; j < 3; j++) {
-                    double current = rotation[3*i+j] + result[3 + 3*i+j];
-                    for (int k = 0; k < 3; k++)
-                        current += rotation[3*i+k] * result[3 + 3*k+j];
-                    combined[3*i+j] = current;
-                }
-            }
-            for (int i = 0; i < 9; i++) result[3+i] = combined[i];
-        }
-    }
-    for (int i = 0; i < 12; i++) dynamic_local[12*body+i] = result[i];
-    END_VECTORIZE
-}
-
-/* Mixed rows retain the original binding order. A nonnegative source_rows
- * entry selects an uploaded six-coordinate sample; -1 selects analytic data
- * in the same eight-double layout as mechanics_sources. Composing two finished
- * analytic/sample rotations instead would change noncommuting source order. */
-/*gpukern*/ void mechanics_sources_mixed(
         const int64_t n,
         /*gpuglmem*/ const int64_t* source_starts,
         /*gpuglmem*/ const int64_t* source_rows,
@@ -237,23 +147,19 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
         /*gpuglmem*/ double* dynamic_local) {
     VECTORIZE_OVER(body, n)
     double result[12] = {0.};
-    for (int64_t source = source_starts[body]; source < source_starts[body+1]; source++) {
-        double values[6] = {0.};
-        const int64_t row = source_rows[source];
-        if (row >= 0) {
-            for (int i = 0; i < 6; i++) values[i] = sample_values[6*row+i];
+    double values[6] = {0.};
+    const int64_t stop = source_starts[body+1];
+    for (int64_t row = source_starts[body]; row < stop; row++) {
+        const int64_t sample = source_rows[row];
+        if (sample >= 0) {
+            for (int i = 0; i < 6; i++) values[i] = sample_values[6*sample+i];
         } else {
-            const int64_t start = 8*source;
-            const int component = (int)source_data[start];
-            const double value = source_data[start+1] * sin(mechanics_source_phase(
-                source_data[start+2], time_s, time_s_error, source_data[start+4], source_data[start+3]));
-            if (component == -1) {
-                for (int i = 0; i < 3; i++)
-                    values[i] = value * source_data[start+5+i];
-            } else {
-                values[component] = value;
-            }
+            const int64_t start = 5*row;
+            values[(int)source_data[start]] += source_data[start+1] * sin(mechanics_source_phase(
+                source_data[start+2], time_s, time_s_error, source_data[start+4],
+                source_data[start+3]));
         }
+        if (row + 1 < stop && source_rows[row+1] == -2) continue;
         for (int i = 0; i < 3; i++) result[i] += values[i];
         if (values[3] != 0. || values[4] != 0. || values[5] != 0.) {
             double left[9], right[9], combined[9];
@@ -262,6 +168,7 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
             mechanics_rotation_product(left, right, combined);
             for (int i = 0; i < 9; i++) result[3+i] = combined[i];
         }
+        for (int i = 0; i < 6; i++) values[i] = 0.;
     }
     for (int i = 0; i < 12; i++) dynamic_local[12*body+i] = result[i];
     END_VECTORIZE

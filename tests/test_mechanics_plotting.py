@@ -23,9 +23,9 @@ def model():
     plt = pytest.importorskip('matplotlib.pyplot')
     env = xt.Environment()
     mech = env.mechanics
-    root = mech.new_girder('root', anchor=xt.Frame())
-    mech.new_body('child', parent=root, mount=xt.Frame().translate_s(2.))
-    mech.new_girder('quiet', anchor=xt.Frame())
+    root = mech.new_girder('root', at=xt.Frame())
+    mech.new_body('child', parent=root, offset=xt.Frame().translate_s(2.))
+    mech.new_girder('quiet', at=xt.Frame())
     held = HeldInput()
     mech.add_source('mover', held, targets='root', live=True, component='y')
     mech.add_source('tone', xt.mechanics.Harmonic(.1, 1.), targets='quiet',

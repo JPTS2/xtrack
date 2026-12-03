@@ -18,7 +18,7 @@ and leaves the Xsuite objects available for inspection after `%run`.
 | [004_shared_supports.py](004_shared_supports.py) | Use one support in opposite beam directions with independent revolution clocks |
 | [005_motion_sources.py](005_motion_sources.py) | Define time series, deterministic spectra and scalar/joint PSDs; compare a travelling plane wave, regional excess and point excitation |
 | [006_mechanical_responses.py](006_mechanical_responses.py) | Apply loaded transfer functions to an effective floor input, and bind differential magnet and pickup motion |
-| [007_flexible_supports.py](007_flexible_supports.py) | Connect stands, pillars and tables to the ground; compare tilt, sway and wavelength response; prescribe bending and torsion of a cantilever carrying two rigid magnets |
+| [007_flexible_supports.py](007_flexible_supports.py) | Rest stands, pillars and tables on the floor; drive them with one ground wave; compare tilt, sway and wavelength response; prescribe bending and torsion of a cantilever carrying two rigid magnets |
 | [008_tracked_bpm_centroids.py](008_tracked_bpm_centroids.py) | Acquire weighted centroids at several BPMs on every turn, with moving pickup references and different launch phases |
 | [009_live_motion.py](009_live_motion.py) | Supply live applied control positions, remove vibration and replay bounded recorded history |
 | [010_moving_apertures.py](010_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |
@@ -43,23 +43,50 @@ only the diagrams. First use may compile kernels in a source installation.
   applies a frozen pose. `clear()` restores the adopted design and removes
   the model. `reset_installation_errors(bodies=...)` zeros just the selected
   installation offsets, retaining topology and sources.
-- The body's nominal anchor is its rotation origin. Attached-element shortcuts
-  follow the composer: `start`, `center`/`centre`, `end`, and
-  `element@anchor`. The centre is a chord midpoint with the entrance axes.
-  Specify a world `Frame` or parent-local `mount` for arbitrary pivots.
-  `anchor_offset` translates/orients the resolved nominal anchor locally;
-  it can be shared by a batch and overridden per body. As for aperture pipes,
-  `at='element@anchor'` locates a body using a line survey reference
-  without attaching the element. Only an explicit `elements` list or
-  `line.mechanics.attach()` / `attach_bodies()` binds tracking maps.
-  Explicit world anchors and parent-local mounts can be constructed in
-  bulk before a line even exists. `new_girders()` / `new_bodies()` accept
-  native definition tables with a `name` column and construction options.
-  Scalar `anchor_offset_x/y/s` columns [m] can replace the vector offset.
+- Each body has a nominal datum frame: its rotation origin and the axes of
+  its local coordinates. It is a reference frame, not a centre of mass.
+  `at` locates the datum and `offset` (an `(x, y, s)` translation [m] or a
+  `Frame`) refines it in the frame `at` resolved to. Without `at`, a body
+  with `elements` uses the reference-path frame at the middle (in s) of its
+  attached span, and a body with only a `parent` uses the parent's datum.
+  `at='element@start|centre|end'` and `at=s` use the reference path,
+  `at='parent'` the parent's datum, and `at=Frame` a world placement. Every
+  centre lies on the reference path, including on curved elements. As for
+  aperture pipes, `at` never attaches anything. Only an explicit `elements`
+  list or `line.mechanics.attach()` / `attach_bodies()` binds tracking maps.
+  World and parent placements can be constructed in bulk before a line even
+  exists. `new_girders()` / `new_bodies()` accept native definition tables
+  with a `name` column and construction options; scalar `offset_x/y/s`
+  columns [m] and `X/Y/Z` (with optional `theta/phi/psi`) world columns
+  can replace the vector and frame forms.
   Element and body namespaces are separate: names may match, but attachment
   always requires an explicit mapping, `elements`, or a table with element
   `name` and `body` columns. Keep engineering
   catalogue dimensions separate from required kinematic inputs.
+- Each body only describes how it rests on the body below it: its `parent`
+  (the ground, for a root) and its own `supports`. Supports are a dict or
+  Table of equal-length columns `x, y, s` (body frame) or `X, Y, Z` (survey
+  frame) [m], with optional unit normals of the supporting surface `nx, ny,
+  ns` / `NX, NY, NZ` (default body-local +y, a floor) and a `pad` [m]
+  (default 1 mm), the half-width of the floor patch each support samples.
+  `set_supports()` changes them. Nothing is assigned upward; `get_connection_table(body=...)`
+  derives both directions: the body's own supports and those of every body
+  resting on it.
+- A world ground field is a source like any other. Bound to root bodies,
+  it is sampled across the floor patch under each support, and the body
+  takes the least-squares rigid motion of those patches, linear in the
+  displacement. One support suffices: it tilts with its patch. A body
+  without supports rests on the floor at its datum. For smooth fields the
+  pad is only a difference step; for fields with `exp(-d/L)` coherence it is
+  physical, and the tilt scales as `pad**-0.5`. Analytic waves (Harmonic or
+  Spectrum through PlaneWave or PointSource) reduce to exact per-coordinate
+  harmonics in the tracking kernel. A scalar field such as a PSD becomes a
+  floor field as a component of `VectorGroundMotion`; bound with
+  `component=...` instead, a scalar source prescribes that body coordinate
+  directly and samples no supports. `compute_support_motion()` returns the
+  same motion with the fit residual, without binding anything. `mech.disable(source=...)` and
+  `mech.enable(source=...)` take a name, regular expression, list or `True`,
+  as for match targets.
 - Body-local coordinates are `(x, y, s, pitch, yaw, roll)` in metres and
   survey radians, with rotation `Ry(yaw) Rx(-pitch) Rz(roll)`. A child always
   inherits its parent's motion. A source on a mounted child supplies relative

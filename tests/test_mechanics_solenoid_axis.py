@@ -220,7 +220,7 @@ def test_axis_rejects_invalid_source_component_and_installation_case():
         manager.add_source('bad', xt.mechanics.Harmonic(1e-6, 3., unit='rad'),
                            targets=axis.name, component='roll')
     with pytest.raises(ValueError, match='only transverse'):
-        manager.add_source('bad', xt.mechanics.MeasuredMotion([0., 1.], [0., 1e-6]),
+        manager.add_source('bad', xt.mechanics.TimeSeries([0., 1.], [0., 1e-6]),
                            targets=axis.name, component='s')
     with pytest.raises(ValueError, match='World-field shortcut drives roots'):
         manager.add_source('bad', xt.mechanics.PlaneWave(1e-6, 3., (1, 0, 0), 100.),
@@ -308,7 +308,7 @@ def test_axis_prescribed_psd_and_passage_sampling():
     env, line, chart = make_line(xo.ContextCpu(), rolls=(0.,)*3)
     axis = line.mechanics.new_solenoid_axis('field', elements=line.element_names)
     manager = env.mechanics
-    psd = xt.mechanics.DisplacementPSD([0., 10., 100., 120.],
+    psd = xt.mechanics.PSD([0., 10., 100., 120.],
                                       [0., 1e-16, 1e-16, 0.], seed=4)
     with pytest.raises(ValueError, match='only transverse'):
         manager.add_source('bad', psd, targets=axis.name, component='s')

@@ -59,7 +59,7 @@ def test_finite_pipe_rotation_and_mount_composition_match_independent_world_map(
     env, line, girder = pipe_case(origin=(20000., -30000., 50000.),
                                   angles=(.2, -.3, .1))
     child = env.mechanics.new_body('chamber', parent=girder,
-        mount=xt.Frame.from_survey_angles(Y=.2, Z=.3, psi=.03), kind='pipe')
+        offset=xt.Frame.from_survey_angles(Y=.2, Z=.3, psi=.03), kind='pipe')
     child.installation.shift_y = .0003
     line.mechanics.attach_pipe('installed', body=child)
     env.mechanics.add_source('angle', xt.mechanics.Harmonic(.03, 0., np.pi/2,
@@ -224,8 +224,8 @@ def test_fixed_pipe_allows_compiled_magnet_motion_without_aperture_rebuild(monke
 def test_static_pipe_owner_allows_unrelated_vibration_and_rechecks_sources(backend):
     env, line, _ = pipe_case()
     mech = env.mechanics
-    base = mech.new_body('base', anchor=xt.Frame())
-    owner = mech.new_body('chamber', anchor=xt.Frame(), parent=base)
+    base = mech.new_body('base', at=xt.Frame())
+    owner = mech.new_body('chamber', at=xt.Frame(), parent=base)
     owner.installation.shift_y = .001
     line.mechanics.attach_pipe('installed', body=owner)
     mech.add_source('magnet', xt.mechanics.Harmonic(1e-6, 1.), targets='g')
@@ -271,7 +271,7 @@ def test_pipe_only_history_replays_live_and_prescribed_inputs_at_recorded_freeze
     env, line, _ = pipe_case()
     line.mechanics.clear()
     mech = env.mechanics
-    owner = mech.new_body('pipe_owner', anchor=xt.Frame())
+    owner = mech.new_body('pipe_owner', at=xt.Frame())
     line.mechanics.attach_pipe('installed', body=owner)
     held = HeldMotion()
     mech.add_source('live', held, targets=owner.name, live=True, role='control')
@@ -388,7 +388,7 @@ def test_independent_pipe_owners_retain_explicit_gap_interpolation():
     right_pipe = env.aperture.new_pipe('right_shape', positions=[
         profile.place(at=.1), profile.place(at=.9)])
     line.aperture.place_pipe('right', right_pipe, at='q', shift_x=.002, shift_z=1.)
-    right = env.mechanics.new_body('right_body', anchor=xt.Frame())
+    right = env.mechanics.new_body('right_body', at=xt.Frame())
     line.mechanics.attach_pipes({'installed': girder, 'right': right})
     girder.shift_y = .0003
     right.shift_y = -.0002
@@ -512,7 +512,7 @@ def test_matched_freeze_history_replays_the_whole_line_at_the_held_time():
 
     env, line, girder = pipe_case()
     # The pipe-only owner falls outside the live magnet's affected case.
-    quiet = env.mechanics.new_body('quiet', anchor=xt.Frame())
+    quiet = env.mechanics.new_body('quiet', at=xt.Frame())
     line.mechanics.attach_pipe('installed', body=quiet)
     held = HeldMotion()
     mech = env.mechanics

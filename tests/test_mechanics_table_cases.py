@@ -14,10 +14,10 @@ def model():
     env.new('q2', xt.Quadrupole, length=.4, k1=-.2)
     line = env.new_line(name='ring', components=['q1', 'd', 'q2'])
     line.mechanics.adopt_reference()
-    root = env.mechanics.new_girder('root', anchor=xt.Frame())
+    root = env.mechanics.new_girder('root', at=xt.Frame())
     for name, s in [('q1', .2), ('q2', 1.8)]:
-        env.mechanics.new_body('m.' + name, parent=root, kind='magnet',
-            mount=xt.Frame().translate_s(s), elements=[name], line=line)
+        env.mechanics.new_body('m.' + name, parent=root, kind='magnet', at='parent',
+            offset=xt.Frame().translate_s(s), elements=[name], line=line)
     root.installation.shift_y = 2e-6
     env.mechanics.add_source('vertical', xt.mechanics.Harmonic(10e-9, 3.),
                              targets=['root'])
@@ -119,7 +119,7 @@ def test_existing_definition_guards_remain_fail_closed(change):
     if change == 'source':
         env.mechanics.add_source('extra', xt.mechanics.Harmonic(1e-9, 1.), targets=['root'])
     elif change == 'topology':
-        env.mechanics.new_body('unrelated', anchor=xt.Frame())
+        env.mechanics.new_body('unrelated', at=xt.Frame())
     else:
         env.mechanics.clear()
     for query in (selected.get_element, selected.get_body,
