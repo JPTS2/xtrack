@@ -39,15 +39,28 @@ def compile_kernels(context):
     _compile(context)
 
 
-def run_sources(context, starts, rows, data, samples, time_s):
+def run_sources(context, starts, rows, lines, samples, time_s):
+    """Run the source kernels with each analytic line [component, amplitude,
+    frequency, phase, delay] as its own phasor and single-term row."""
     to_context = context.nparray_to_context_array
+    lines = np.asarray(lines, dtype=float).reshape(-1, 5)
+    count = len(lines)
+    terms = np.column_stack([lines[:, 0], np.arange(count), np.ones(count),
+                             np.arange(count)]).astype('i8')
+    coefficients = lines[:, 1, None] * np.column_stack([np.cos(lines[:, 3]), np.sin(lines[:, 3])])
+    phasor_values = context.zeros(2*count, dtype=np.float64)
+    context.kernels.mechanics_source_phasors(
+        n=count, phasors=to_context(lines[:, [2, 4]].ravel().copy()),
+        time_s=time_s, time_s_error=0., phasor_values=phasor_values)
     output = context.zeros((len(starts) - 1) * 12, dtype=np.float64)
     context.kernels.mechanics_sources(
         n=len(starts) - 1, source_starts=to_context(np.asarray(starts, dtype='i8')),
         source_rows=to_context(np.asarray(rows, dtype='i8')),
-        source_data=to_context(np.asarray(data, dtype=float).ravel()),
+        source_terms=to_context(terms.ravel()),
+        source_coefficients=to_context(coefficients.ravel()),
+        phasor_values=phasor_values,
         sample_values=to_context(np.asarray(samples, dtype=float).ravel()),
-        time_s=time_s, time_s_error=0., dynamic_local=output)
+        dynamic_local=output)
     return context.nparray_from_context_array(output).reshape(-1, 12)
 
 
@@ -196,6 +209,45 @@ def test_prepared_lowering_preserves_rotation_near_pitch_lock(test_context):
     for row, matrix in zip(actual, expected):
         rebuilt = Frame.from_survey_angles(phi=row[3], theta=row[4], psi=row[5]).matrix[:3, :3]
         np.testing.assert_allclose(rebuilt, matrix, atol=2e-15, rtol=0.)
+
+
+@for_all_test_contexts
+@allow_kernel_compilation
+def test_native_kernel_reduces_each_source_once_in_declared_order(test_context):
+    compile_kernels(test_context)
+    # Body 0: an analytic pitch, a sample, then one source with roll and yaw rows.
+    starts = np.array([0, 4, 5, 5], dtype=np.int64)
+    rows = np.array([-1, 0, -1, -2, 1], dtype=np.int64)
+    data = np.array(
+        [
+            [3.0, 0.2, 0.0, np.pi / 2, 0.0],
+            np.zeros(5),
+            [5.0, 0.4, 0.0, np.pi / 2, 0.0],
+            [4.0, 0.1, 0.0, np.pi / 2, 0.0],
+            np.zeros(5),
+        ]
+    )
+    samples = np.array(
+        [[1e-9, 2e-9, 0.0, 0.0, 0.3, 0.0], [0.0, -1e-9, 0.0, 1e-12, -2e-12, 3e-12]]
+    )
+    actual = run_sources(test_context, starts, rows, data, samples, 0.2)
+    expected = np.zeros((3, 12))
+    contributions = [
+        [
+            np.array([0.0, 0.0, 0.0, 0.2, 0.0, 0.0]),
+            samples[0],
+            np.array([0.0, 0.0, 0.0, 0.0, 0.1, 0.4]),
+        ],
+        [samples[1]],
+        [],
+    ]
+    for row, values in zip(expected, contributions):
+        for value in values:
+            row[:3] += value[:3]
+            left, right = rotation_increment(*value[3:]), row[3:].reshape(3, 3)
+            row[3:] = (left + right + left @ right).ravel()
+    np.testing.assert_allclose(actual[:, :3], expected[:, :3], atol=1e-25, rtol=2e-14)
+    np.testing.assert_allclose(actual[:, 3:], expected[:, 3:], atol=3e-16, rtol=3e-14)
 
 
 @for_all_test_contexts

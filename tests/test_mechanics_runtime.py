@@ -93,7 +93,7 @@ def test_compound_fft_replay_keeps_regional_mix_and_local_delay():
         np.testing.assert_allclose(actual, expected[index], atol=3e-16, rtol=0.)
 
 
-def test_spectral_field_exact_replay_uses_prepared_receivers():
+def test_spectral_field_exact_replay_runs_natively():
     env = xt.Environment()
     env.new('q', xt.Quadrupole, length=.5, k1=.1)
     line = env.new_line(components=['q'])
@@ -111,7 +111,7 @@ def test_spectral_field_exact_replay_uses_prepared_receivers():
     line.track(particles)
     expected = env.mechanics.get_body_poses(time_s=.37)['g'].Y
     assert line['q'].shift_y == pytest.approx(expected, abs=1e-20)
-    assert line.mechanics._runtime._spectral_receivers['floor'] is not None
+    assert [item.name for item in line.mechanics._runtime.native_sources] == ['floor']
 
 
 @pytest.mark.parametrize('backend, sampling', [

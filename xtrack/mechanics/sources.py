@@ -1159,6 +1159,50 @@ class _SpatialGainReplay:
         return values * gain
 
 
+def sinusoid_terms(source, positions_m):
+    """Exact sinusoids of a finite analytic source, or None for any other source.
+
+    Returns frequencies [Hz] (M,) and complex coefficients c, (M, receivers)
+    for a scalar source or (M, receivers, channels) for a vector one, with
+    value(t) = Im sum_m c_m exp(2 pi i f_m t): the same lines evaluate sums.
+    """
+    positions = np.asarray(positions_m, dtype=float)
+    if type(source) in (Harmonic, Spectrum):
+        frequencies = np.atleast_1d(np.asarray(source.frequency_hz, dtype=float))
+        lines = (np.atleast_1d(np.asarray(source.amplitude, dtype=float))
+                 * np.exp(1j*np.atleast_1d(np.asarray(source.phase_rad, dtype=float))))
+        return frequencies, np.repeat(lines[:, None], len(positions), axis=1)
+    if isinstance(source, PSD):
+        terms = None if source.method != 'modes' else sinusoid_terms(source._continuous, positions)
+        if terms is None or source.region_center_m is None:
+            return terms
+        gain = source._spatial_gain(positions)
+        return terms[0], terms[1] * (gain[:, None] if terms[1].ndim == 3 else gain)
+    if type(source) is _ScalarModeField:
+        phase = positions @ source._wavevectors.T + source._phases
+        return source._frequencies, source._amplitude * np.exp(1j*phase.T)
+    if type(source) is _JointCSDModeField:
+        spatial = np.exp(1j*(positions @ source.wavevectors.T)).T
+        # Re(z exp(i phase)) = Im(i z exp(i phase)).
+        return source.frequencies, 1j*spatial[:, :, None]*source.coefficients[:, None, :]
+    if type(source) in (_JointModeField, VectorGroundMotion):
+        terms = [None if c is None else sinusoid_terms(c, positions) for c in source.components]
+        if any(t is None or t[1].ndim != 2
+               for c, t in zip(source.components, terms) if c is not None):
+            return None
+        frequencies = np.concatenate([t[0] for t in terms if t is not None])
+        coefficients = np.zeros((len(frequencies), len(positions), len(terms)), complex)
+        start = 0
+        for axis, t in enumerate(terms):
+            if t is not None:
+                coefficients[start:start+len(t[0]), :, axis] = t[1]
+                start += len(t[0])
+        if type(source) is VectorGroundMotion:
+            coefficients = coefficients @ np.asarray(source.mixing).T
+        return frequencies, coefficients
+    return None
+
+
 def prepare_spectral_receivers(source, positions):
     """Prepare immutable continuous-field receiver coefficients once per run."""
 

@@ -129,21 +129,38 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
     return 6.283185307179586476925286766559 * ((fraction - rint(fraction)) + (residual - rint(residual))) + phase;
 }
 
+/* One phase per distinct (frequency, delay): sin and cos, shared by every
+ * analytic row that refers to it. The delay is subtracted from time first. */
+/*gpukern*/ void mechanics_source_phasors(
+        const int64_t n,
+        /*gpuglmem*/ const double* phasors,
+        const double time_s,
+        const double time_s_error,
+        /*gpuglmem*/ double* phasor_values) {
+    VECTORIZE_OVER(index, n)
+    const double phase = mechanics_source_phase(
+        phasors[2*index], time_s, time_s_error, phasors[2*index+1], 0.);
+    phasor_values[2*index] = sin(phase);
+    phasor_values[2*index+1] = cos(phase);
+    END_VECTORIZE
+}
+
 /* Body-local CSR rows of all sources, in binding order. source_rows >= 0
  * selects an uploaded six-coordinate sample; -1 starts an analytic source and
- * -2 continues it. Analytic source_data rows are [component, amplitude,
- * frequency, phase, delay]: component 0..2 a local translation, 3..5 survey
- * pitch/yaw/roll. The delay is subtracted from time before the phase.
+ * -2 continues it. An analytic row's source_terms are [component, first
+ * phasor, count, first coefficient]: it adds Im(c exp(i phase)) =
+ * Re(c) sin + Im(c) cos over count consecutive phasors and coefficients.
+ * Components 0..2 are local translations, 3..5 survey pitch/yaw/roll.
  * Each source is one finite increment, composed in binding order, because
  * composing rotations row by row would not commute. */
 /*gpukern*/ void mechanics_sources(
         const int64_t n,
         /*gpuglmem*/ const int64_t* source_starts,
         /*gpuglmem*/ const int64_t* source_rows,
-        /*gpuglmem*/ const double* source_data,
+        /*gpuglmem*/ const int64_t* source_terms,
+        /*gpuglmem*/ const double* source_coefficients,
+        /*gpuglmem*/ const double* phasor_values,
         /*gpuglmem*/ const double* sample_values,
-        const double time_s,
-        const double time_s_error,
         /*gpuglmem*/ double* dynamic_local) {
     VECTORIZE_OVER(body, n)
     double result[12] = {0.};
@@ -154,10 +171,13 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
         if (sample >= 0) {
             for (int i = 0; i < 6; i++) values[i] = sample_values[6*sample+i];
         } else {
-            const int64_t start = 5*row;
-            values[(int)source_data[start]] += source_data[start+1] * sin(mechanics_source_phase(
-                source_data[start+2], time_s, time_s_error, source_data[start+4],
-                source_data[start+3]));
+            /*gpuglmem*/ const int64_t* term = source_terms + 4*row;
+            /*gpuglmem*/ const double* phasor = phasor_values + 2*term[1];
+            /*gpuglmem*/ const double* coefficient = source_coefficients + 2*term[3];
+            double sum = 0.;
+            for (int64_t k = 0; k < term[2]; k++)
+                sum += coefficient[2*k]*phasor[2*k] + coefficient[2*k+1]*phasor[2*k+1];
+            values[term[0]] += sum;
         }
         if (row + 1 < stop && source_rows[row+1] == -2) continue;
         for (int i = 0; i < 3; i++) result[i] += values[i];

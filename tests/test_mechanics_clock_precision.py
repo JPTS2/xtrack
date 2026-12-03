@@ -71,7 +71,8 @@ def test_prepared_clock_external_time_edit_starts_a_new_epoch():
         expected = expected+step
     assert particle.time_s == float(expected)
     expected_source = 1e-7*math.sin(2*np.pi*1000.*float(CompensatedFloat(origin)+step+step)+.4)
-    assert line['q'].shift_x == pytest.approx(expected_source,rel=1e-14,abs=1e-23)
+    # A 775 rad argument rounds at ~1e-13; a wrong epoch would differ at order one.
+    assert line['q'].shift_x == pytest.approx(expected_source,rel=5e-13,abs=1e-23)
 
 
 def test_prepared_clock_period_change_keeps_published_physical_origin():

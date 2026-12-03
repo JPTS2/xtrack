@@ -1109,6 +1109,63 @@ class MechanicsManager:
         ] = values
         return output
 
+    def _sinusoids(self, binding, selected):
+        """Exact sinusoids of an analytic binding on its selected targets, or None.
+
+        Returns frequencies [Hz] (M,), delays [s] (bodies,) and coefficients
+        (M, bodies, 6) with coordinate(t) = Im sum_m c_m exp(2 pi i f_m (t - delay)):
+        the source's own lines through the same linear map as evaluation.
+        """
+        from .sources import PlaneWave, PointSource, sinusoid_terms
+
+        source, targets = binding.source, [binding.targets[i] for i in selected]
+        frame = getattr(source, 'frame', 'body_local')
+        delays = np.zeros(len(targets))
+        if frame != 'world':
+            terms = sinusoid_terms(source, [self._bodies[name]._nominal[:3, 3] for name in targets])
+            if terms is None:
+                return None
+            frequencies, coefficients = terms
+            if frame != 'body_local_rigid':
+                scalar = coefficients
+                coefficients = np.zeros(scalar.shape + (6,), complex)
+                coefficients[..., ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(binding.component)] = scalar
+            return frequencies, delays, coefficients
+        plan = self._world_plan(binding.targets)
+        propagated = type(source) in (PlaneWave, PointSource)
+        if propagated:
+            port = source.position_m if type(source) is PointSource else source.origin_m
+            terms = sinusoid_terms(source.waveform, np.array([port]))
+            if terms is None:
+                return None
+            frequencies, lines = terms[0], terms[1][:, 0]
+            gains = source._gains(plan.receivers)
+        coefficients = None
+        # Bodies in chunks bound the transient receiver terms.
+        for chunk in np.array_split(np.arange(len(selected)), -(-len(selected) // 256)):
+            receivers = np.unique(np.concatenate([plan.indices[selected[j]] for j in chunk]))
+            if not propagated:
+                terms = sinusoid_terms(source, plan.receivers[receivers])
+                if terms is None:
+                    return None
+                frequencies, field = terms
+            for j in chunk:
+                operator = plan.operators[selected[j]]
+                index = plan.indices[selected[j]]
+                if propagated:
+                    datum = self._bodies[targets[j]]._nominal[:3, 3]
+                    delays[j] = source._delays(datum[None])[0]
+                    offsets = source._relative_delays(plan.receivers[index], datum)
+                    signal = (lines[:, None] * gains[index]
+                              * np.exp(-2j*np.pi*np.outer(frequencies, offsets)))
+                    local = signal[..., None] * np.asarray(source.polarization)
+                else:
+                    local = field[:, np.searchsorted(receivers, index)]
+                if coefficients is None:
+                    coefficients = np.zeros((len(frequencies), len(targets), 6), complex)
+                coefficients[:, j] = np.einsum('irj,mrj->mi', operator.matrix, local)
+        return frequencies, delays, coefficients
+
     def compute_support_motion(self, ground, *, targets=None, time_s):
         """Inspect the rigid response of root bodies to a ground field.
 

@@ -8,60 +8,6 @@ from xobjects.test_helpers import for_all_test_contexts
 import xtrack as xt
 from xtrack.mechanics.runtime import PreparedMechanics, FIELDS
 from xtrack.mechanics.model import MechanicalTimeSeries
-from xtrack.mechanics.local_deformations import rotation_increment
-
-
-@for_all_test_contexts
-def test_native_kernel_reduces_each_source_once_in_declared_order(test_context):
-    from xtrack.mechanics.runtime import _compile
-    from xtrack.mechanics.context_arrays import to_context
-
-    _compile(test_context)
-    # Body 0: an analytic pitch, a sample, then one source with roll and yaw rows.
-    starts = np.array([0, 4, 5, 5], dtype=np.int64)
-    rows = np.array([-1, 0, -1, -2, 1], dtype=np.int64)
-    data = np.array(
-        [
-            [3.0, 0.2, 0.0, np.pi / 2, 0.0],
-            np.zeros(5),
-            [5.0, 0.4, 0.0, np.pi / 2, 0.0],
-            [4.0, 0.1, 0.0, np.pi / 2, 0.0],
-            np.zeros(5),
-        ]
-    )
-    samples = np.array(
-        [[1e-9, 2e-9, 0.0, 0.0, 0.3, 0.0], [0.0, -1e-9, 0.0, 1e-12, -2e-12, 3e-12]]
-    )
-    output = test_context.zeros(3 * 12, dtype=np.float64)
-    upload = lambda values: to_context(test_context, values)
-    test_context.kernels.mechanics_sources(
-        n=3,
-        source_starts=upload(starts),
-        source_rows=upload(rows),
-        source_data=upload(data.ravel()),
-        sample_values=upload(samples.ravel()),
-        time_s=0.2,
-        time_s_error=0.,
-        dynamic_local=output,
-    )
-    actual = test_context.nparray_from_context_array(output).reshape(3, 12)
-    expected = np.zeros((3, 12))
-    contributions = [
-        [
-            np.array([0.0, 0.0, 0.0, 0.2, 0.0, 0.0]),
-            samples[0],
-            np.array([0.0, 0.0, 0.0, 0.0, 0.1, 0.4]),
-        ],
-        [samples[1]],
-        [],
-    ]
-    for row, values in zip(expected, contributions):
-        for value in values:
-            row[:3] += value[:3]
-            left, right = rotation_increment(*value[3:]), row[3:].reshape(3, 3)
-            row[3:] = (left + right + left @ right).ravel()
-    np.testing.assert_allclose(actual[:, :3], expected[:, :3], atol=1e-25, rtol=2e-14)
-    np.testing.assert_allclose(actual[:, 3:], expected[:, 3:], atol=3e-16, rtol=3e-14)
 
 
 def make_line(context):
@@ -152,7 +98,7 @@ def test_relevant_custom_source_keeps_full_receiver_order_before_selection(
 
 
 @pytest.mark.parametrize('recorded', [False, True])
-def test_composed_continuous_sources_prepare_receivers_once(monkeypatch, recorded):
+def test_composed_continuous_sources_run_natively_and_match_host(monkeypatch, recorded):
     env, line = make_line(xo.ContextCpu())
     env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100., Y=0., Z=0.))
     def spectral_args(seed):
@@ -174,22 +120,18 @@ def test_composed_continuous_sources_prepare_receivers_once(monkeypatch, recorde
         line.mechanics.apply(time_s=time, time_series=record)
         expected.append(alignment(line).copy())
 
-    calls = {4: 0, 5: 0, 6: 0}
-    original = xt.mechanics.sources._ScalarModeField._prepare_receivers
-    def counted(self, positions):
-        calls[self.seed] += 1
-        # Both floor patches retain original target identity, even though the
-        # first body is not consumed by this line. The pump has one port.
-        assert len(positions) == (1 if self.seed == 6 else 10)
-        return original(self, positions)
-    monkeypatch.setattr(xt.mechanics.sources._ScalarModeField, '_prepare_receivers', counted)
+    def host_receivers(self, positions):
+        raise AssertionError('A finite mode field was evaluated on the host')
+    monkeypatch.setattr(xt.mechanics.sources._ScalarModeField, '_prepare_receivers', host_receivers)
 
     runtime = PreparedMechanics(line.mechanics)
+    assert [item.name for item in runtime.native_sources] == ['floor', 'excess', 'pump']
     for time, reference in zip(times, expected):
         runtime.apply(time, record)
         runtime.finish()
         np.testing.assert_allclose(alignment(line), reference, atol=3e-18, rtol=0.)
-    assert calls == {4: 1, 5: 1, 6: 1}
+    # One phasor per mode for each field; the pump's adds one per consumed body.
+    assert runtime.n_phasors == 16 * 3
 
 
 def test_cached_composite_exact_provider_changes_with_the_prescribed_record():
@@ -443,3 +385,86 @@ def test_live_bindings_own_shared_provider_staging_before_next_evaluation():
     before = alignment(line).copy()
     line.mechanics.disable_vibrations()
     np.testing.assert_allclose(alignment(line), before, atol=3e-17, rtol=2e-14)
+
+
+def _mode_psd(seed, **kwargs):
+    return xt.mechanics.PSD([0., 1., 20., 30.], [0., 1e-12, 1e-12, 0.], seed=seed,
+                            correlation_length_m=30., method='modes', n_modes=24, **kwargs)
+
+
+def _rigid_psd():
+    density = np.zeros((3, 6, 6))
+    density[:, 0, 0] = 1e-12
+    density[:, 3, 3] = 2e-13
+    return xt.mechanics.PSD([1., 5., 10.], density, 957, [2., 8., 1., 1., 1., 1.],
+                            method='modes', n_modes=24)
+
+
+@pytest.mark.parametrize('source, options', [
+    (xt.mechanics.Harmonic(1e-6, 3.3, .4), dict(component='y')),
+    (xt.mechanics.Spectrum([1., 7.], [1e-6, 2e-6], [.1, -.3], unit='rad'), dict(component='roll')),
+    (_mode_psd(1), dict(component='x')),
+    (xt.mechanics.VectorGroundMotion((_mode_psd(4), _mode_psd(5), None),
+                                     mixing=[[1, .2, 0], [0, 1, 0], [.3, 0, 1]]), {}),
+    (xt.mechanics.VectorGroundMotion((None, _mode_psd(6, region_center_m=(3., 0., 10.),
+                                                      region_width_m=20.), None)), {}),
+    (_rigid_psd(), {}),
+    (xt.mechanics.PlaneWave(1e-6, 4., direction=(0, 0, 1), speed_m_s=300.,
+                            origin_m=(1e3, 0., -2e4)), {}),
+    (xt.mechanics.PointSource(xt.mechanics.Spectrum([3., 9.], [1e-6, 5e-7]),
+                              (2., 1., 12.), 10., 80.), {}),
+    (xt.mechanics.PointSource(_mode_psd(8), (2., 1., 12.), 10., 80.), {}),
+], ids=['harmonic', 'spectrum', 'scalar_modes', 'floor_modes', 'region', 'rigid_modes',
+        'plane_wave', 'point_spectrum', 'point_modes'])
+def test_native_sinusoids_equal_host_evaluation(source, options):
+    """Every finite analytic binding runs natively and equals its host evaluation."""
+    env = xt.Environment()
+    names = []
+    for i in range(4):
+        env.new(f'q{i}', xt.Quadrupole, length=.5, k1=.1)
+        env.new(f'd{i}', xt.Drift, length=4.5)
+        names += [f'q{i}', f'd{i}']
+    line = env.new_line(name='beam', components=names)
+    line.set_particle_ref('proton', p0c=7e12)
+    line.build_tracker()
+    supports = dict(x=[-.3, .3, 0.], y=[-.5]*3, s=[-.2, -.2, .3])
+    for i in range(4):
+        line.mechanics.new_girder(f'g{i}', elements=[f'q{i}'], supports=supports if i % 2 else None)
+    env.mechanics.add_source('source', source, targets=tuple(f'g{i}' for i in range(4)), **options)
+    runtime = PreparedMechanics(line.mechanics)
+    assert [item.name for item in runtime.native_sources] == ['source']
+
+    def poses():
+        return np.array([[getattr(line[f'q{i}'], field) for field in FIELDS] for i in range(4)])
+
+    for time in (0., .37, 12.9):
+        line.mechanics.apply(time_s=time)
+        host = poses()
+        runtime.apply(time)
+        runtime.finish()
+        # The host fits rotations from field differences across the 1 mm pad, so
+        # its rounding is eps x phase (up to ~2000 rad here) / pad; element
+        # shifts carry it over a lever arm below 0.5 m. Native rows are exact.
+        rotation = 1e-12 * np.max(np.abs(host)) / 1e-3
+        np.testing.assert_allclose(poses()[:, 3:], host[:, 3:], rtol=0, atol=rotation)
+        np.testing.assert_allclose(poses()[:, :3], host[:, :3], rtol=0, atol=.5*rotation)
+
+
+def test_native_plane_wave_fit_is_exact_at_a_large_travel_delay():
+    """A datum patch follows the floor slope -A k cos(phase) sinc(k pad), to rounding."""
+    env, line = make_line(xo.ContextCpu())
+    amplitude, frequency, speed, origin_z = 1e-6, 4., 300., -2e4
+    env.mechanics.add_source('wave', xt.mechanics.PlaneWave(
+        amplitude, frequency, direction=(0, 0, 1), speed_m_s=speed,
+        origin_m=(1e3, 0., origin_z)), targets='floor')
+    runtime = PreparedMechanics(line.mechanics)
+    wavenumber, pad = 2*np.pi*frequency/speed, 1e-3
+    for time in (0., .37, 12.9):
+        runtime.apply(time)
+        runtime.finish()
+        local = runtime.context.nparray_from_context_array(runtime.dynamic_local).reshape(-1, 12)
+        phase = 2*np.pi*frequency*(time - (0. - origin_z)/speed)
+        slope = -amplitude*wavenumber*np.cos(phase)*np.sin(wavenumber*pad)/(wavenumber*pad)
+        index = list(runtime.names).index('floor')
+        # The body's s axis follows the fitted floor slope dy/ds: rotation entry R[1, 2].
+        assert local[index, 3 + 5] == pytest.approx(slope, rel=1e-10, abs=1e-20)

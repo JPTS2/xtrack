@@ -20,9 +20,7 @@ from ..composer.positions import CompensatedFloat
 
 from .local_deformations import attachment_reference, rotation_increment, static_local
 from .motion import RigidMotion, sample_at
-from .sources import (
-    Harmonic, Spectrum, PlaneWave, PointSource, prepare_spectral_receivers, requires_time_series,
-)
+from .sources import prepare_spectral_receivers, requires_time_series
 from .context_arrays import to_context, upload_into
 
 
@@ -45,6 +43,7 @@ def _compile(context):
             'mechanics_lower',
             'mechanics_lower_solenoid_axis',
             'mechanics_sources',
+            'mechanics_source_phasors',
             'mechanics_publish_clock',
         )
     ):
@@ -83,15 +82,25 @@ def _compile(context):
                 ],
                 n_threads=1,
             ),
+            'mechanics_source_phasors': xo.Kernel(
+                args=[
+                    xo.Arg(xo.Int64, name='n'),
+                    arg(xo.Float64, 'phasors'),
+                    xo.Arg(xo.Float64, name='time_s'),
+                    xo.Arg(xo.Float64, name='time_s_error'),
+                    arg(xo.Float64, 'phasor_values'),
+                ],
+                n_threads='n',
+            ),
             'mechanics_sources': xo.Kernel(
                 args=[
                     xo.Arg(xo.Int64, name='n'),
                     arg(xo.Int64, 'source_starts'),
                     arg(xo.Int64, 'source_rows'),
-                    arg(xo.Float64, 'source_data'),
+                    arg(xo.Int64, 'source_terms'),
+                    arg(xo.Float64, 'source_coefficients'),
+                    arg(xo.Float64, 'phasor_values'),
                     arg(xo.Float64, 'sample_values'),
-                    xo.Arg(xo.Float64, name='time_s'),
-                    xo.Arg(xo.Float64, name='time_s_error'),
                     arg(xo.Float64, 'dynamic_local'),
                 ],
                 n_threads='n',
@@ -307,59 +316,42 @@ class PreparedMechanics:
         self._bounded_native = False
         self.live_values = {}
         offset = 0
-        empty_analytic = (0.0,) * 5
-
-        def analytic(body, lines):
-            # One source contributes one increment: -1 starts it, -2 continues.
-            rows[body].extend((-1 if index == 0 else -2, line) for index, line in enumerate(lines))
+        phasors, coefficients = [], []
+        coefficient_count = 0
 
         for item in self.sources:
-            binding, source = item.binding, item.binding.source
-            waveform = source.waveform if type(source) in (PlaneWave, PointSource) else source
-            native = (
-                not binding.live
-                and type(waveform) in (Harmonic, Spectrum)
-                and type(source) in (Harmonic, Spectrum, PlaneWave, PointSource)
-                and (item.name not in recorded or item.name in exact)
-            )
-            if not native:
+            binding = item.binding
+            sinusoids = None
+            if not binding.live and (item.name not in recorded or item.name in exact):
+                sinusoids = self.manager._sinusoids(binding, item.selected)
+            if sinusoids is None:
                 self.host_sources.append(item)
                 if binding.live:
                     self.live_values[item.name] = np.empty((len(binding.targets), 6))
                 self.row_slices[item.name] = slice(offset, offset + len(item.indices))
                 for index, body in enumerate(item.indices):
-                    rows[body].append((offset + index, empty_analytic))
+                    rows[body].append((offset + index, (0, 0, 0, 0)))
                 offset += len(item.indices)
                 continue
             self.native_sources.append(item)
             self._bounded_native |= item.name in recorded
-            frequencies = np.atleast_1d(waveform.frequency_hz)
-            amplitudes = np.atleast_1d(waveform.amplitude)
-            phases = np.atleast_1d(waveform.phase_rad)
-            if type(source) in (Harmonic, Spectrum):
-                component = ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(binding.component)
-                for body in item.indices:
-                    analytic(body, [[component, amplitude, frequency, phase, 0.] for frequency,
-                                    amplitude, phase in zip(frequencies, amplitudes, phases)])
-            else:
-                plan = self.manager._world_plan(binding.targets)
-                gains = source._gains(plan.receivers)
-                for index, body in zip(item.selected, item.indices):
-                    receivers = plan.indices[index]
-                    datum = self.manager[binding.targets[index]]._nominal[None, :3, 3]
-                    delay = float(source._delays(datum)[0])
-                    offsets = source._relative_delays(plan.receivers[receivers], datum[0])
-                    weights = plan.operators[index].matrix @ np.asarray(source.polarization)
-                    # Receiver sinusoids relative to the datum delay, summed per coordinate.
-                    response = (gains[receivers] * np.exp(-2j * np.pi * np.outer(
-                        frequencies, offsets))) @ weights.T
-                    line, component = np.nonzero(response)
-                    value = response[line, component]
-                    analytic(body, np.column_stack([
-                        component, np.asarray(amplitudes)[line] * np.abs(value),
-                        np.asarray(frequencies)[line],
-                        np.asarray(phases)[line] + np.angle(value),
-                        np.full(len(line), delay)]))
+            frequencies, delays, values = sinusoids
+            shared = not np.any(delays)
+            if shared:
+                first = len(phasors)
+                phasors.extend((frequency, 0.) for frequency in frequencies)
+            used = np.any(values != 0, axis=0)
+            coefficients.append(values.transpose(1, 2, 0)[used].ravel())
+            del sinusoids, values
+            for column, body in enumerate(item.indices):
+                if not shared:
+                    first = len(phasors)
+                    phasors.extend((frequency, delays[column]) for frequency in frequencies)
+                # One source contributes one increment: -1 starts it, -2 continues.
+                for index, component in enumerate(np.flatnonzero(used[column])):
+                    rows[body].append((-1 if index == 0 else -2,
+                                       (component, first, len(frequencies), coefficient_count)))
+                    coefficient_count += len(frequencies)
 
         def array(value):
             return to_context(self.context, value)
@@ -370,12 +362,20 @@ class PreparedMechanics:
             )
         )
         entries = [entry for row in rows for entry in row]
-        data = (np.array([entry[1] for entry in entries], dtype=float).ravel()
-                if entries else np.zeros(5))
-        self.source_data = array(data)
-        self.analytic = not self.host_sources
         self.source_rows = array(
             np.array([entry[0] for entry in entries] or [0], dtype=np.int64))
+        self.source_terms = array(
+            np.array([entry[1] for entry in entries] or [(0, 0, 0, 0)], dtype=np.int64).ravel())
+        # A complex array viewed as float64 is the kernel's interleaved re/im layout.
+        packed = (coefficients[0] if len(coefficients) == 1
+                  else np.concatenate(coefficients or [np.zeros(1, complex)]))
+        del coefficients
+        self.source_coefficients = array(packed.view(np.float64))
+        del packed
+        self.n_phasors = len(phasors)
+        self.phasors = array(np.array(phasors or [(0., 0.)], dtype=float).ravel())
+        self.phasor_values = self.context.zeros(2*max(self.n_phasors, 1), dtype=np.float64)
+        self.analytic = not self.host_sources
         self.raw_values = np.zeros((max(offset, 1), 6))
         self.sample_values = array(self.raw_values.ravel())
         self._dispatch_key = layout
@@ -536,14 +536,22 @@ class PreparedMechanics:
         )
         if self.host_sources:
             upload_into(self.context, self.sample_values, self.raw_values.ravel())
+        if self.n_phasors:
+            self.context.kernels.mechanics_source_phasors(
+                n=self.n_phasors,
+                phasors=self.phasors,
+                time_s=time_s,
+                time_s_error=time_s_error,
+                phasor_values=self.phasor_values,
+            )
         self.context.kernels.mechanics_sources(
             n=len(self.names),
             source_starts=self.source_starts,
             source_rows=self.source_rows,
-            source_data=self.source_data,
+            source_terms=self.source_terms,
+            source_coefficients=self.source_coefficients,
+            phasor_values=self.phasor_values,
             sample_values=self.sample_values,
-            time_s=time_s,
-            time_s_error=time_s_error,
             dynamic_local=self.dynamic_local,
         )
         self._apply_kernels()
