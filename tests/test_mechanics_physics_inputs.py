@@ -212,7 +212,7 @@ def test_empty_causal_response_block_does_not_fix_channel_layout():
 def test_supports_and_transport_reject_complex_inputs():
     mech = xt.Environment().mechanics
     with pytest.raises(ValueError, match='real'):
-        mech.new_girder('g', at=xt.Frame(), supports=dict(x=[1j], y=[0.], s=[0.]))
+        mech.new_girder('g', at=xt.Frame(), supports=dict(x=[1j], y=[0.], s=[0.], contact_width=1.))
     motion = xt.mechanics.RigidMotion([0., 1.], np.zeros((2, 1, 6)))
     with pytest.raises(ValueError, match='real'):
         motion.transport(from_frames=[np.eye(4)*(1+1j)], to_frames=[xt.Frame()])

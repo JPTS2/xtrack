@@ -21,6 +21,7 @@ import xtrack as xt
 SUPPORT_LENGTH_M = 2.2
 SUPPORT_WIDTH_M  = .8
 SUPPORT_HEIGHT_M = .5
+CONTACT_WIDTH_M  = .2                     # Floor contact of each foot
 PILLAR_SPACING_M = 1.8
 FOOT_SPACING_M   = .6
 GROUND_PEAK_M    = .8e-6
@@ -37,6 +38,8 @@ STATIONS_M        = np.array([0.9, 2.4])   # Distance from the clamp [m]
 MAGNET_LENGTH_M   = 0.5
 MAGNET_HEIGHT_M   = 0.4
 AXIS_HEIGHT_M     = 0.3                   # Magnetic axis above neutral axis [m]
+BOLT_CONTACT_M    = 0.03                  # Bolt washer on the wall plate [m]
+BRACKET_CONTACT_M = 0.1                   # Magnet bracket on its port [m]
 
 ########################################
 # Prescribed clamp motion and bending
@@ -74,26 +77,29 @@ half_x       = FOOT_SPACING_M / 2
 # Each body only describes how it rests on the body below it: here, the
 # floor. Supports are columns of body-frame coordinates (x, y, s) [m] from
 # the datum; all feet lie on the floor, 0.5 m below it. Their floor normal
-# is the default body-local +y, and each foot rests on a small floor patch
-# (pad, default 1 mm). The fit does not solve for the forces on a bolted,
-# sliding or resting support.
+# is the default body-local +y, and each foot touches the floor across its
+# contact width. The fit does not solve for the forces on a bolted, sliding
+# or resting support.
 foot_y = -SUPPORT_HEIGHT_M
 stand = floor_line.mechanics.new_girder(
     'stand',
     at       = 'support_centre@centre',
-    supports = dict(x = [0.], y = [foot_y], s = [0.]),
+    supports = dict(x = [0.], y = [foot_y], s = [0.],
+                    contact_width = CONTACT_WIDTH_M),
 )
 pillars = floor_line.mechanics.new_girder(
     'pillars',
     at       = 'support_centre@centre',
-    supports = dict(x = [0., 0.], y = [foot_y] * 2, s = [-half_s, half_s]),
+    supports = dict(x = [0., 0.], y = [foot_y] * 2, s = [-half_s, half_s],
+                    contact_width = CONTACT_WIDTH_M),
 )
 table = floor_line.mechanics.new_girder(
     'table',
     at       = 'support_centre@centre',
     supports = dict(x = [-half_x, half_x, -half_x, half_x],
                     y = [foot_y] * 4,
-                    s = [-half_s, -half_s, half_s, half_s]),
+                    s = [-half_s, -half_s, half_s, half_s],
+                    contact_width = CONTACT_WIDTH_M),
 )
 
 print('Nominal supports on the floor [m]\n----------------------------------')
@@ -123,7 +129,7 @@ wave = xt.mechanics.PlaneWave(
 # Bind the ground wave to the supported bodies
 ########################################
 # The ground is a source: each target samples the field across the floor
-# patches under its supports, and moves as the rigid body that best follows
+# contacts of its supports, and moves as the rigid body that best follows
 # them. A single stand therefore tilts with the floor, and two pillars roll
 # with the floor beneath them. One rule applies to every body.
 floor_mech.add_source('ground', wave, targets = ['stand', 'pillars', 'table'])
@@ -248,7 +254,7 @@ for index, (label, colour, style) in enumerate(zip(labels, colours, ('--', '-.',
 
 axes[0, 0].set(ylabel = 'Vertical displacement [µm]', title = 'At the support anchor')
 axes[0, 1].set(ylabel = 'Horizontal displacement [µm]', title = 'Sway from the elevated anchor')
-axes[1, 0].set(ylabel = 'Roll [µrad]', title = 'Roll with the floor patches')
+axes[1, 0].set(ylabel = 'Roll [µrad]', title = 'Roll with the floor contacts')
 for ax in axes.flat[:3]:
     ax.set_xlabel('Physical time [ms]')
 axes[1, 1].axvline(WAVE_SPEED_M_S / GROUND_HZ, ls = ':', color = '.5')
@@ -292,7 +298,8 @@ cantilever = line.mechanics.new_girder(
     supports = dict(x  = [-bolt, bolt, -bolt, bolt],
                     y  = [-bolt, -bolt, bolt, bolt],
                     s  = [0.] * 4,
-                    nx = [0.] * 4, ny = [0.] * 4, ns = [1.] * 4),
+                    nx = [0.] * 4, ny = [0.] * 4, ns = [1.] * 4,
+                    contact_width = BOLT_CONTACT_M),
 )
 
 ########################################
@@ -314,7 +321,8 @@ for name, port_name, station in zip(quad_names, port_names, STATIONS_M):
         at       = 'parent',
         offset   = (0., AXIS_HEIGHT_M, 0.),
         elements = [name],
-        supports = dict(x = [0.], y = [-AXIS_HEIGHT_M], s = [0.]),
+        supports = dict(x = [0.], y = [-AXIS_HEIGHT_M], s = [0.],
+                        contact_width = BRACKET_CONTACT_M),
     )
 # These supports describe the assembly. They are boundary conditions of
 # the prescribed structural model below, not an elastic calculation.

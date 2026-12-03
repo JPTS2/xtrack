@@ -13,11 +13,10 @@ from .motion import angles_from_matrix, checked_times
 
 
 def _support_rows(body):
-    """Body-local and survey-frame supports; a body without supports rests at its datum."""
-    from .model import _DATUM_SUPPORT
-
+    """Body-local and survey-frame supports; a body without supports is listed at its datum."""
     frame = body._nominal
-    local = np.asarray(_DATUM_SUPPORT if body._supports is None else body._supports)
+    local = (np.array([[0., 0., 0., 0., 1., 0., np.nan]]) if body._supports is None
+             else np.asarray(body._supports))
     world = np.column_stack([local[:, :3] @ frame[:3, :3].T + frame[:3, 3],
                              local[:, 3:6] @ frame[:3, :3].T])
     return local, world
@@ -26,7 +25,7 @@ def _support_rows(body):
 def _coordinate_columns(local, world):
     return dict(
         x=local[:, 0], y=local[:, 1], s=local[:, 2],
-        nx=local[:, 3], ny=local[:, 4], ns=local[:, 5], pad=local[:, 6],
+        nx=local[:, 3], ny=local[:, 4], ns=local[:, 5], contact_width=local[:, 6],
         X=world[:, 0], Y=world[:, 1], Z=world[:, 2],
         NX=world[:, 3], NY=world[:, 4], NZ=world[:, 5],
     )

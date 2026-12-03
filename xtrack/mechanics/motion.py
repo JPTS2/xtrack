@@ -494,24 +494,23 @@ def sample_field(source, *, time_s, positions_m):
     return FieldMotion(times, positions, values)
 
 
-SUPPORT_PAD_M = 1e-3
 
 
 def _patch_points(supports):
     """Support points and their in-plane patch points, support-major.
 
-    Each support adds four points at +-pad along two tangents of its surface.
+    Each support adds four points at +-contact_width/2 along two tangents of its surface.
     The patch's second moment is isotropic in the plane. For an affine
     displacement field the fit does not depend on which tangents are chosen;
     a finite patch in a nonlinear field can depend on that choice.
     """
-    points, normals, pads = supports[:, :3], supports[:, 3:6], supports[:, 6]
+    points, normals, half = supports[:, :3], supports[:, 3:6], .5 * supports[:, 6]
     other = np.where(np.abs(normals[:, :1]) < .9, [[1., 0., 0.]], [[0., 1., 0.]])
     first = np.cross(normals, other)
     first /= np.linalg.norm(first, axis=1, keepdims=True)
     second = np.cross(normals, first)
     offsets = np.stack([np.zeros_like(first), first, -first, second, -second], axis=1)
-    return (points[:, None] + pads[:, None, None] * offsets).reshape(-1, 3)
+    return (points[:, None] + half[:, None, None] * offsets).reshape(-1, 3)
 
 
 @dataclass(frozen=True)

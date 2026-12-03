@@ -9,6 +9,8 @@ import xtrack as xt
 from xtrack.mechanics.runtime import PreparedMechanics, FIELDS
 from xtrack.mechanics.model import MechanicalTimeSeries
 
+DATUM = dict(x=[0.], y=[0.], s=[0.], contact_width=2e-3)
+
 
 def make_line(context):
     env = xt.Environment()
@@ -17,7 +19,7 @@ def make_line(context):
     line = env.new_line(name='beam', components=['q', 'd'])
     line.set_particle_ref('proton', p0c=7e12)
     line.build_tracker(_context=context)
-    env.mechanics.new_girder('floor', at=xt.Frame())
+    env.mechanics.new_girder('floor', at=xt.Frame(), supports=DATUM)
     line.mechanics.new_girder('g', elements=['q'], parent='floor')
     return env, line
 
@@ -31,7 +33,7 @@ def test_consumed_closure_skips_unrelated_expired_motion_and_static_settings(
     test_context,
 ):
     env, line = make_line(test_context)
-    other = env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100.0, Y=0.0, Z=0.0))
+    other = env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100.0, Y=0.0, Z=0.0), supports=DATUM)
     env.mechanics.add_source(
         'expired',
         xt.mechanics.RigidMotion([0.0, 0.1], np.zeros((2, 1, 6))),
@@ -66,7 +68,7 @@ def test_relevant_custom_source_keeps_full_receiver_order_before_selection(
     test_context,
 ):
     env, line = make_line(test_context)
-    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100.0, Y=0.0, Z=0.0))
+    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100.0, Y=0.0, Z=0.0), supports=DATUM)
 
     class JointReceivers:
         frame = 'body_local'
@@ -100,7 +102,7 @@ def test_relevant_custom_source_keeps_full_receiver_order_before_selection(
 @pytest.mark.parametrize('recorded', [False, True])
 def test_composed_continuous_sources_run_natively_and_match_host(monkeypatch, recorded):
     env, line = make_line(xo.ContextCpu())
-    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100., Y=0., Z=0.))
+    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=100., Y=0., Z=0.), supports=DATUM)
     def spectral_args(seed):
         return dict(frequency_hz=[0., 3., 6., 7.], density=[0., 1e-12, 1e-12, 0.],
                     seed=seed, correlation_length_m=30., method='modes', n_modes=16)
@@ -292,7 +294,7 @@ def test_multiline_subset_mapping_keeps_each_beam_clock_and_origin(test_context)
         line.mechanics.set_reference_frame(
             xt.Frame.from_survey_angles(X=10.0 * index, theta=heading)
         )
-        line.mechanics.new_girder(f'g{index}', elements=[name])
+        line.mechanics.new_girder(f'g{index}', elements=[name], supports=DATUM)
     env.mechanics.add_source(
         'wave',
         xt.mechanics.PlaneWave(
@@ -428,9 +430,9 @@ def test_native_sinusoids_equal_host_evaluation(source, options, test_context):
     line = env.new_line(name='beam', components=names)
     line.set_particle_ref('proton', p0c=7e12)
     line.build_tracker(_context=test_context)
-    supports = dict(x=[-.3, .3, 0.], y=[-.5]*3, s=[-.2, -.2, .3])
+    supports = dict(x=[-.3, .3, 0.], y=[-.5]*3, s=[-.2, -.2, .3], contact_width=2e-3)
     for i in range(4):
-        line.mechanics.new_girder(f'g{i}', elements=[f'q{i}'], supports=supports if i % 2 else None)
+        line.mechanics.new_girder(f'g{i}', elements=[f'q{i}'], supports=supports if i % 2 else DATUM)
     env.mechanics.add_source('source', source, targets=tuple(f'g{i}' for i in range(4)), **options)
     runtime = PreparedMechanics(line.mechanics)
     assert [item.name for item in runtime.native_sources] == ['source']
@@ -443,8 +445,8 @@ def test_native_sinusoids_equal_host_evaluation(source, options, test_context):
         host = poses()
         runtime.apply(time)
         runtime.finish()
-        # The host fits rotations from field differences across the 1 mm pad, so
-        # its rounding is eps x phase (up to ~2000 rad here) / pad; element
+        # The host fits rotations from field differences across a 1 mm half-width,
+        # so its rounding is eps x phase (up to ~2000 rad here) / 1 mm; element
         # shifts carry it over a lever arm below 0.5 m. Native rows are exact.
         rotation = 1e-12 * np.max(np.abs(host)) / 1e-3
         np.testing.assert_allclose(poses()[:, 3:], host[:, 3:], rtol=0, atol=rotation)
@@ -452,20 +454,20 @@ def test_native_sinusoids_equal_host_evaluation(source, options, test_context):
 
 
 def test_native_plane_wave_fit_is_exact_at_a_large_travel_delay():
-    """A datum patch follows the floor slope -A k cos(phase) sinc(k pad), to rounding."""
+    """A point support follows the floor slope -A k cos(phase) sinc(k w/2), to rounding."""
     env, line = make_line(xo.ContextCpu())
     amplitude, frequency, speed, origin_z = 1e-6, 4., 300., -2e4
     env.mechanics.add_source('wave', xt.mechanics.PlaneWave(
         amplitude, frequency, direction=(0, 0, 1), speed_m_s=speed,
         origin_m=(1e3, 0., origin_z)), targets='floor')
     runtime = PreparedMechanics(line.mechanics)
-    wavenumber, pad = 2*np.pi*frequency/speed, 1e-3
+    wavenumber, half = 2*np.pi*frequency/speed, 1e-3
     for time in (0., .37, 12.9):
         runtime.apply(time)
         runtime.finish()
         local = runtime.context.nparray_from_context_array(runtime.dynamic_local).reshape(-1, 12)
         phase = 2*np.pi*frequency*(time - (0. - origin_z)/speed)
-        slope = -amplitude*wavenumber*np.cos(phase)*np.sin(wavenumber*pad)/(wavenumber*pad)
+        slope = -amplitude*wavenumber*np.cos(phase)*np.sin(wavenumber*half)/(wavenumber*half)
         index = list(runtime.names).index('floor')
         # The body's s axis follows the fitted floor slope dy/ds: rotation entry R[1, 2].
         assert local[index, 3 + 5] == pytest.approx(slope, rel=1e-10, abs=1e-20)

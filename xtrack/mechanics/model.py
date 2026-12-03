@@ -24,7 +24,7 @@ from ..general import parse_anchor_spec
 from ..base_element import Replica
 from ..beam_elements.slice_base import _SliceBase
 from .sources import decode_source, encode_source, requires_time_series
-from .motion import (RigidMotion, COORDINATES, SUPPORT_PAD_M, frozen_array, checked_times,
+from .motion import (RigidMotion, COORDINATES, frozen_array, checked_times,
                      sample_at)
 from .installation import RigidOffset
 from .local_deformations import (
@@ -52,11 +52,11 @@ _SOLENOID_AXIS_FIELDS = ('x0', 'y0')
 
 
 def _support_input(supports):
-    """Parse support points and optional normals; local or survey frame.
+    """Parse support points, contact widths and optional normals.
 
-    Returns (frame, points, normals, pads) with frame 'local' (x, y, s; nx,
-    ny, ns) or 'world' (X, Y, Z; NX, NY, NZ); normals and pads are None when
-    omitted.
+    Returns (frame, points, normals, widths) with frame 'local' (x, y, s; nx,
+    ny, ns) or 'world' (X, Y, Z; NX, NY, NZ); normals are None when omitted.
+    contact_width [m] is required: one value for all supports or a column.
     """
     if isinstance(supports, Table):
         supports = {key: supports[key] for key in supports._col_names if key != 'name'}
@@ -68,11 +68,15 @@ def _support_input(supports):
             break
     else:
         raise ValueError('Supports need all of x, y, s (body frame) or X, Y, Z (survey frame)')
-    if set(supports) - {*points, *normals, 'pad'}:
+    if set(supports) - {*points, *normals, 'contact_width'}:
         raise ValueError(
-            f'Support columns must be {", ".join(points)} and optionally '
-            f'{", ".join(normals)} and pad, in one frame'
+            f'Support columns must be {", ".join(points)}, contact_width and '
+            f'optionally {", ".join(normals)}, in one frame'
         )
+    if 'contact_width' not in supports:
+        raise ValueError('Give each support a contact_width [m], the floor contact size')
+    supports = dict(supports)
+    widths = np.asarray(supports.pop('contact_width'), dtype=float)
     def column(key):
         value = frozen_array(supports[key])
         if value.ndim != 1 or not len(value):
@@ -90,26 +94,26 @@ def _support_input(supports):
         if np.any(norms == 0):
             raise ValueError('Support normals must be nonzero')
         vectors = vectors / norms[:, None]
-    pads = column('pad') if 'pad' in supports else None
-    if pads is not None and not np.all(np.isfinite(pads) & (pads > 0)):
-        raise ValueError('Support pads must be finite and positive [m]')
-    return frame, coordinates, vectors, pads
+    if widths.ndim > 1 or (widths.ndim == 1 and len(widths) != len(coordinates)):
+        raise ValueError('contact_width must be one value or one per support')
+    widths = np.broadcast_to(widths, len(coordinates))
+    if not np.all(np.isfinite(widths) & (widths > 0)):
+        raise ValueError('Support contact widths must be finite and positive [m]')
+    return frame, coordinates, vectors, widths
 
 
 def _local_supports(supports, nominal):
-    """Body-local (n, 7) points, unit normals and pads from parsed support input."""
+    """Body-local (n, 7) points, unit normals and contact widths from parsed input."""
     if supports is None:
         return None
-    frame, points, normals, pads = supports
+    frame, points, normals, widths = supports
     rotation, origin = nominal[:3, :3], nominal[:3, 3]
     if frame == 'world':
         points = (points - origin) @ rotation
         normals = None if normals is None else normals @ rotation
     if normals is None:
         normals = np.broadcast_to([0., 1., 0.], points.shape)
-    if pads is None:
-        pads = np.full(len(points), SUPPORT_PAD_M)
-    return frozen_array(np.column_stack([points, normals, pads]))
+    return frozen_array(np.column_stack([points, normals, widths]))
 
 
 def _ring_span(survey, indices):
@@ -133,9 +137,6 @@ def _ring_span(survey, indices):
         return 0, None
     midpoint = .5 * (starts[gap + 1] + ends[gap] + length)
     return gap + 1, survey.s[0] + (midpoint - survey.s[0]) % length
-
-
-_DATUM_SUPPORT = np.array([[0., 0., 0., 0., 1., 0., SUPPORT_PAD_M]])
 
 
 def _normalize_body_assignments(assignments):
@@ -1208,9 +1209,9 @@ class MechanicsManager:
         support displacement the rigid body cannot follow [m]. Targets default
         to all roots. Binds nothing.
 
-        Each support samples the floor at its point and across its pad, so
-        even a single support tilts with the floor. A body without supports
-        rests on the floor at its datum. The fit is linear in the displacement
+        Each support samples the floor at its point and across its contact
+        width, so even a single support tilts with the floor. Every target
+        needs supports. The fit is linear in the displacement
         and models no contact forces, clamping, lift-off or elasticity.
         """
         from .motion import sample_field
@@ -1303,9 +1304,13 @@ class MechanicsManager:
             self._support_plans = (self._revision, plans)
         if targets not in plans:
             bodies = [self._bodies[name] for name in targets]
-            plans[targets] = WorldPlan.from_operators([SupportOperator.from_body(
-                body._nominal, _DATUM_SUPPORT if body._supports is None else body._supports)
-                for body in bodies])
+            for body in bodies:
+                if body._supports is None:
+                    raise ValueError(
+                        f'{body.name}: a body driven by a world field needs supports '
+                        'with a contact_width')
+            plans[targets] = WorldPlan.from_operators([
+                SupportOperator.from_body(body._nominal, body._supports) for body in bodies])
         return plans[targets]
 
     def _receivers(self, binding):
@@ -1866,8 +1871,8 @@ class MechanicsManager:
         body given, list that body's own supports and every support of the
         bodies resting on it. Coordinates are body-local (x, y, s), in the
         supporting body's frame (to_x, to_y, to_s; NaN on the ground) and in
-        the survey frame (X, Y, Z) [m], with unit normals and pad [m]. A body
-        without supports rests at its datum (explicit=False).
+        the survey frame (X, Y, Z) [m], with unit normals and contact_width [m].
+        A body without supports is listed at its datum (explicit=False).
         """
         from .tables import connection_table
 

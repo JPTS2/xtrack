@@ -226,7 +226,7 @@ def test_line_local_shared_clock_updates_do_not_write_other_beam_fields():
     aa = env.new_line(name='aa', components=['a'])
     bb = env.new_line(name='bb', components=['b'])
     bb.mechanics.set_reference_frame(xt.Frame.from_survey_angles(Z=1,theta=np.pi))
-    body = aa.mechanics.new_girder('shared',elements=['a'])
+    body = aa.mechanics.new_girder('shared',elements=['a'],supports=dict(x=[0.], y=[0.], s=[0.], contact_width=2e-3))
     bb.mechanics.attach(body,elements=['b'])
     env.mechanics.add_source('wave', xt.mechanics.PlaneWave(1e-8,5,(0,0,1),100,
         polarization=(1,0,0)),targets=['shared'])
@@ -307,7 +307,8 @@ def test_rigid_record_serializes_and_psd_band_edge_is_not_silently_truncated():
 
 def test_supports_are_owned_immutable_geometry_and_survive_copy():
     env = xt.Environment()
-    columns = dict(x=np.array([-.3,.3,-.3,.3]),y=np.full(4,-.5),s=np.array([-1.,-1,1,1]))
+    columns = dict(x=np.array([-.3,.3,-.3,.3]),y=np.full(4,-.5),s=np.array([-1.,-1,1,1]),
+                   contact_width=np.full(4,2e-3))
     body = env.mechanics.new_girder('g',at=xt.Frame.from_survey_angles(X=2,Z=3,theta=.2),
                                     supports=columns)
     before = body.supports
@@ -325,7 +326,7 @@ def test_located_psd_requires_a_joint_record_before_automatic_tracking():
     env = xt.Environment()
     env.new('q',xt.Quadrupole,length=1,k1=0)
     line = env.new_line(name='line',components=['q'])
-    line.mechanics.new_girder('g',elements=['q'])
+    line.mechanics.new_girder('g',elements=['q'],supports=dict(x=[0.], y=[0.], s=[0.], contact_width=2e-3))
     source = xt.mechanics.PointSource(
         xt.mechanics.PSD([0,1,2,10,12],[0,0,1e-18,1e-18,0],956),
         (0,0,0),10,100)
@@ -346,7 +347,7 @@ def test_plot_body_view_focuses_contacts_instead_of_full_line():
     env.new('d',xt.Drift,length=100)
     line = env.new_line(name='line',components=['q','d'])
     line.mechanics.new_girder('g',elements=['q'],
-                               supports=dict(x=[-.3,.3],y=[-.5,-.5],s=[-1.,1.]))
+                               supports=dict(x=[-.3,.3],y=[-.5,-.5],s=[-1.,1.],contact_width=2e-3))
     fig,(layout,_) = env.mechanics.plot(line=line,view='bodies')
     assert np.diff(layout.get_ylim())[0] < 5
     assert len(fig._mechanics_geometry) == 3  # contacts and physical element span
