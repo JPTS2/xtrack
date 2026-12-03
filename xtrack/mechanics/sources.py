@@ -1172,7 +1172,7 @@ def sinusoid_terms(source, positions_m):
         lines = (np.atleast_1d(np.asarray(source.amplitude, dtype=float))
                  * np.exp(1j*np.atleast_1d(np.asarray(source.phase_rad, dtype=float))))
         return frequencies, np.repeat(lines[:, None], len(positions), axis=1)
-    if isinstance(source, PSD):
+    if type(source) is PSD:
         terms = None if source.method != 'modes' else sinusoid_terms(source._continuous, positions)
         if terms is None or source.region_center_m is None:
             return terms
@@ -1207,7 +1207,7 @@ def prepare_spectral_receivers(source, positions):
     """Prepare immutable continuous-field receiver coefficients once per run."""
 
     def prepare(node, receivers):
-        continuous = (node._continuous if isinstance(node, PSD) and node.method == 'modes' else node)
+        continuous = (node._continuous if type(node) is PSD and node.method == 'modes' else node)
         if isinstance(continuous, _JointModeField):
             components = tuple(None if source is None else prepare(source, receivers)
                                for source in continuous.components)

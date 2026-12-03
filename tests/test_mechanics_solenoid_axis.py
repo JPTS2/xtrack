@@ -336,3 +336,54 @@ def test_axis_prescribed_psd_and_passage_sampling():
         line.track(p, num_turns=1)
     assert p.at_turn[0] == 0
     np.testing.assert_allclose(offsets(line), expected, atol=2e-20, rtol=0.)
+
+
+@for_all_test_contexts
+def test_native_rigid_psd_respects_solenoid_axis_components(test_context):
+    """Native analytic coefficients must obey the same axis restriction as the host."""
+    from xtrack.mechanics.runtime import PreparedMechanics
+
+    env, line, _ = make_line(test_context)
+    axis = line.mechanics.new_solenoid_axis('field', elements=line.element_names)
+    adopted = offsets(line)
+    density = np.zeros((3, 6, 6))
+    density[:, 3, 3] = 1e-12
+    source = xt.mechanics.PSD([1., 2., 3.], density, seed=5,
+                              correlation_length_m=10., method='modes', n_modes=16)
+    env.mechanics.add_source('bad', source, targets=axis.name)
+    with pytest.raises(ValueError, match='only transverse'):
+        line.mechanics.apply(time_s=.1)
+    with pytest.raises(ValueError, match='only transverse'):
+        PreparedMechanics(line.mechanics)
+    np.testing.assert_array_equal(offsets(line), adopted)
+
+
+@for_all_test_contexts
+def test_shared_source_obeys_the_axis_restriction_on_both_paths(test_context):
+    """A source shared with an ordinary body is checked for the axis targets."""
+    from xtrack.mechanics.runtime import PreparedMechanics
+
+    env, line, _ = make_line(test_context)
+    line.mechanics.new_solenoid_axis('field', elements=line.element_names)
+    env.mechanics.new_girder('other', at=xt.Frame.from_survey_angles(X=50.))
+
+    def source(*coordinates):
+        density = np.zeros((3, 6, 6))
+        for index in coordinates:
+            density[:, index, index] = 1e-12
+        return xt.mechanics.PSD([1., 2., 3.], density, seed=5, correlation_length_m=10.,
+                                method='modes', n_modes=16)
+
+    env.mechanics.add_source('shared', source(0, 3), targets=('other', 'field'))
+    with pytest.raises(ValueError, match='only transverse'):
+        line.mechanics.apply(time_s=.1)
+    with pytest.raises(ValueError, match='only transverse'):
+        PreparedMechanics(line.mechanics)
+    env.mechanics.replace_source('shared', source(0, 1))
+    line.mechanics.apply(time_s=.1)
+    host = offsets(line)
+    assert np.abs(host).max() > 1e-7
+    runtime = PreparedMechanics(line.mechanics)
+    runtime.apply(.1)
+    runtime.finish()
+    np.testing.assert_allclose(offsets(line), host, atol=1e-18, rtol=1e-12)

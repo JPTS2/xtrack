@@ -9,6 +9,43 @@ from xtrack.mechanics.sources import (decode_source, encode_source,
                                       prepare_source_replay, _interpolate_density)
 
 
+def test_component_only_selects_scalar_body_coordinates():
+    """World fields and rigid sources cannot silently ignore a component."""
+    env = xt.Environment()
+    mech = env.mechanics
+    mech.new_girder('g', at=xt.Frame())
+    harmonic = xt.mechanics.Harmonic(1e-6, 5.)
+    world = xt.mechanics.VectorGroundMotion((None, harmonic, None))
+    rigid = xt.mechanics.TimeSeries([0., 1.], {'roll': [0., 1e-6]})
+    for source in (world, rigid):
+        with pytest.raises(ValueError, match='only for scalar'):
+            mech.add_source('invalid', source, targets='g', component='y')
+    assert not mech.sources
+    assert mech.add_source('motion', harmonic, targets='g').component == 'y'
+    assert mech.replace_source('motion', world).component is None
+    assert mech.get_source_table()['component', 'motion'] == 'XYZ'
+    assert mech.replace_source('motion', rigid).component is None
+    assert mech.replace_source('motion', harmonic).component == 'y'
+    mech.replace_source('motion', world)
+    copied = env.copy(with_progress=False)
+    assert copied.mechanics.sources['motion'].component is None
+
+
+def test_native_dispatch_only_recognises_builtin_psd():
+    """A custom provider is not silently replaced by a built-in PSD evaluator."""
+    from xtrack.mechanics.sources import sinusoid_terms, prepare_spectral_receivers
+
+    class CustomPSD(xt.mechanics.PSD):
+        def evaluate(self, time_s, positions_m):
+            return np.zeros((len(time_s), len(positions_m)))
+
+    source = CustomPSD([1., 2.], [1e-12, 1e-12], seed=3,
+                       correlation_length_m=10., method='modes', n_modes=16)
+    positions = np.zeros((1, 3))
+    assert sinusoid_terms(source, positions) is None
+    assert prepare_spectral_receivers(source, positions) is None
+
+
 def test_spectrum_and_single_harmonic_are_exact_at_off_grid_times():
     times = np.array([0., .031, .237])
     positions = np.zeros((2, 3))

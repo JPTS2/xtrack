@@ -434,16 +434,18 @@ class SourceBinding:
     name: str
     source: object
     targets: tuple
-    component: str
+    component: str | None
     reference: str = 'relative'
     role: str = 'disturbance'
     live: bool = False
     transverse_indices: tuple = ()
 
-    def _check_transverse(self, values):
-        if self.transverse_indices and np.any(
-            values[..., list(self.transverse_indices), 2:]
-        ):
+    def _check_transverse(self, values, *, selected=None):
+        indices = self.transverse_indices
+        if selected is not None:
+            indices = tuple(i for i, target in enumerate(selected)
+                            if target in self.transverse_indices)
+        if indices and np.any(values[..., list(indices), 2:]):
             raise ValueError(
                 f'{self.name}: relative solenoid axis supports only transverse x/y translations'
             )
@@ -926,14 +928,16 @@ class MechanicsManager:
         source,
         *,
         targets,
-        component='y',
+        component=None,
         reference='relative',
         role='disturbance',
         live=False,
     ):
         """Bind a named source model, independently of girder construction.
 
-        Scalar inputs use nominal-body x/y/s [m] or pitch/yaw/roll [rad].
+        Scalar inputs use nominal-body x/y/s [m] or pitch/yaw/roll [rad],
+        defaulting to y. World fields and six-coordinate sources do not take
+        a component.
         RigidMotion and ModalMotion supply all six coordinates. A mounted
         body always inherits parent motion. Supply its response relative to
         the carried port, for example using RigidMotion.relative_to().
@@ -979,12 +983,16 @@ class MechanicsManager:
             or any(n not in self._bodies for n in targets)
         ):
             raise ValueError('Select unique existing bodies')
-        if component not in ('x', 'y', 's', 'pitch', 'yaw', 'roll'):
-            raise ValueError('Use x/y/s or pitch/yaw/roll component')
-        if frame == 'body_local' and getattr(source, 'unit', 'm') != (
-            'rad' if component in ('pitch', 'yaw', 'roll') else 'm'
-        ):
-            raise ValueError('Source unit must match translation [m] or angle [rad]')
+        if frame == 'body_local':
+            component = 'y' if component is None else component
+            if component not in ('x', 'y', 's', 'pitch', 'yaw', 'roll'):
+                raise ValueError('Use x/y/s or pitch/yaw/roll component')
+            if getattr(source, 'unit', 'm') != (
+                'rad' if component in ('pitch', 'yaw', 'roll') else 'm'
+            ):
+                raise ValueError('Source unit must match translation [m] or angle [rad]')
+        elif component is not None:
+            raise ValueError('component is only for scalar body-local sources')
         if frame == 'world' and getattr(source, 'unit', 'm') != 'm':
             raise ValueError('World source must provide displacement in metres [m]')
         if (
@@ -1059,9 +1067,11 @@ class MechanicsManager:
         """
         old = self._sources[name]
         self._check_source_edit()
+        if component is None and getattr(source, 'frame', 'body_local') == 'body_local':
+            component = old.component
         binding = self._make_source_binding(
             name, source, targets=old.targets if targets is None else targets,
-            component=old.component if component is None else component,
+            component=component,
             reference=old.reference, role=old.role if role is None else role,
             live=old.live if live is None else live,
         )
@@ -1130,6 +1140,7 @@ class MechanicsManager:
                 scalar = coefficients
                 coefficients = np.zeros(scalar.shape + (6,), complex)
                 coefficients[..., ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(binding.component)] = scalar
+            binding._check_transverse(coefficients, selected=selected)
             return frequencies, delays, coefficients
         plan = self._world_plan(binding.targets)
         propagated = type(source) in (PlaneWave, PointSource)
@@ -1191,8 +1202,9 @@ class MechanicsManager:
             raise ValueError('Ground-driven supports must be root bodies')
         plan = self._world_plan(targets)
         field = sample_field(ground, time_s=time_s, positions_m=plan.receivers)
-        return (RigidMotion(field.time_s, plan.apply(field.values), targets),
-                plan.residual(field.values))
+        coordinates = plan.apply(field.values)
+        return (RigidMotion(field.time_s, coordinates, targets),
+                plan.residual(field.values, coordinates))
 
     def set_supports(self, bodies, supports):
         """Give each selected body its own copy of one support layout.
@@ -1202,6 +1214,9 @@ class MechanicsManager:
         records are not updated.
         """
         names = (bodies,) if isinstance(bodies, (str, RigidBody)) else tuple(bodies)
+        if any(isinstance(body, RigidBody) and
+               self._bodies.get(body.name) is not body for body in names):
+            raise ValueError('Body must belong to this environment')
         names = tuple(body.name if isinstance(body, RigidBody) else body for body in names)
         if not names or len(set(names)) != len(names) or any(
                 name not in self._bodies for name in names):
@@ -1834,6 +1849,8 @@ class MechanicsManager:
         from .tables import connection_table
 
         if body is not None:
+            if isinstance(body, RigidBody) and self._bodies.get(body.name) is not body:
+                raise ValueError('Body must belong to this environment')
             body = body.name if isinstance(body, RigidBody) else body
             if body not in self._bodies:
                 raise ValueError(f'Unknown body {body!r}')
@@ -2574,6 +2591,7 @@ class LineMechanics:
                 self._runtime is None
                 or self._runtime.revision != self.manager._revision
                 or self._runtime.buffer is not self.line.tracker._buffer
+                or tuple(self.line.element_names) != self._element_names
             ):
                 self.manager._check_aliases()
                 self._check()
@@ -2900,9 +2918,9 @@ class LineMechanics:
         return Frame(self._reference.matrix)
 
     def set_reference_frame(self, frame):
-        """Place this line's default survey in the environment world, before attachment."""
-        if self._attachments or self._pipes is not None:
-            raise ValueError('Set the survey placement before attaching mechanics')
+        """Place this line's default survey in the environment world, before any use."""
+        if self._element_names is not None:
+            raise ValueError('Set the survey placement before placing or attaching mechanics')
         self._reference = _frame(frame)
         self._reference_is_explicit = True
         self.manager._revision += 1
@@ -2931,7 +2949,7 @@ class LineMechanics:
             raise ValueError('Use a nonempty mapping from pipe placements to owners')
         self._check(allow_built_aperture=True)
         if not self._reference_is_explicit and any(
-            other is not self and (other._attachments or other._pipes is not None)
+            other is not self and other._element_names is not None
             for other in self.manager._line_views.values()
         ):
             raise ValueError(
@@ -2964,9 +2982,7 @@ class LineMechanics:
         bindings = self._pipes or PipeBindings(self)
         bindings.attach(owners)
         self._pipes = bindings
-        if self._element_names is None:
-            self._element_names = tuple(self.line.element_names)
-            self._line_geometry = self._geometry_signature()
+        self._capture_sequence()
         self._bound_line = self.line
         self.manager._revision += 1
         return self
@@ -3272,13 +3288,13 @@ class LineMechanics:
         the middle in s: straight stretches use the exact chord midpoint,
         curved ones the aperture survey interpolation.
         """
-        if self._attachments or self._pipes is not None:
+        if self._element_names is not None:
             self._check(allow_built_aperture=True)
         if (
-            not self._attachments
+            self._element_names is None
             and not self._reference_is_explicit
             and any(
-                view is not self and (view._attachments or view._pipes is not None)
+                view is not self and view._element_names is not None
                 for view in self.manager._line_views.values()
             )
         ):
@@ -3317,9 +3333,10 @@ class LineMechanics:
             else:
                 curved[key] = .5 * (s0 + s1)
 
+        from ..aperture.aperture import _survey_is_closed
+
         frames, curved = {}, {}
-        ends = np.array([[survey.X[i], survey.Y[i], survey.Z[i]] for i in (0, -1)])
-        closed = np.linalg.norm(ends[1] - ends[0]) <= 1e-6 * survey.s[-1]
+        closed = _survey_is_closed(survey)
         for at in dict.fromkeys(references):
             kind, value = ('element', at) if isinstance(at, str) else (at[0], at[1])
             if kind == 'element':
@@ -3337,11 +3354,21 @@ class LineMechanics:
                     starts = survey.s[indices]
                     ends = starts + survey.drift_length[indices]
                     # The span is the arc outside the largest gap between its elements.
-                    if np.max(starts[1:] - ends[:-1]) > survey.s[-1] - ends[-1] + starts[0]:
+                    length = survey.s[-1] - survey.s[0]
+                    gaps = np.r_[starts[1:] - ends[:-1], length - ends[-1] + starts[0]]
+                    gap = int(np.argmax(gaps))
+                    tolerance = 64 * np.finfo(float).eps * length
+                    if np.count_nonzero(gaps[gap] - gaps <= tolerance) != 1:
                         raise ValueError(
-                            f'{", ".join(value)}: the elements span the ring origin; '
+                            f'{", ".join(value)}: ambiguous circular span; '
                             'give an explicit at'
                         )
+                    if gap != len(indices) - 1:
+                        # The span crosses the survey origin; sample its mid-s
+                        # on the same reference path after wrapping.
+                        midpoint = .5 * (starts[gap + 1] + ends[gap] + length)
+                        curved[at] = survey.s[0] + (midpoint - survey.s[0]) % length
+                        continue
                 centre(at, indices[0], indices[-1])
             elif kind == 's':
                 if not survey.s[0] <= value <= survey.s[-1]:
@@ -3363,10 +3390,11 @@ class LineMechanics:
             poses = data.resample([s for _, s in ordered]).pose.to_nplike()
             for (at, _), matrix in zip(ordered, poses):
                 frames[at] = self._reference @ Frame(matrix)
+        self._capture_sequence()
         return frames
 
     def _candidates(self, elements, *, survey=None):
-        if self._attachments or self._pipes is not None:
+        if self._element_names is not None:
             self.manager._check_aliases()
             self._check()
         names = (elements,) if isinstance(elements, str) else tuple(elements)
@@ -3479,13 +3507,47 @@ class LineMechanics:
 
     def _install_candidates(self, candidates):
         line = self.line
-        geometry = self._geometry_signature()
+        self._capture_sequence()
         self._attachments.update((c['element'], c) for c in candidates)
-        self._element_names = tuple(line.element_names)
-        self._line_geometry = geometry
         # Effective element fields are owned until explicit restoration/clear.
         # Losing an anonymous line must not discard the only baseline record.
         self._bound_line = line
+
+    def _capture_sequence(self):
+        # World frames derived from the survey are valid only for this sequence.
+        if self._element_names is None:
+            self._element_names = tuple(self.line.element_names)
+            self._line_geometry = self._geometry_signature()
+
+    def _follow_cycle(self):
+        """Keep world frames when a closed ring was only cycled to a new start.
+
+        The survey origin moves to the new first element; rebasing the line
+        reference by the inverse survey frame of the former first element
+        leaves every stored world frame unchanged. Only the turn boundary
+        moves. The ring's own closure mismatch moves with the seam.
+        """
+        from ..aperture.aperture import _survey_is_closed
+
+        old, new = self._element_names, tuple(self.line.element_names)
+        n = len(old)
+        if len(new) != n or self._pipes is not None or new.count(old[0]) != 1:
+            return False
+        first = new.index(old[0])
+        shift = (n - first) % n
+        geometry = self._geometry_signature()
+        if (new != old[shift:] + old[:shift]
+                or geometry != self._line_geometry[shift:] + self._line_geometry[:shift]):
+            return False
+        survey = self.line.survey(include_element_frames=True, reverse=False)
+        if not _survey_is_closed(survey):
+            return False
+        self._reference = self._reference @ survey.get_frame(first, which='ref_start').inverse()
+        self._element_names = new
+        self._line_geometry = geometry
+        self._runtime = None
+        self.manager._revision += 1
+        return True
 
     def _geometry_signature(self):
         elements = self.line.element_dict
@@ -3532,9 +3594,11 @@ class LineMechanics:
         if (
             self._element_names is not None
             and tuple(self.line.element_names) != self._element_names
+            and not self._follow_cycle()
         ):
             raise ValueError(
-                'Line sequence changed after mechanics attachment; rebuild bindings'
+                'Line sequence changed after mechanics used its survey; '
+                'only a cycle of a closed ring is followed'
             )
         if (
             self._line_geometry is not None

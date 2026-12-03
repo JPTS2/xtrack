@@ -138,6 +138,10 @@ mech.add_source(
 # Correlation length defines receiver coherency, not travel distance or delay.
 # As the vertical (world Y) floor field it is sampled under each girder, which
 # follows its floor patch rigidly, as for the travelling wave below.
+# For this exponential spatial covariance the patch size is a physical input
+# to the angular response (the default is 1 mm; see lesson 007 for supports).
+# A scalar PSD bound directly with component='y' instead prescribes motion
+# at the body datum, without sampling the floor patch.
 background = xt.mechanics.PSD(
     frequency_hz         = PSD_F_HZ,
     density              = PSD_M2_HZ,
