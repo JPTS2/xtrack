@@ -50,7 +50,7 @@ def test_attachment_table_joins_native_prototypes_and_physical_parent():
     env.new('b1', xt.Bend, length=1.)
     line = env.new_line(name='line', components=['q1', 'b1'])
     view = line.mechanics
-    env.mechanics.new_girder('girder', anchor=xt.Frame())
+    env.mechanics.new_girder('girder', at=xt.Frame())
     view.new_body('assembly', kind='assembly', parent='girder',
                   elements=['q1', 'b1'])
 
@@ -89,8 +89,8 @@ def test_selected_history_has_inherited_lever_arm_and_finite_relative_rotations(
 
 def test_body_history_queries_preserve_parent_motion_and_selected_rows():
     env = xt.Environment()
-    root = env.mechanics.new_girder('root', anchor=xt.Frame())
-    env.mechanics.new_body('magnet', kind='magnet', parent=root, mount=xt.Frame().translate_s(2))
+    root = env.mechanics.new_girder('root', at=xt.Frame())
+    env.mechanics.new_body('magnet', kind='magnet', parent=root, offset=xt.Frame().translate_s(2))
     env.mechanics.add_source('pitch', xt.mechanics.Harmonic(.1, 0, np.pi/2, unit='rad'),
                              targets=['root'], component='pitch')
     selected = env.mechanics.get_table().rows.match(kind='magnet')
@@ -109,8 +109,8 @@ def test_source_inventory_is_unsampled_and_keeps_models_and_target_tuples():
         def evaluate(self, **kwargs):
             raise AssertionError('Inventory must not sample')
     env = xt.Environment()
-    env.mechanics.new_girder('one', anchor=xt.Frame())
-    env.mechanics.new_girder('two', anchor=xt.Frame())
+    env.mechanics.new_girder('one', at=xt.Frame())
+    env.mechanics.new_girder('two', at=xt.Frame())
     source = Unsampled()
     env.mechanics.add_source('floor', source, targets=['one', 'two'])
     table = env.mechanics.get_source_table().rows.match(model='Unsampled')
@@ -129,9 +129,9 @@ def test_source_inventory_supports_minimal_scalar_protocol_and_psd_seed():
         def evaluate(self, **kwargs):
             raise AssertionError('Inventory must not sample')
     env = xt.Environment()
-    env.mechanics.new_girder('g', anchor=xt.Frame())
+    env.mechanics.new_girder('g', at=xt.Frame())
     env.mechanics.add_source('custom', Scalar(), targets='g', component='x')
-    env.mechanics.add_source('ground', xt.mechanics.DisplacementPSD(
+    env.mechanics.add_source('ground', xt.mechanics.PSD(
         [0, 1, 2, 10], [0, 0, 1e-18, 0], 956), targets='g')
     table = env.mechanics.get_source_table()
     assert table['frame', 'custom'] == 'body_local'
@@ -141,23 +141,21 @@ def test_source_inventory_supports_minimal_scalar_protocol_and_psd_seed():
 
 def test_kind_survives_environment_copy_and_cannot_change_silently():
     env, line = model()
-    env.mechanics.new_body('pump', kind='equipment', parent='support', mount=xt.Frame())
+    env.mechanics.new_body('pump', kind='equipment', parent='support', offset=xt.Frame())
     copied = env.copy(with_progress=False)
     assert copied.mechanics['support'].kind == 'girder'
     assert copied.mechanics['pump'].kind == 'equipment'
     with pytest.raises(AttributeError, match='topology'):
         env.mechanics['pump'].kind = 'girder'
     with pytest.raises(ValueError, match='kind'):
-        env.mechanics.new_body('bad', anchor=xt.Frame(), kind='')
+        env.mechanics.new_body('bad', at=xt.Frame(), kind='')
 
 
-def test_history_grid_bounds_memory_guard_and_stale_definitions():
+def test_history_grid_bounds_and_stale_definitions():
     env, line = model()
     table = line.mechanics.get_table().rows['q1']
     with pytest.raises(ValueError, match='Supply time_s'):
         table.get_time_series()
-    with pytest.raises(MemoryError, match='max_memory_bytes'):
-        table.get_time_series(time_s=[0., 1.], max_memory_bytes=1)
     with pytest.raises(ValueError, match='increasing'):
         table.get_time_series(time_s=[1., 0.])
     record = env.mechanics.compute_time_series(time_s=np.linspace(0, 1, 10))

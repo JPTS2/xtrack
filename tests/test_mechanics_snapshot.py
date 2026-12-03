@@ -217,7 +217,7 @@ def test_copy_preserves_reference_configuration_before_attachment(have_body, exp
         line.mechanics.set_reference_frame(
             xt.Frame.from_survey_angles(X=123., theta=.2))
     if have_body:
-        env.mechanics.new_girder('unattached', anchor=(1., 2., 3.))
+        env.mechanics.new_girder('unattached', at=xt.Frame.from_survey_angles(X=1., Y=2., Z=3.))
     expected_frame = line.mechanics.reference_frame.matrix.copy()
     expected_inputs = line.mechanics.get_reference_table().shift_x.copy()
 
@@ -333,7 +333,7 @@ def test_world_angular_source_is_not_reinterpreted_as_displacement():
             raise AssertionError('Invalid source units must fail before evaluation')
 
     env = xt.Environment()
-    env.mechanics.new_girder('g', anchor=(0., 0., 0.))
+    env.mechanics.new_girder('g', at=xt.Frame.from_survey_angles(X=0., Y=0., Z=0.))
     with pytest.raises(ValueError, match='displacement in metres'):
         env.mechanics.add_source('angular', AngularWorldSource(), targets='g')
     assert not env.mechanics.sources

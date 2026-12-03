@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import xtrack as xt
-from xtrack.mechanics import Harmonic, PlaneWave, MeasuredMotion, DisplacementPSD
+from xtrack.mechanics import Harmonic, PlaneWave, TimeSeries, PSD
 
 
 def make_line():
@@ -23,7 +23,7 @@ def test_native_accessor_and_finite_nested_survey_pose():
     assert line.mechanics.manager is env.mechanics
     assert line.mechanics is env.mechanics.for_line('ring')
     baseline = line.survey(include_element_frames=True)
-    parent = env.mechanics.new_girder('support', anchor=xt.Frame())
+    parent = env.mechanics.new_girder('support', at=xt.Frame())
     girder = line.mechanics.new_girder('g', elements=['q1', 'q2'], parent=parent)
     parent.rot_s_rad = .02
     girder.shift_y = 2e-4
@@ -109,7 +109,7 @@ def test_sources_time_series_replay_and_local_static_changes():
 
 def test_psd_seed_normalization_and_colocated_correlation():
     dt, count = .001, 32768
-    source = DisplacementPSD([0, 1, 2, 80, 81], [0, 0, 1e-17, 1e-17, 0],
+    source = PSD([0, 1, 2, 80, 81], [0, 0, 1e-17, 1e-17, 0],
                              seed=956, correlation_length_m=10)
     times = np.arange(count)*dt
     positions = np.zeros((2, 3))
@@ -127,7 +127,7 @@ def test_psd_seed_normalization_and_colocated_correlation():
 
 def test_psd_window_uses_the_same_physical_phase_origin():
     count, dt, offset = 4096, 1/1024, 128
-    source = DisplacementPSD([0, 1, 2, 80, 81], [0, 0, 1e-17, 1e-17, 0], seed=956)
+    source = PSD([0, 1, 2, 80, 81], [0, 0, 1e-17, 1e-17, 0], seed=956)
     time = np.arange(count)*dt
     original = source.evaluate(time, np.zeros((1, 3)))
     shifted = source.evaluate(time + offset*dt, np.zeros((1, 3)))
@@ -135,13 +135,13 @@ def test_psd_window_uses_the_same_physical_phase_origin():
 
 
 def test_measured_values_and_projection_to_rotated_world_frame():
-    source = MeasuredMotion([0, 1, 2], [0, 2e-9, 0], interpolation='previous')
+    source = TimeSeries([0, 1, 2], [0, 2e-9, 0], interpolation='previous')
     np.testing.assert_array_equal(source.evaluate(np.array([.5, 1.5]), np.zeros((1, 3))), [[0], [2e-9]])
     with pytest.raises(ValueError, match='outside'):
         source.evaluate(np.array([3.]), np.zeros((1, 3)))
     env, line = make_line()
     anchor = xt.Frame.from_survey_angles(psi=.3)
-    line.mechanics.new_girder('g', elements=['q1'], anchor=anchor)
+    line.mechanics.new_girder('g', elements=['q1'], at=anchor)
     env.mechanics.add_source('world', PlaneWave(1e-6, 0, (1, 0, 0), 100,
                                              polarization=(0, 1, 0), phase_rad=np.pi/2), targets='g')
     position = env.mechanics.get_body_poses()['g'].XYZ
@@ -188,13 +188,11 @@ def test_conflicting_edits_aliases_and_topology_fail_before_writes():
 
 def test_source_overlap_and_memory_budget_are_explicit():
     env, line = make_line()
-    env.mechanics.new_girder('s', anchor=(0, 0, 0))
+    env.mechanics.new_girder('s', at=xt.Frame.from_survey_angles(X=0, Y=0, Z=0))
     line.mechanics.new_girder('g', elements=['q1'], parent='s')
     with pytest.raises(ValueError, match='ancestor'):
         env.mechanics.add_source('bad', Harmonic(1e-9, 5), targets=['s', 'g'])
     env.mechanics.add_source('good', Harmonic(1e-9, 5), targets='s')
-    with pytest.raises(ValueError, match='max_memory_bytes'):
-        env.mechanics.compute_time_series(time_s=np.arange(100)*.01, max_memory_bytes=1)
 
 
 def test_unmounted_reference_geometry_changes_invalidate_survey_bindings():
@@ -224,8 +222,8 @@ def test_second_line_requires_explicit_placement_and_expressions_stay_owned():
 @pytest.mark.parametrize('factory', [
     lambda: Harmonic(1j, 5),
     lambda: PlaneWave(1, 5, (1j, 0, 0), 100),
-    lambda: MeasuredMotion([0, 1], [0, 1j]),
-    lambda: DisplacementPSD([0, 1], [0, 1j], 4),
+    lambda: TimeSeries([0, 1], [0, 1j]),
+    lambda: PSD([0, 1], [0, 1j], 4),
 ])
 def test_complex_displacements_are_not_silently_cast(factory):
     with pytest.raises(ValueError, match='real'):
@@ -245,9 +243,10 @@ def test_custom_world_source_and_recorded_motion_can_drive_the_same_model():
     env, line = make_line()
     line.mechanics.new_girder('g', elements=['q1'])
     env.mechanics.add_source('pump', Pump(), targets='g')
-    expected = Pump().evaluate(time_s=np.array([0.]), positions_m=np.array([[0, 0, .15]]))[0, 0, 1]
+    # The girder tilts with the floor: its entrance lies 0.15 m upstream of the datum.
+    datum = 1e-8 * np.exp(-.015)
     env.mechanics.apply(time_s=0.)
-    assert env['q1'].shift_y == pytest.approx(3e-6 + expected)
+    assert env['q1'].shift_y == pytest.approx(3e-6 + datum * (1 + .015), rel=0, abs=1e-14)
     with pytest.raises(TypeError, match='custom source serialization'):
         env.to_dict()
 
@@ -281,7 +280,7 @@ def test_vibration_enable_disable_and_split_tracking_use_physical_time():
 def test_psd_enable_requires_computed_record():
     env, line = make_line()
     line.mechanics.new_girder('g', elements=['q1'])
-    env.mechanics.add_source('noise', DisplacementPSD([0, 1, 10, 20], [0, 1e-18, 1e-18, 0], 5), targets='g')
+    env.mechanics.add_source('noise', PSD([0, 1, 10, 20], [0, 1e-18, 1e-18, 0], 5), targets='g')
     with pytest.raises(ValueError, match='compute_time_series'):
         line.mechanics.enable_vibrations()
     record = env.mechanics.compute_time_series(time_s=np.arange(1000)*.001)

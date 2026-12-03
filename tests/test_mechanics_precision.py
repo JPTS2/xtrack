@@ -69,7 +69,7 @@ def hierarchical_case(origin):
     env, line = placed_quad(origin)
     reference = xt.Frame.from_survey_angles(X=origin[0]+2., Y=origin[1]+1., Z=origin[2]-3.,
                                            phi=.2, theta=-.3, psi=.1)
-    parent = env.mechanics.new_girder('floor', anchor=reference)
+    parent = env.mechanics.new_girder('floor', at=reference)
     child = line.mechanics.new_girder('g', elements=['q'], parent=parent)
     parent.shift_y = 2e-6
     parent.installation.rot_s_rad = 3e-5
@@ -94,7 +94,7 @@ def test_nested_motion_and_installation_are_invariant_to_world_origin():
 
 def test_child_keeps_static_mount_and_parent_vibration():
     env, line = placed_quad((20000., 0., 30000.))
-    parent = env.mechanics.new_girder('floor', anchor=(20000., 0., 30000.))
+    parent = env.mechanics.new_girder('floor', at=xt.Frame.from_survey_angles(X=20000., Y=0., Z=30000.))
     parent.installation.shift_y = 2e-6
     line.mechanics.new_girder('g', elements=['q'], parent=parent)
     env.mechanics.add_source('floor_motion', Harmonic(1e-6, 0., np.pi/2),
@@ -170,9 +170,9 @@ def test_selected_query_composes_ancestor_closure_and_preserves_joint_sources():
             # A receiver-set-dependent source must retain its joint contract.
             return np.full((len(time_s),len(positions_m)),len(positions_m)*1e-9)
     env = xt.Environment()
-    root = env.mechanics.new_girder('floor',anchor=(20000.,0.,30000.))
-    env.mechanics.new_girder('g',anchor=(20000.,0.,30001.),parent=root)
-    unused = env.mechanics.new_girder('unused',anchor=(0.,0.,0.))
+    root = env.mechanics.new_girder('floor',at=xt.Frame.from_survey_angles(X=20000., Y=0., Z=30000.))
+    env.mechanics.new_girder('g',at=xt.Frame.from_survey_angles(X=20000., Y=0., Z=30001.),parent=root)
+    unused = env.mechanics.new_girder('unused',at=xt.Frame.from_survey_angles(X=0., Y=0., Z=0.))
     root.installation.shift_x = 1e-6
     env.mechanics.add_source('joint',JointSource(),targets=['floor','unused'],component='x')
     all_poses = env.mechanics.get_body_poses()

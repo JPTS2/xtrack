@@ -71,21 +71,23 @@ line_mech.adopt_reference()
 
 girder = line_mech.new_girder(
     'girder',
-    at            = 'q@center',
-    anchor_offset = (0., GIRDER_Y_M, 0.),
+    at     = 'q@center',
+    offset = (0., GIRDER_Y_M, 0.),
 )
 magnet = line_mech.new_body(
     'magnet',
     parent   = girder,
     kind     = 'magnet',
-    mount    = (0., -GIRDER_Y_M, 0.),
+    at       = 'parent',
+    offset   = (0., -GIRDER_Y_M, 0.),
     elements = ['q'],
 )
 pickup = line_mech.new_body(
     'pickup',
     parent   = magnet,
     kind     = 'pickup',
-    mount    = (0., 0., QUAD_LENGTH_M / 2 + BPM_GAP_M),
+    at       = 'parent',
+    offset   = (0., 0., QUAD_LENGTH_M / 2 + BPM_GAP_M),
     elements = ['bpm'],
 )
 
@@ -97,14 +99,14 @@ pickup = line_mech.new_body(
 # Sample the ground field at the girder reference
 ########################################
 # This example uses uniform vertical motion and an effective floor input.
-# Contact geometry is not required. No rotation is inferred from a single point.
+# Contact geometry is not required: a uniform floor moves without rotation.
 times    = np.arange(N_SAMPLES) * DT_S
 waveform = xt.mechanics.Spectrum(
     amplitude    = FLOOR_PEAK_M,
     frequency_hz = FLOOR_HZ,
 )
 floor = xt.mechanics.sample_field(
-    waveform,
+    xt.mechanics.VectorGroundMotion(components = (None, waveform, None)),
     time_s      = times,
     positions_m = [girder.nominal_frame.XYZ],
 )

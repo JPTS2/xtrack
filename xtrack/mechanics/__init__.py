@@ -12,15 +12,6 @@ from .sources import (
     Harmonic,
     PlaneWave,
     PointSource,
-
-    # Compatibility with the exploratory source vocabulary.
-    MeasuredMotion,
-    DisplacementPSD,
-    AngularPSD,
-    SpectralGroundMotion,
-    LocatedSource,
-    GaussianRegion,
-    RegionalGroundMotion,
     VectorGroundMotion,
 )
 from .motion import RigidMotion, ModalMotion, FieldMotion, sample_field

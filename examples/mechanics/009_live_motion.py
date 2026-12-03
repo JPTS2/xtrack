@@ -50,12 +50,13 @@ line = env.new_line(name = 'ring', components = ['q', 'arc'])
 line.particle_ref = reference
 line.build_tracker()
 mech = env.mechanics
-girder = mech.new_girder('girder', anchor = xt.Frame.from_survey_angles(Y = -.6, Z = .25))
+girder = mech.new_girder('girder', at = xt.Frame.from_survey_angles(Y = -.6, Z = .25))
 girder.installation.shift_y = INSTALLATION_M
 carriage = mech.new_body('carriage', parent = girder, kind = 'mover',
-                         mount = xt.Frame.from_survey_angles(Y = .4))
+                         offset = xt.Frame.from_survey_angles(Y = .4))
 mech.new_body('magnet', parent = carriage, kind = 'magnet',
-              mount = xt.Frame.from_survey_angles(Y = .2), elements = ['q'], line = line)
+              at = 'parent', offset = xt.Frame.from_survey_angles(Y = .2),
+              elements = ['q'], line = line)
 
 ########################################
 # Classify the prescribed disturbance and live control separately

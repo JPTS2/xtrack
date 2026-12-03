@@ -61,51 +61,44 @@ DISPLAY_GAIN      = 2e5                   # Magnifies displacement and angle for
 # These are alternative models of the same support, not three co-located
 # accelerator assemblies. A survey marker locates the top centre of each
 # support; no tracking element needs to be attached to the alternatives.
-contact_env  = xt.Environment()
-contact_mech = contact_env.mechanics
-contact_env.new('support_centre', xt.Marker)
-contact_line = contact_env.new_line(components = ['support_centre'])
+floor_env  = xt.Environment()
+floor_mech = floor_env.mechanics
+floor_env.new('support_centre', xt.Marker)
+floor_line = floor_env.new_line(components = ['support_centre'])
 half_s       = PILLAR_SPACING_M / 2
 half_x       = FOOT_SPACING_M / 2
 
-stand   = contact_line.mechanics.new_girder('stand',   at = 'support_centre@centre')
-pillars = contact_line.mechanics.new_girder('pillars', at = 'support_centre@centre')
-table   = contact_line.mechanics.new_girder('table',   at = 'support_centre@centre')
-
 ########################################
-# Connect the support geometries to the ground
+# Describe where each support rests on the floor
 ########################################
-# Each point is (x, y, s) in metres from the body anchor. All contacts lie
-# on the floor, 0.5 m below the anchor.
-# The fit approximation uses the contact displacements and available tilt;
-# it does not solve for the forces on a bolted, sliding or resting support.
-contact_mech.connect(
-    bodies     = stand,
-    to         = contact_mech.ground,
-    from_      = 'anchor',
-    points     = (0., -SUPPORT_HEIGHT_M, 0.),
-    constraint = 'fit',
+# Each body only describes how it rests on the body below it: here, the
+# floor. Supports are columns of body-frame coordinates (x, y, s) [m] from
+# the datum; all feet lie on the floor, 0.5 m below it. Their floor normal
+# is the default body-local +y, and each foot rests on a small floor patch
+# (pad, default 1 mm). The fit does not solve for the forces on a bolted,
+# sliding or resting support.
+foot_y = -SUPPORT_HEIGHT_M
+stand = floor_line.mechanics.new_girder(
+    'stand',
+    at       = 'support_centre@centre',
+    supports = dict(x = [0.], y = [foot_y], s = [0.]),
 )
-contact_mech.connect(
-    bodies     = pillars,
-    to         = contact_mech.ground,
-    points     = [(0., -SUPPORT_HEIGHT_M, -half_s),
-                  (0., -SUPPORT_HEIGHT_M,  half_s)],
-    constraint = 'fit',
+pillars = floor_line.mechanics.new_girder(
+    'pillars',
+    at       = 'support_centre@centre',
+    supports = dict(x = [0., 0.], y = [foot_y] * 2, s = [-half_s, half_s]),
 )
-contact_mech.connect(
-    bodies     = table,
-    to         = contact_mech.ground,
-    points     = [(-half_x, -SUPPORT_HEIGHT_M, -half_s),
-                  ( half_x, -SUPPORT_HEIGHT_M, -half_s),
-                  (-half_x, -SUPPORT_HEIGHT_M,  half_s),
-                  ( half_x, -SUPPORT_HEIGHT_M,  half_s)],
-    constraint = 'fit',
+table = floor_line.mechanics.new_girder(
+    'table',
+    at       = 'support_centre@centre',
+    supports = dict(x = [-half_x, half_x, -half_x, half_x],
+                    y = [foot_y] * 4,
+                    s = [-half_s, -half_s, half_s, half_s]),
 )
 
-print('Nominal support connections [m]\n--------------------------------')
-contacts = contact_mech.get_contact_table()
-contacts.cols['name to x y s X Y Z'].show(maxwidth = 'full', digits = 3, fixed = 'f')
+print('Nominal supports on the floor [m]\n----------------------------------')
+connections = floor_mech.get_connection_table()
+connections.cols['name to x y s X Y Z'].show(maxwidth = 'full', digits = 3, fixed = 'f')
 
 ################################################################################
 # Apply the same travelling ground wave to all three supports
@@ -127,55 +120,63 @@ wave = xt.mechanics.PlaneWave(
 )
 
 ########################################
-# Compute one rigid pose record for all connected supports
+# Bind the ground wave to the supported bodies
 ########################################
-# Positions constrain the rigid fit. The analytical floor tilt supplies
-# rotations not determined by the sampled positions (e.g. a single stand).
-# All connected roots sample the same coherent field.
-motion, residual = contact_mech.compute_support_motion(
+# The ground is a source: each target samples the field across the floor
+# patches under its supports, and moves as the rigid body that best follows
+# them. A single stand therefore tilts with the floor, and two pillars roll
+# with the floor beneath them. One rule applies to every body.
+floor_mech.add_source('ground', wave, targets = ['stand', 'pillars', 'table'])
+
+########################################
+# Inspect the same fit with its residual
+########################################
+# compute_support_motion evaluates what the bound source applies, and
+# returns how far each body cannot follow its supports. It binds nothing.
+motion, residual = floor_mech.compute_support_motion(
     wave,
     time_s = times,
 )
-contact_mech.add_source('ground_response', motion, targets = motion.target_names)
 
 ########################################
 # Inspect the motion at a chosen physical time
 ########################################
 supports      = (stand, pillars, table)
 index         = np.argmin(np.abs(times - RIGID_TIME_S))
-contact_poses = contact_mech.get_body_poses(time_s = RIGID_TIME_S)
+floor_poses = floor_mech.get_body_poses(time_s = RIGID_TIME_S)
 pose_table    = xt.Table(data = {
     'name':              np.array([body.name for body in supports]),
-    'Contacts':          np.array([len(body.feet_local_m) for body in supports]),
-    'X [µm]':           np.array([contact_poses[body.name].X for body in supports]) * 1e6,
-    'Y [µm]':           np.array([contact_poses[body.name].Y - body.nominal_frame.Y
+    'Supports':          np.array([len(body.supports) for body in supports]),
+    'X [µm]':           np.array([floor_poses[body.name].X for body in supports]) * 1e6,
+    'Y [µm]':           np.array([floor_poses[body.name].Y - body.nominal_frame.Y
                                   for body in supports]) * 1e6,
-    'Pitch [µrad]':     np.array([contact_poses[body.name].phi for body in supports]) * 1e6,
-    'Roll [µrad]':      np.array([contact_poses[body.name].psi for body in supports]) * 1e6,
+    'Pitch [µrad]':     np.array([floor_poses[body.name].phi for body in supports]) * 1e6,
+    'Roll [µrad]':      np.array([floor_poses[body.name].psi for body in supports]) * 1e6,
     'Fit RMS [µm]':     residual[index] * 1e6,
 })
 print(f'\nMotion of support anchors at t = {RIGID_TIME_S * 1e3:g} ms\n'
       '----------------------------------------')
 pose_table.show(maxwidth = 'full', digits = 3, fixed = 'f')
-print('Fit RMS measures incompatible contact displacement, not force or lift-off.')
+print('Fit RMS measures incompatible support displacement, not force or lift-off.')
 
 ################################################################################
 # Visualise the rigid support arrangements
 ################################################################################
 
 ########################################
-# Compare the physical elevation and contact footprints
+# Compare the physical elevation and support footprints
 ########################################
 fig, axes = plt.subplots(2, 3, figsize = (12., 4.9))
 labels  = ('Central stand', 'Two pillars', 'Four-legged table')
 colours = ('#bd8b42', 'tab:blue', 'tab:green')
 for column, (body, label, colour) in enumerate(zip(supports, labels, colours)):
+    feet_table = body.supports
     field = xt.mechanics.sample_field(
         wave,
         time_s      = times,
-        positions_m = body.nominal_feet_m,
+        positions_m = np.column_stack((feet_table.X, feet_table.Y, feet_table.Z)),
     )
-    feet = body.feet_local_m
+    feet = np.column_stack((feet_table.x, feet_table.y, feet_table.s))
     ax   = axes[0, column]
 
     # Nominal elevation. The front and back table legs overlap in this view.
@@ -194,7 +195,7 @@ for column, (body, label, colour) in enumerate(zip(supports, labels, colours)):
     if column == 0:
         ax.set_ylabel('Height above floor [m]')
 
-    # Plan view of the contacts with their instantaneous floor displacements.
+    # Plan view of the supports with their instantaneous floor displacements.
     ax = axes[1, column]
     ax.add_patch(Rectangle((-SUPPORT_LENGTH_M/2, -SUPPORT_WIDTH_M/2),
                            SUPPORT_LENGTH_M, SUPPORT_WIDTH_M,
@@ -208,7 +209,7 @@ for column, (body, label, colour) in enumerate(zip(supports, labels, colours)):
            xlabel = 'Local s [m]')
     if column == 0:
         ax.set_ylabel('Local x [m]')
-fig.suptitle(f'Alternative supports: nominal elevation and floor contact displacement at '
+fig.suptitle(f'Alternative supports: nominal elevation and floor displacement at '
              f'{RIGID_TIME_S*1e3:g} ms')
 fig.tight_layout()
 
@@ -226,7 +227,7 @@ for index, wavelength in enumerate(WAVELENGTHS_M):
         speed_m_s    = wavelength * GROUND_HZ,
         polarization = (0., 1., 0.),
     )
-    scan_motion, _ = contact_mech.compute_support_motion(scan_wave, time_s = phase_times)
+    scan_motion, _ = floor_mech.compute_support_motion(scan_wave, time_s = phase_times)
     gains[index] = np.linalg.norm(scan_motion.values[:, :, 1], axis = 0) / GROUND_PEAK_M
 
 ########################################
@@ -247,7 +248,7 @@ for index, (label, colour, style) in enumerate(zip(labels, colours, ('--', '-.',
 
 axes[0, 0].set(ylabel = 'Vertical displacement [µm]', title = 'At the support anchor')
 axes[0, 1].set(ylabel = 'Horizontal displacement [µm]', title = 'Sway from the elevated anchor')
-axes[1, 0].set(ylabel = 'Roll [µrad]', title = 'Roll from positions and available tilt')
+axes[1, 0].set(ylabel = 'Roll [µrad]', title = 'Roll with the floor patches')
 for ax in axes.flat[:3]:
     ax.set_xlabel('Physical time [ms]')
 axes[1, 1].axvline(WAVE_SPEED_M_S / GROUND_HZ, ls = ':', color = '.5')
@@ -277,48 +278,46 @@ line = env.new_line(
 )
 
 ########################################
-# Give the clamp and the two mounting stations explicit frames
+# Clamp the cantilever to a wall at s = 0
 ########################################
+# The datum is the clamp, on the neutral axis below the beam line. Its
+# supports are the four bolts in the wall plate, whose surface faces +s.
 mech = env.mechanics
 line.mechanics.adopt_reference()
+bolt = .1
 cantilever = line.mechanics.new_girder(
     'cantilever',
-    at            = 'q1@centre',
-    anchor_offset = (0., -AXIS_HEIGHT_M, -STATIONS_M[0]),
+    at       = 0.,
+    offset   = (0., -AXIS_HEIGHT_M, 0.),
+    supports = dict(x  = [-bolt, bolt, -bolt, bolt],
+                    y  = [-bolt, -bolt, bolt, bolt],
+                    s  = [0.] * 4,
+                    nx = [0.] * 4, ny = [0.] * 4, ns = [1.] * 4),
 )
+
+########################################
+# Bolt each magnet to a station on the cantilever
+########################################
+# A port is a station on the neutral axis; it moves with the beam there.
+# Each magnet rests on its port through one bracket below its axis.
 for name, port_name, station in zip(quad_names, port_names, STATIONS_M):
     port = mech.new_body(
         port_name,
         parent = cantilever,
         kind   = 'mount',
-        mount  = (0., 0., station),
+        offset = (0., 0., station),
     )
     line.mechanics.new_body(
         f'magnet.{name}',
         parent   = port,
         kind     = 'magnet',
-        mount    = (0., AXIS_HEIGHT_M, 0.),
+        at       = 'parent',
+        offset   = (0., AXIS_HEIGHT_M, 0.),
         elements = [name],
+        supports = dict(x = [0.], y = [-AXIS_HEIGHT_M], s = [0.]),
     )
-
-########################################
-# Describe the fixed clamp and the magnet mounting brackets
-########################################
-# These are boundary conditions of the prescribed structural model below.
-# They do not cause an automatic calculation of elastic deformation.
-mech.connect(
-    bodies     = cantilever,
-    to         = mech.ground,
-    name       = 'clamp',
-    constraint = 'clamped',
-)
-mech.connect(
-    bodies     = [f'magnet.{name}' for name in quad_names],
-    to         = port_names,
-    name       = 'bracket',
-    points     = (0., -AXIS_HEIGHT_M, 0.),
-    constraint = 'clamped',
-)
+# These supports describe the assembly. They are boundary conditions of
+# the prescribed structural model below, not an elastic calculation.
 
 ################################################################################
 # Prescribe the asymmetric deformation
@@ -374,11 +373,11 @@ print('\nCantilever with two rigid quadrupoles\n'
       '-------------------------------------')
 print(f'Length: {LENGTH_M:g} m; clamp at s = 0 m.')
 print('Prescribed asymmetric bending and twist; every magnet remains rigid.')
-print('\nNominal clamp and bracket connections [m]')
-connections = mech.get_contact_table()
-connections.rows[connections.explicit].cols[
-    'body to constraint y s to_y to_s'
-].show(maxwidth = 'full', digits = 3, fixed = 'f')
+print('\nHow each body rests on the one below it [m]')
+connections = mech.get_connection_table()
+connections.cols['name to explicit x y s to_x to_y to_s'].show(
+    maxwidth = 'full', digits = 3, fixed = 'f')
+print("Rows marked explicit=False have no supports: the body's datum.")
 print(f'Pose at t = {INSPECT_TIME_S * 1e3:g} ms:')
 clamp_y = poses[cantilever.name].Y - cantilever.nominal_frame.Y
 bend    = np.interp(INSPECT_TIME_S, times, bending)

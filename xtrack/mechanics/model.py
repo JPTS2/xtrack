@@ -20,13 +20,13 @@ import numpy as np
 
 from ..survey import Frame
 from ..table import Table
-from ..general import ANCHOR_NAMES, parse_anchor_spec
+from ..general import parse_anchor_spec
 from ..base_element import Replica
 from ..beam_elements.slice_base import _SliceBase
 from .sources import decode_source, encode_source, requires_time_series
-from .motion import RigidMotion, COORDINATES, frozen_array, checked_times, sample_at
+from .motion import (RigidMotion, COORDINATES, SUPPORT_PAD_M, frozen_array, checked_times,
+                     sample_at)
 from .installation import RigidOffset
-from .connections import GroundReference, connect, connection_from_dict
 from .local_deformations import (
     rotation_increment,
     compose_rotation,
@@ -47,24 +47,72 @@ _FIELDS = (
     'rot_shift_anchor',
 )
 _GEOMETRY = ('length', 'angle', 'h', 'hxl', 'rot_s_rad')
+_WORLD_COLUMNS = ('X', 'Y', 'Z', 'theta', 'phi', 'psi')
 _SOLENOID_AXIS_FIELDS = ('x0', 'y0')
 
 
-def _contact_coordinates(contacts):
-    """Broadcast named local contact coordinates in metres."""
-    if isinstance(contacts, Table):
-        contacts = {key: contacts[key] for key in ('x', 'y', 's')
-                    if key in contacts._col_names}
-    if not isinstance(contacts, dict) or not contacts or set(contacts) - {'x', 'y', 's'}:
-        raise ValueError("Use contact coordinates named x, y and s [m]")
-    components = [frozen_array(contacts.get(key, 0.)) for key in ('x', 'y', 's')]
-    if any(value.ndim > 1 for value in components):
-        raise ValueError('Contact coordinates must be scalars or one-dimensional arrays')
-    try:
-        components = np.broadcast_arrays(*components)
-    except ValueError as exc:
-        raise ValueError('Contact coordinate lengths must match') from exc
-    return np.column_stack(components)
+def _support_input(supports):
+    """Parse support points and optional normals; local or survey frame.
+
+    Returns (frame, points, normals, pads) with frame 'local' (x, y, s; nx,
+    ny, ns) or 'world' (X, Y, Z; NX, NY, NZ); normals and pads are None when
+    omitted.
+    """
+    if isinstance(supports, Table):
+        supports = {key: supports[key] for key in supports._col_names if key != 'name'}
+    if not isinstance(supports, dict):
+        raise ValueError('Give supports as a dict or Table of named columns')
+    for frame, points, normals in (('local', 'xys', ('nx', 'ny', 'ns')),
+                                   ('world', 'XYZ', ('NX', 'NY', 'NZ'))):
+        if set(points) <= set(supports):
+            break
+    else:
+        raise ValueError('Supports need all of x, y, s (body frame) or X, Y, Z (survey frame)')
+    if set(supports) - {*points, *normals, 'pad'}:
+        raise ValueError(
+            f'Support columns must be {", ".join(points)} and optionally '
+            f'{", ".join(normals)} and pad, in one frame'
+        )
+    def column(key):
+        value = frozen_array(supports[key])
+        if value.ndim != 1 or not len(value):
+            raise ValueError('Support columns must be nonempty one-dimensional arrays')
+        return value
+    present = [key in supports for key in normals]
+    if any(present) and not all(present):
+        raise ValueError('Give all three normal components or none')
+    if len({len(column(key)) for key in supports}) != 1:
+        raise ValueError('Support columns must have equal lengths')
+    coordinates = np.column_stack([column(key) for key in points])
+    vectors = np.column_stack([column(key) for key in normals]) if all(present) else None
+    if vectors is not None:
+        norms = np.linalg.norm(vectors, axis=1)
+        if np.any(norms == 0):
+            raise ValueError('Support normals must be nonzero')
+        vectors = vectors / norms[:, None]
+    pads = column('pad') if 'pad' in supports else None
+    if pads is not None and not np.all(np.isfinite(pads) & (pads > 0)):
+        raise ValueError('Support pads must be finite and positive [m]')
+    return frame, coordinates, vectors, pads
+
+
+def _local_supports(supports, nominal):
+    """Body-local (n, 7) points, unit normals and pads from parsed support input."""
+    if supports is None:
+        return None
+    frame, points, normals, pads = supports
+    rotation, origin = nominal[:3, :3], nominal[:3, 3]
+    if frame == 'world':
+        points = (points - origin) @ rotation
+        normals = None if normals is None else normals @ rotation
+    if normals is None:
+        normals = np.broadcast_to([0., 1., 0.], points.shape)
+    if pads is None:
+        pads = np.full(len(points), SUPPORT_PAD_M)
+    return frozen_array(np.column_stack([points, normals, pads]))
+
+
+_DATUM_SUPPORT = np.array([[0., 0., 0., 0., 1., 0., SUPPORT_PAD_M]])
 
 
 def _normalize_body_assignments(assignments):
@@ -80,17 +128,34 @@ def _normalize_body_assignments(assignments):
         ):
             raise ValueError('Body definition names must be unique nonempty strings')
         values = {column: assignments[column] for column in columns if column != 'name'}
-        offset_columns = ('anchor_offset_x', 'anchor_offset_y', 'anchor_offset_s')
+        offset_columns = ('offset_x', 'offset_y', 'offset_s')
         if any(column in values for column in offset_columns):
-            if 'anchor_offset' in values:
-                raise ValueError('Provide anchor_offset or its scalar table columns, not both')
+            if 'offset' in values:
+                raise ValueError('Provide offset or its scalar table columns, not both')
             offsets = [
                 np.asarray(values.pop(column, np.zeros(len(names))))
                 for column in offset_columns
             ]
             if any(offset.shape != (len(names),) for offset in offsets):
-                raise ValueError('Anchor offset coordinate columns must be scalar per body')
-            values['anchor_offset'] = np.column_stack(offsets)
+                raise ValueError('Offset coordinate columns must be scalar per body')
+            values['offset'] = np.column_stack(offsets)
+        world = [column in values for column in _WORLD_COLUMNS]
+        if any(world):
+            if not all(world[:3]) or any(world[3:]) and not all(world[3:]):
+                raise ValueError(
+                    'World placement needs X, Y, Z and all or none of theta, phi, psi'
+                )
+            if 'at' in values:
+                raise ValueError('Provide at or world placement columns, not both')
+            columns = [np.asarray(values.pop(column, np.zeros(len(names))), dtype=float)
+                       for column in _WORLD_COLUMNS]
+            if any(column.shape != (len(names),) for column in columns):
+                raise ValueError('World placement columns must be scalar per body')
+            at = np.empty(len(names), dtype=object)
+            for index, (X, Y, Z, theta, phi, psi) in enumerate(zip(*columns)):
+                at[index] = Frame.from_survey_angles(
+                    X=X, Y=Y, Z=Z, theta=theta, phi=phi, psi=psi)
+            values['at'] = at
         assignments = {
             name: {
                 column: value[index]
@@ -126,24 +191,32 @@ def _frame(value):
     return Frame(matrix)
 
 
-def _span_anchor(candidates, anchor):
-    """Resolve a nominal attached-element span or named element anchor."""
-    if '@' in anchor:
-        name, anchor = parse_anchor_spec(anchor)
-        candidates = [c for c in candidates if c['element'] == name]
-    if anchor not in ANCHOR_NAMES or not candidates:
-        raise ValueError(
-            'Use start/center/centre/end of an attached span or element@anchor, '
-            'or supply an explicit Frame/XYZ anchor'
-        )
-    if anchor == 'end':
-        return Frame(candidates[-1]['ref_end'])
-    frame = Frame(candidates[0]['ref_start'])
-    if anchor in ('center', 'centre'):
-        frame.XYZ[:] = (
-            candidates[0]['ref_start'][:3, 3] + candidates[-1]['ref_end'][:3, 3]
-        ) / 2
-    return frame
+def _placement_spec(name, at, element_names, parent):
+    """Classify one body placement; survey references are resolved in bulk."""
+    if isinstance(at, str) and at == 'parent':
+        if parent is None:
+            raise ValueError(f"{name}: at='parent' requires a parent")
+        return ('parent',)
+    if at is None:
+        if element_names:
+            return ('span', tuple(element_names))
+        if parent is not None:
+            return ('parent',)
+        raise ValueError(f'{name}: specify at, attached elements or a parent')
+    if isinstance(at, str):
+        if '@' not in at:
+            raise ValueError(f'{name}: use at=element@start, element@centre or element@end')
+        return ('element', at)
+    if isinstance(at, Frame):
+        return ('frame', _frame(at))
+    if isinstance(at, (int, float, np.integer, np.floating)) and not isinstance(
+            at, (bool, np.bool_)):
+        if not np.isfinite(at):
+            raise ValueError(f'{name}: the longitudinal position must be finite')
+        return ('s', float(at))
+    raise ValueError(
+        f"{name}: use at=element@anchor, a position s [m], an xt.Frame or 'parent'"
+    )
 
 
 def _values(element, fields=_FIELDS):
@@ -304,13 +377,13 @@ class FrozenMechanicalState:
 
 @dataclass(slots=True)
 class RigidBody:
-    """Local alignment about a nominal world anchor; SI units.
+    """Local alignment about a nominal world datum frame; SI units.
 
     Pitch/yaw/roll follow xt.Frame.from_survey_angles(phi,theta,psi), i.e.
     Ry(yaw) Rx(-pitch) Rz(roll). Ancestor rotations compose as matrices.
     These settings extend the deliberate reference; installation is a separate
     static layer, and dynamic sources never write either set of inputs.
-    Topology and anchors are fixed after creation in this first draft.
+    Topology and datum frames are fixed after creation.
     """
 
     name: str
@@ -323,20 +396,18 @@ class RigidBody:
     rot_y_rad: float = 0.0
     rot_s_rad: float = 0.0
     installation: RigidOffset = dataclass_field(default_factory=RigidOffset)
-    _feet: object = None
+    _supports: object = None
     kind: str = 'body'
     _transverse_only: bool = False
-    _connections: tuple = ()
 
     def __setattr__(self, name, value):
         if name in (
             'name',
             'parent',
             '_nominal',
-            '_feet',
+            '_supports',
             'kind',
             '_transverse_only',
-            '_connections',
         ) and hasattr(self, name):
             raise AttributeError('Body topology is fixed; create a new binding')
         object.__setattr__(self, name, value)
@@ -346,35 +417,16 @@ class RigidBody:
         return Frame(self._nominal)
 
     @property
-    def feet_local_m(self):
-        """Read-only nominal support contacts in body coordinates, or None."""
-        points = [item.points for item in self._connections if item.counterpart is None]
-        if len(points) == 1:
-            return points[0]
-        if points:
-            return frozen_array(np.concatenate(points))
-        return self._feet
+    def supports(self):
+        """Where this body rests on the body below it, or None.
 
-    @property
-    def nominal_feet_m(self):
-        """Nominal world coordinates of the contacts; no installation/dynamics."""
-        feet = self.feet_local_m
-        if feet is None:
-            raise ValueError('Define ground contact geometry for this body')
-        return feet @ self._nominal[:3, :3].T + self._nominal[:3, 3]
-
-    def get_contact_table(self):
-        """This body's rows of the environment contact table.
-
-        Coordinates are relative to the nominal body anchor (x/y/s) and in
-        the world survey frame (X/Y/Z), in metres. An unspecified root
-        contact is labelled as a representative point, not a known footing.
-        For explicit connections, to_x/to_y/to_s are in the opposing body
-        frame (world X/Y/Z for ground).
+        A Table of support points in body coordinates (x, y, s) and in the
+        nominal survey frame (X, Y, Z) [m], with unit surface normals in both
+        frames (nx, ny, ns and NX, NY, NZ). No installation or dynamics.
         """
-        from .tables import contact_table
+        from .tables import support_table
 
-        return contact_table([self])
+        return None if self._supports is None else support_table(self)
 
 
 @dataclass(frozen=True)
@@ -463,7 +515,7 @@ class MechanicalTimeSeries:
         if time_s < self.time_s[0] or time_s > self.time_s[-1]:
             raise ValueError('Requested time lies outside the computed motion record')
 
-    def _sample(self, binding, time_s, *, positions=None, axes=None, selection=slice(None)):
+    def _sample(self, binding, time_s, *, positions=None, selection=slice(None)):
         name = binding.name
         provider = self._providers.get(name)
         if provider is None:
@@ -473,7 +525,7 @@ class MechanicalTimeSeries:
         if type(provider) is RigidMotion:
             return sample_at(provider.time_s, provider.values, time_s, selection=selection)
         values = self._manager()._evaluate_source(
-            binding, np.array([time_s]), positions=positions, axes=axes, provider=provider,
+            binding, np.array([time_s]), positions=positions, provider=provider,
         )
         return values[0, selection]
 
@@ -544,9 +596,10 @@ class MechanicsManager:
     def __init__(self, env):
         self._env_ref = ref(env)
         self._bodies, self._sources = {}, {}
-        self._ground = GroundReference()
         self._line_views = WeakKeyDictionary()
         self._revision = 0
+        self._disabled = ()
+        self._support_plans = (None, {})
 
     @property
     def env(self):
@@ -555,41 +608,6 @@ class MechanicsManager:
     @property
     def bodies(self):
         return MappingProxyType(self._bodies)
-
-    @property
-    def ground(self):
-        """Distributed survey ground reference; specify its motion separately."""
-        return self._ground
-
-    def connect(self, bodies, to, *, name='contact', points=(0., 0., 0.),
-                constraint='fit', axis=None, from_='anchor',
-                line=None, replace=False):
-        """Declare nominal connection points relative to each body's anchor.
-
-        Points are local (x, y, s) triples in metres, a list of such triples,
-        or a dictionary/Table with named x, y, s columns (scalars broadcast).
-        The default is one point at the reference origin. A scalar counterpart
-        broadcasts, or supply one counterpart per body. Use ground or an
-        existing parent.
-        Each body gets independent named connection records. 'fit' is the
-        geometric ground-motion approximation; other constraints describe
-        boundary geometry for a user-supplied response, not a solved joint.
-        The connection does not change the parent hierarchy or create a source.
-        Recompute any previously sampled response after changing its geometry.
-        Rail/hinge axes are body-local right-handed vectors.
-        For one body, from_ can instead be an explicit element@anchor line
-        survey reference; the resolved positions are stored body-locally.
-        """
-        reference = None
-        if from_ != 'anchor':
-            if not isinstance(from_, str) or '@' not in from_:
-                raise ValueError('Use from_=anchor or an element@anchor survey reference')
-            view = self._line(line)
-            survey = view.line.survey(include_element_frames=True, reverse=False)
-            reference = view._resolve_at([from_], survey=survey)[from_]
-        connect(self, bodies, to, name=name, points=points,
-                constraint=constraint, axis=axis, replace=replace,
-                reference=reference)
 
     @property
     def sources(self):
@@ -683,46 +701,41 @@ class MechanicsManager:
         elements=None,
         line=None,
         at=None,
-        anchor=None,
-        anchor_offset=None,
+        offset=None,
         parent=None,
-        mount=None,
-        contacts=None,
-        feet_local_m=None,
+        supports=None,
         kind='body',
     ):
         """Create a named rigid magnet, pickup, equipment or support body.
 
-        mount is a parent-local Frame. anchor is a nominal world Frame/XYZ
-        or attached span/element anchor. at is an element@anchor survey
-        reference, following aperture placement, and does not attach anything.
-        anchor_offset is an optional local Frame or (x, y, s) offset from
-        the resolved anchor. elements, when supplied, are actually attached.
-        contacts supplies named local x/y/s coordinates [m] from the body
-        anchor, as a dictionary or Table. Scalar coordinates broadcast.
-        Attachments retain their surveyed
-        positions relative to the body. No force law is inferred from mounting.
+        The body's datum is located by at and refined by offset:
+
+        - at omitted with elements: the reference-path frame at the middle
+          (in s) of the attached span, from the first entrance to the last
+          exit. The datum is a reference frame, not a centre of mass.
+        - at omitted with a parent and no elements, or at='parent': the
+          parent's datum.
+        - at='element@start|centre|end': that reference-path frame.
+        - at=s (float): the reference-path frame of the line at s [m].
+        - at=xt.Frame: a nominal world placement.
+
+        offset is a local (x, y, s) translation [m] or an xt.Frame relative
+        to the frame at resolved to. at never attaches anything; elements,
+        when supplied, are attached and keep their surveyed positions
+        relative to the body. parent decides only motion inheritance.
+        supports gives where the body rests on the body below it (or the
+        ground, for a root): a dict or Table with equal-length columns x, y, s
+        (body frame) or X, Y, Z (survey frame) [m], and optionally unit normals
+        nx, ny, ns or NX, NY, NZ of the supporting surface (default body-local
+        +y, a floor). Each body stores its own copy.
         kind is an explicit table-selection label (body, magnet, pickup, ...).
         """
         if not isinstance(name, str) or not name:
             raise ValueError('Use a new nonempty body name')
         return self.new_bodies({
-            name: dict(elements=elements, at=at, anchor=anchor,
-                       anchor_offset=anchor_offset, parent=parent, mount=mount,
-                       contacts=contacts, feet_local_m=feet_local_m),
+            name: dict(elements=elements, at=at, offset=offset, parent=parent,
+                       supports=supports),
         }, line=line, kind=kind)[name]
-
-    def _resolve_mount(self, *, anchor, parent, mount, bodies=None):
-        """Resolve one parent-local mount without changing body definitions."""
-        if mount is None:
-            return 'center' if anchor is None else anchor
-        if parent is None or anchor is not None:
-            raise ValueError('A mount requires a parent and no explicit world anchor')
-        bodies = self._bodies if bodies is None else bodies
-        owner = bodies.get(parent) if isinstance(parent, str) else parent
-        if not isinstance(owner, RigidBody) or bodies.get(owner.name) is not owner:
-            raise ValueError('Parent must belong to this environment')
-        return owner.nominal_frame @ _frame(mount)
 
     def new_girder(
         self,
@@ -731,66 +744,40 @@ class MechanicsManager:
         elements=None,
         line=None,
         at=None,
-        anchor=None,
-        anchor_offset=None,
+        offset=None,
         parent=None,
-        mount=None,
-        contacts=None,
-        feet_local_m=None,
+        supports=None,
     ):
-        """Retrofit elements, or create an explicitly anchored shared body.
-
-        'start' and 'end' select the first entrance and last exit frames;
-        'center'/'centre' is their chord midpoint with the entrance axes.
-        A Frame gives full world anchor/orientation; a three-vector gives
-        world position with XYZ axes.
-        anchor_offset specifies a local offset from the selected anchor.
-        at selects a survey reference without attaching elements.
-        contacts specifies local x/y/s coordinates [m] of ground contacts,
-        as named columns; omitted coordinates are zero.
-        A mount gives a parent-local Frame instead of a world anchor. Parent
-        names refer to existing bodies. No sublines are required.
-        """
+        """Create a physical support body; placement as in new_body."""
         return self.new_body(
             name,
             elements=elements,
             line=line,
             at=at,
-            anchor=anchor,
-            anchor_offset=anchor_offset,
+            offset=offset,
             parent=parent,
-            mount=mount,
-            contacts=contacts,
-            feet_local_m=feet_local_m,
+            supports=supports,
             kind='girder',
         )
 
-    def new_girders(
-        self, assignments, *, line=None, anchor=None,
-        anchor_offset=None,
-    ):
-        """Create several supports with one survey; see line.mechanics.new_girders."""
+    def new_girders(self, assignments, *, line=None, at=None, offset=None):
+        """Create several supports with one survey; see new_bodies."""
         return self.new_bodies(
-            assignments, line=line, kind='girder',
-            anchor=anchor, anchor_offset=anchor_offset,
+            assignments, line=line, kind='girder', at=at, offset=offset,
         )
 
-    def new_bodies(
-        self, assignments, *, line=None, kind='body',
-        anchor=None, anchor_offset=None,
-    ):
+    def new_bodies(self, assignments, *, line=None, kind='body', at=None, offset=None):
         """Create a validated batch of physical bodies, with at most one survey.
 
         Accept a Table with name and new_body option columns, or a mapping
         from names to those options (or lists of elements to attach).
-        A table may express anchor_offset as scalar anchor_offset_x,
-        anchor_offset_y and anchor_offset_s columns [m], with missing
-        coordinates zero. Explicit world anchors and parent-local
-        mounts do not require a line. at locates a body on an existing line;
-        only elements establishes tracking attachment. Empty elements cells
-        denote no attachment. Per-row kind overrides the common kind.
-        Parents can already exist or be defined in the same batch, in any
-        order. The entire hierarchy is validated before installing anything.
+        A table may express offset as scalar offset_x, offset_y and offset_s
+        columns [m], and a world placement as X, Y, Z and optionally theta,
+        phi, psi columns (survey convention). Common at/offset apply to rows
+        that do not set them. Empty elements cells denote no attachment.
+        Per-row kind overrides the common kind. Parents can already exist or
+        be defined in the same batch, in any order. The entire hierarchy is
+        validated before installing anything.
         """
         assignments = _normalize_body_assignments(assignments)
         definitions = []
@@ -800,10 +787,9 @@ class MechanicsManager:
                 raise ValueError('Use a new nonempty body name')
             options = dict(value) if isinstance(value, dict) else {'elements': value}
             if set(options) - {
-                'elements', 'at', 'anchor', 'anchor_offset', 'parent', 'mount',
-                'contacts', 'feet_local_m', 'kind',
+                'elements', 'at', 'offset', 'parent', 'supports', 'kind',
             }:
-                raise ValueError('Unknown body definition option')
+                raise ValueError(f'{name}: unknown body definition option')
             elements = options.pop('elements', None)
             if isinstance(elements, str) and not elements:
                 elements = None
@@ -812,9 +798,10 @@ class MechanicsManager:
             )
             if elements is not None and not element_names:
                 raise ValueError('Select nonempty unique element names')
-            at = options.pop('at', None)
-            options.setdefault('anchor', anchor)
-            options.setdefault('anchor_offset', anchor_offset)
+            placement = options.pop('at', None)
+            placement = at if placement is None else placement
+            body_offset = options.pop('offset', None)
+            body_offset = offset if body_offset is None else body_offset
             options.setdefault('parent', None)
             if isinstance(options['parent'], str) and not options['parent']:
                 options['parent'] = None
@@ -824,36 +811,17 @@ class MechanicsManager:
                     raise ValueError('Parent must belong to this environment')
                 options['parent'] = parent.name
             options.setdefault('kind', kind)
-            options.setdefault('feet_local_m', None)
-            contacts = options.pop('contacts', None)
-            if contacts is not None:
-                if options['feet_local_m'] is not None:
-                    raise ValueError('Specify contacts or feet_local_m, not both')
-                options['feet_local_m'] = _contact_coordinates(contacts)
-            mount = options.pop('mount', None)
-            # Preserve the earlier named-anchor spelling, using the same
-            # survey placement convention as at rather than a chord midpoint.
-            if isinstance(options['anchor'], str) and '@' in options['anchor']:
-                if at is not None:
-                    raise ValueError('Specify at or an anchor, not both')
-                reference, _ = parse_anchor_spec(options['anchor'])
-                if reference not in element_names:
-                    raise ValueError('Use at to locate a body independently of its attachments')
-                at, options['anchor'] = options['anchor'], None
-            if at is not None:
-                if mount is not None or options['anchor'] is not None:
-                    raise ValueError('Specify at, an explicit anchor, or a mount, not multiple')
-                if not isinstance(at, str):
-                    raise ValueError('Use an element@anchor survey reference for at')
-                survey_references.append(at)
-            else:
-                options['mount'] = mount
-            definitions.append((name, element_names, at, options))
+            supports = options.pop('supports', None)
+            options['supports'] = None if supports is None else _support_input(supports)
+            spec = _placement_spec(name, placement, element_names, options['parent'])
+            if spec[0] in ('element', 's', 'span'):
+                survey_references.append(spec)
+            definitions.append((name, element_names, spec, body_offset, options))
             all_elements.extend(element_names)
 
         by_name = {definition[0]: definition for definition in definitions}
         hierarchy = {}
-        for name, _, _, options in definitions:
+        for name, _, _, _, options in definitions:
             parent = options['parent']
             if parent is not None and (
                     not isinstance(parent, str)
@@ -866,17 +834,21 @@ class MechanicsManager:
             raise ValueError('Cyclic mechanics body hierarchy') from exc
 
         view = self._line(line) if all_elements or survey_references else None
-        survey = (
-            view.line.survey(include_element_frames=True, reverse=False)
-            if survey_references else None
-        )
-        resolved = (view._resolve_at(survey_references, survey=survey)
-                    if survey_references else {})
+        surveys = []
+
+        def survey():
+            # Validate attachments before surveying; survey at most once.
+            if not surveys:
+                surveys.append(view.line.survey(include_element_frames=True, reverse=False))
+            return surveys[0]
+
         candidates = view._candidates(all_elements, survey=survey) if all_elements else []
+        resolved = (view._resolve_at(survey_references, survey=survey())
+                    if survey_references else {})
         body_by_element = {
-            element: name for name, elements, _, _ in definitions for element in elements
+            element: name for name, elements, _, _, _ in definitions for element in elements
         }
-        candidates_by_body = {name: [] for name, _, _, _ in definitions}
+        candidates_by_body = {name: [] for name, _, _, _, _ in definitions}
         for candidate in candidates:
             candidates_by_body[body_by_element[candidate['element']]].append(candidate)
 
@@ -884,20 +856,18 @@ class MechanicsManager:
         prepared = []
         available = ChainMap({}, self._bodies)
         for name in order:
-            _, _, at, options = by_name[name]
-            if at is not None:
-                options['anchor'] = resolved[at]
+            _, _, spec, body_offset, options = by_name[name]
+            if spec[0] == 'parent':
+                nominal = available[options['parent']].nominal_frame
+            elif spec[0] == 'frame':
+                nominal = spec[1]
             else:
-                options['anchor'] = self._resolve_mount(
-                    anchor=options['anchor'], parent=options['parent'],
-                    mount=options.pop('mount'), bodies=available,
-                )
-            selected = candidates_by_body[name]
-            body = self._body_definition(
-                name, candidates=selected, bodies=available, **options
-            )
+                nominal = resolved[spec]
+            if body_offset is not None:
+                nominal = nominal @ _frame(body_offset)
+            body = self._body_definition(name, nominal=nominal, bodies=available, **options)
             available[name] = body
-            prepared.append((body, selected))
+            prepared.append((body, candidates_by_body[name]))
         for body, selected in prepared:
             for candidate in selected:
                 candidate['body'] = body.name
@@ -912,23 +882,19 @@ class MechanicsManager:
         """Attach existing physical bodies with one line survey."""
         return self._line(line).attach_bodies(assignments)
 
-    def new_solenoid_axis(self, name, *, elements, line=None, anchor='center'):
+    def new_solenoid_axis(self, name, *, elements, line=None, at=None):
         """Create a transverse field-axis body relative to one attached chart."""
-        return self._line(line).new_solenoid_axis(
-            name, elements=elements, anchor=anchor
-        )
+        return self._line(line).new_solenoid_axis(name, elements=elements, at=at)
 
     def _body_definition(
         self,
         name,
         *,
-        anchor,
+        nominal,
         parent,
-        feet_local_m,
+        supports,
         kind,
-        candidates=(),
         transverse_only=False,
-        anchor_offset=None,
         bodies=None,
     ):
         """Validate/build a body without changing the manager or line."""
@@ -947,18 +913,10 @@ class MechanicsManager:
             parent = parent.name
         if parent is not None and parent not in bodies:
             raise ValueError('Create the parent body first')
-        nominal = (
-            _span_anchor(candidates, anchor)
-            if isinstance(anchor, str) else _frame(anchor)
-        )
-        if anchor_offset is not None:
-            nominal = nominal @ _frame(anchor_offset)
+        nominal = _frame(nominal)
         frozen = np.frombuffer(nominal.matrix.tobytes(), dtype=float).reshape(4, 4)
-        feet = None if feet_local_m is None else frozen_array(feet_local_m)
-        if feet is not None and (feet.ndim != 2 or feet.shape[1] != 3 or not len(feet)):
-            raise ValueError('feet_local_m must be nonempty local XYZ coordinates')
         return RigidBody(
-            name, parent, frozen, _feet=feet, kind=kind,
+            name, parent, frozen, _supports=_local_supports(supports, frozen), kind=kind,
             _transverse_only=bool(transverse_only),
         )
 
@@ -1115,12 +1073,13 @@ class MechanicsManager:
         """Remove one binding, holding the current installed pose until apply."""
         self._check_source_edit()
         binding = self._sources.pop(name)
+        self._disabled = tuple(key for key in self._disabled if key != name)
         self._invalidate_source_edit(name)
         return binding
 
-    def _evaluate_source(self, binding, time_s, *, positions=None, axes=None, provider=None):
+    def _evaluate_source(self, binding, time_s, *, positions=None, provider=None):
         if positions is None:
-            positions = np.array([self._bodies[n]._nominal[:3, 3] for n in binding.targets])
+            positions = self._receivers(binding)
         source = binding.source if provider is None else provider
         values = np.asarray(source.evaluate(time_s=time_s, positions_m=positions))
         if np.iscomplexobj(values) or not np.all(np.isfinite(values)):
@@ -1137,11 +1096,8 @@ class MechanicsManager:
         output = np.zeros((len(time_s), len(binding.targets), 6))
         if frame == 'world':
             if values.shape != (len(time_s), len(positions), 3):
-                raise ValueError('World source must return shape (times, targets, 3)')
-            if axes is None:
-                axes = np.array([self._bodies[n]._nominal[:3, :3] for n in binding.targets])
-            output[..., :3] = np.einsum('bji,tbj->tbi', axes, values)
-            return output
+                raise ValueError('World source must return shape (times, receivers, 3)')
+            return self._world_plan(binding.targets).apply(values)
         if values.shape == (len(time_s),):
             values = np.broadcast_to(values[:, None], (len(time_s), len(positions)))
         if values.shape != (len(time_s), len(positions)):
@@ -1153,55 +1109,124 @@ class MechanicsManager:
         ] = values
         return output
 
-    def compute_support_motion(self, ground, *, targets=None, time_s,
-                               floor_tilt='auto', max_memory_bytes=128 * 1024**2):
-        """Compute rigid motion from ground displacement at nominal contacts.
+    def compute_support_motion(self, ground, *, targets=None, time_s):
+        """Inspect the rigid response of root bodies to a ground field.
 
-        With targets omitted, select only explicitly connected ground roots.
-        Explicit targets may also use legacy contact coordinates or their
-        nominal anchor as one representative sampling point. Other joint
-        constraints require a supplied response rather than a geometric fit.
-        Any number of contacts is permitted. The linearised equal-weight
-        rigid fit matches contact displacements. Residuals are evaluated
-        using the resulting finite rotation, not the linearised estimate.
+        Returns what a ground source bound to these bodies applies, as a
+        RigidMotion, and the fit residual: per time and body, the RMS of the
+        support displacement the rigid body cannot follow [m]. Targets default
+        to all roots. Binds nothing.
 
-        floor_tilt='auto' uses supplied world floor tilt (a rotation vector
-        in radians) to resolve unconstrained rotations, or zero if unavailable.
-        'required' rejects missing tilt when needed; 'ignore' uses only the
-        positional fit. A horizontal floor normal does not determine yaw.
-        No support stiffness is inferred.
-
-        Returns a RigidMotion and per-time, per-support RMS contact residual
-        in metres. Does not bind a source or change installed alignment.
+        Each support samples the floor at its point and across its pad, so
+        even a single support tilts with the floor. A body without supports
+        rests on the floor at its datum. The fit is linear in the displacement
+        and models no contact forces, clamping, lift-off or elasticity.
         """
-        from .motion import _compute_support_motion
+        from .motion import sample_field
 
         if targets is None:
-            targets = tuple(body.name for body in self.bodies.values()
-                            if any(c.counterpart is None for c in body._connections))
+            targets = tuple(name for name, body in self.bodies.items() if body.parent is None)
         targets = (targets,) if isinstance(targets, str) else tuple(targets)
         if (not targets or len(set(targets)) != len(targets)
                 or any(name not in self.bodies for name in targets)):
-            raise ValueError('Select unique existing support bodies')
-        bodies = [self.bodies[name] for name in targets]
-        if any(body.parent is not None for body in bodies):
+            raise ValueError('Select unique existing bodies')
+        if any(self.bodies[name].parent is not None for name in targets):
             raise ValueError('Ground-driven supports must be root bodies')
-        if any(c.constraint != 'fit' for body in bodies for c in body._connections):
-            raise ValueError('Non-fit ground connections require a supplied mechanical response')
-        return _compute_support_motion(
-            ground, bodies, time_s=time_s, floor_tilt=floor_tilt,
-            max_memory_bytes=max_memory_bytes,
-        )
+        plan = self._world_plan(targets)
+        field = sample_field(ground, time_s=time_s, positions_m=plan.receivers)
+        return (RigidMotion(field.time_s, plan.apply(field.values), targets),
+                plan.residual(field.values))
 
-    def compute_time_series(self, *, time_s, max_memory_bytes=128 * 1024**2,
-                            disabled_sources=(), interpolation='auto'):
+    def set_supports(self, bodies, supports):
+        """Give each selected body its own copy of one support layout.
+
+        supports takes the same columns as at creation (body frame, for
+        several bodies), or None to remove them. Previously computed motion
+        records are not updated.
+        """
+        names = (bodies,) if isinstance(bodies, (str, RigidBody)) else tuple(bodies)
+        names = tuple(body.name if isinstance(body, RigidBody) else body for body in names)
+        if not names or len(set(names)) != len(names) or any(
+                name not in self._bodies for name in names):
+            raise ValueError('Select unique existing bodies')
+        parsed = None if supports is None else _support_input(supports)
+        if parsed is not None and parsed[0] == 'world' and len(names) > 1:
+            raise ValueError('Survey-frame supports describe one body; use x, y, s for several')
+        self._check_source_edit()
+        layouts = {name: _local_supports(parsed, self._bodies[name]._nominal) for name in names}
+        for name, layout in layouts.items():
+            object.__setattr__(self._bodies[name], '_supports', layout)
+        self._revision += 1
+        for view in self._line_views.values():
+            view._runtime = None
+
+    def enable(self, source=True):
+        """Enable sources by name, regular expression, list, or True for all."""
+        self._set_enabled(source, True)
+
+    def disable(self, source=True):
+        """Disable sources by name, regular expression, list, or True for all.
+
+        A disabled source stays bound and is listed in get_source_table();
+        it contributes nothing until enabled again. The disabled_sources
+        argument of individual calls disables further sources temporarily.
+        """
+        self._set_enabled(source, False)
+
+    def _set_enabled(self, selector, enabled):
+        import re
+
+        if selector is True:
+            names = tuple(self._sources)
+        else:
+            if not isinstance(selector, (str, list, tuple)):
+                raise ValueError('Select sources by name, regular expression, list or True')
+            patterns = (selector,) if isinstance(selector, str) else tuple(selector)
+            names = []
+            for pattern in patterns:
+                if not isinstance(pattern, str):
+                    raise ValueError('Select sources by name or regular expression')
+                matched = [name for name in self._sources if re.fullmatch(pattern, name)]
+                if not matched:
+                    raise ValueError(f'No source matches {pattern!r}')
+                names.extend(matched)
+        self._check_source_edit()
+        disabled = set(self._disabled) | set(names) if not enabled else (
+            set(self._disabled) - set(names))
+        self._disabled = tuple(name for name in self._sources if name in disabled)
+        self._revision += 1
+        for view in self._line_views.values():
+            view._runtime = None
+
+    def _world_plan(self, targets):
+        """Shared receivers and support operators of root bodies, cached per revision."""
+        from .motion import SupportOperator, WorldPlan
+
+        revision, plans = self._support_plans
+        if revision != self._revision:
+            plans = {}
+            self._support_plans = (self._revision, plans)
+        if targets not in plans:
+            bodies = [self._bodies[name] for name in targets]
+            plans[targets] = WorldPlan.from_operators([SupportOperator.from_body(
+                body._nominal, _DATUM_SUPPORT if body._supports is None else body._supports)
+                for body in bodies])
+        return plans[targets]
+
+    def _receivers(self, binding):
+        """World sampling positions of a binding: support patches for world fields."""
+        if getattr(binding.source, 'frame', 'body_local') == 'world':
+            return self._world_plan(binding.targets).receivers
+        return np.array([self._bodies[name]._nominal[:3, 3] for name in binding.targets])
+
+    def compute_time_series(self, *, time_s, disabled_sources=(), interpolation='auto'):
         """Compute reusable prescribed motion at explicit times [s], on the host.
 
         Live bindings are omitted, never frozen into a historical record.
         Inspect omitted_live_sources; their held values are read at each freeze.
         Analytic/measured models accept nonuniform increasing times; PSD models
-        require a uniform grid. This explicit short-record backend has a
-        conservative allocation guard and never creates a GPU history cache.
+        require a uniform grid. The record lives on the host, never as a GPU
+        history cache.
         Pass the same source mask to subsequent pose and tracking operations.
 
         Auto replay evaluates built-in sources at the requested physical time,
@@ -1211,7 +1236,7 @@ class MechanicsManager:
         sources. These are offline resampling choices, separate from tracking
         freeze cadence.
         """
-        from .sources import prepare_source_replay, retained_fourier_bytes
+        from .sources import prepare_source_replay
 
         if interpolation not in ('auto', 'linear', 'previous'):
             raise ValueError('Use auto, linear or previous record interpolation')
@@ -1221,29 +1246,9 @@ class MechanicsManager:
             name: binding for name, binding in self.sources.items()
             if not binding.live and name not in mask
         }
-        spectral = sum(
-            retained_fourier_bytes(b.source, len(times), len(b.targets))
-            for b in prescribed.values() if interpolation == 'auto'
-        )
-        estimate = spectral + 96 * len(times) * sum(len(b.targets) for b in prescribed.values()) + max(
-            (
-                96 * len(times) * len(b.targets)
-                + getattr(b.source, 'workspace_bytes', lambda nt, nr: 0)(
-                    len(times), len(b.targets)
-                )
-                for b in prescribed.values()
-            ),
-            default=0,
-        )
-        if not isinstance(max_memory_bytes, int) or max_memory_bytes <= 0:
-            raise ValueError('max_memory_bytes must be a positive integer')
-        if estimate > max_memory_bytes:
-            raise ValueError(
-                f'Estimated short-record workspace {estimate} bytes exceeds max_memory_bytes'
-            )
         values, providers = {}, {}
         for name, binding in prescribed.items():
-            positions = np.array([self._bodies[n]._nominal[:3, 3] for n in binding.targets])
+            positions = self._receivers(binding)
             provider = (prepare_source_replay(binding.source, times, positions)
                         if interpolation == 'auto' else None)
             if provider is not None:
@@ -1277,7 +1282,7 @@ class MechanicsManager:
         for name in names:
             if not isinstance(name, str) or name not in self.sources:
                 raise ValueError(f'Unknown disabled source {name!r}')
-        return tuple(dict.fromkeys(names))
+        return tuple(dict.fromkeys((*names, *self._disabled)))
 
     def _sample_live_values(self, time_s, *, bodies=None, disabled_sources=()):
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
@@ -1758,15 +1763,24 @@ class MechanicsManager:
             )
         return mechanics_table(data, owner=self, disabled_sources=disabled_sources)
 
-    def get_contact_table(self):
-        """All nominal contact rows, with owning body and survey coordinates.
+    def get_connection_table(self, body=None):
+        """How bodies rest on one another, derived from parents and supports.
 
-        Root bodies without defined contacts have an implicit representative
-        point at their anchor. Mounted children have no implicit floor point.
+        Each body only describes how it rests on the body below it (its
+        parent, or the ground for a root); nothing is assigned upward. With
+        body given, list that body's own supports and every support of the
+        bodies resting on it. Coordinates are body-local (x, y, s), in the
+        supporting body's frame (to_x, to_y, to_s; NaN on the ground) and in
+        the survey frame (X, Y, Z) [m], with unit normals and pad [m]. A body
+        without supports rests at its datum (explicit=False).
         """
-        from .tables import contact_table
+        from .tables import connection_table
 
-        return contact_table(self.bodies.values())
+        if body is not None:
+            body = body.name if isinstance(body, RigidBody) else body
+            if body not in self._bodies:
+                raise ValueError(f'Unknown body {body!r}')
+        return connection_table(self, body)
 
     def get_source_table(self):
         """Inspect bindings without sampling or copying source waveform arrays."""
@@ -1797,6 +1811,7 @@ class MechanicsManager:
             reference=np.array([b.reference for b in bindings]),
             role=np.array([b.role for b in bindings]),
             live=np.array([b.live for b in bindings], dtype=bool),
+            enabled=np.array([b.name not in self._disabled for b in bindings], dtype=bool),
             capability=np.array(['live' if b.live else 'prescribed' for b in bindings]),
             target_names=np.array([', '.join(b.targets) for b in bindings]),
             n_targets=np.array([len(b.targets) for b in bindings], dtype=int),
@@ -1851,8 +1866,7 @@ class MechanicsManager:
                     anchor=body._nominal.tolist(),
                     alignment=alignment,
                     installation=installation.tolist(),
-                    feet_local_m=None if body._feet is None else body._feet.tolist(),
-                    connections=[c.to_dict() for c in body._connections],
+                    supports=None if body._supports is None else body._supports.tolist(),
                 )
             )
         lines = []
@@ -1905,6 +1919,7 @@ class MechanicsManager:
                     source=encoded_sources[b.name],
                     role=b.role,
                     live=b.live,
+                    enabled=b.name not in self._disabled,
                 )
                 for b in self.sources.values()
             ],
@@ -1939,6 +1954,7 @@ class MechanicsManager:
             raise
         self._bodies.update(candidate._bodies)
         self._sources.update(candidate._sources)
+        self._disabled = candidate._disabled
         for line, loaded in candidate._line_views.items():
             view = self.for_line(line)
             view._reference = loaded._reference
@@ -1960,8 +1976,8 @@ class MechanicsManager:
             b = self._body_definition(
                 item['name'],
                 parent=item['parent'],
-                anchor=Frame(item['anchor']),
-                feet_local_m=item.get('feet_local_m'),
+                nominal=Frame(item['anchor']),
+                supports=None,
                 kind=item.get('kind', 'body'),
                 transverse_only=item.get('transverse_only', False),
             )
@@ -1971,13 +1987,13 @@ class MechanicsManager:
             b.installation = RigidOffset(*item.get('installation', [0.0] * 6))
             _reference_values(b)
             _check_transverse_values(b, b.installation.values())
+            stored = item.get('supports')
+            if stored is not None:
+                stored = np.asarray(stored, dtype=float)
+                if stored.ndim != 2 or stored.shape[1] != 7 or not len(stored):
+                    raise ValueError('Invalid stored support geometry')
+                object.__setattr__(b, '_supports', frozen_array(stored))
             self._bodies[b.name] = b
-            connections = tuple(connection_from_dict(self, b, entry)
-                                for entry in item.get('connections', ()))
-            if (connections and b._feet is not None
-                    or len({c.name for c in connections}) != len(connections)):
-                raise ValueError('Invalid stored connection geometry')
-            object.__setattr__(b, '_connections', connections)
             self._revision += 1
         for item in data['sources']:
             self.add_source(
@@ -1989,6 +2005,8 @@ class MechanicsManager:
                 role=item.get('role', 'disturbance'),
                 live=item.get('live', False),
             )
+        self._disabled = tuple(item['name'] for item in data['sources']
+                               if not item.get('enabled', True))
         for item in data['lines']:
             view = self.for_line(item['line'])
             view.set_reference_frame(Frame(item['reference_frame']))
@@ -2171,7 +2189,7 @@ class LineMechanics:
         return bodies
 
     def _source_enabled(self, binding):
-        if binding.name in self._tracking_source_mask:
+        if binding.name in self._tracking_source_mask or binding.name in self.manager._disabled:
             return False
         if not self._source_mode_configured:
             return True
@@ -2285,8 +2303,7 @@ class LineMechanics:
             )
 
     def record_applied_sources(
-        self, *, sources, max_samples=4096, max_memory_bytes=8 * 1024**2,
-        case_scope='affected',
+        self, *, sources, max_samples=4096, case_scope='affected',
     ):
         """Record a bounded live-input trace; use case_scope='line' for full replay."""
         from .applied_history import AppliedSourceRecorder
@@ -2295,7 +2312,6 @@ class LineMechanics:
             self,
             sources=sources,
             max_samples=max_samples,
-            max_memory_bytes=max_memory_bytes,
             case_scope=case_scope,
         )
         self._applied_source_recorder = recorder
@@ -2531,7 +2547,7 @@ class LineMechanics:
         """Validate known finite replay domains before advancing any particles."""
         from scipy.constants import c
         from .runtime import has_fixed_reference
-        from .sources import LocatedSource, PlaneWave, RegionalGroundMotion, VectorGroundMotion
+        from .sources import PlaneWave, PointSource, VectorGroundMotion
         from .sources import source_time_bounds
 
         if num_turns is None:
@@ -2550,8 +2566,8 @@ class LineMechanics:
                 bounds = (record.time_s[0], record.time_s[-1])
             else:
                 positions = ()
-                if type(binding.source) in (LocatedSource, PlaneWave, RegionalGroundMotion, VectorGroundMotion):
-                    positions = [self.manager[target]._nominal[:3, 3] for target in binding.targets]
+                if type(binding.source) in (PlaneWave, PointSource, VectorGroundMotion):
+                    positions = self.manager._receivers(binding)
                 bounds = source_time_bounds(binding.source, positions)
             if bounds is not None:
                 bounded[name] = bounds
@@ -2935,55 +2951,34 @@ class LineMechanics:
         )
 
     def new_body(
-        self, name, *, elements=None, at=None, anchor=None,
-        anchor_offset=None, parent=None, mount=None, contacts=None, feet_local_m=None,
-        kind='body',
+        self, name, *, elements=None, at=None, offset=None, parent=None,
+        supports=None, kind='body',
     ):
-        """Create an environment body; at selects a nominal line survey reference."""
+        """Create an environment body located on this line; see mech.new_body."""
         return self.manager.new_body(
-            name, line=self.line, elements=elements, at=at, anchor=anchor,
-            anchor_offset=anchor_offset, parent=parent, mount=mount,
-            contacts=contacts, feet_local_m=feet_local_m, kind=kind,
+            name, line=self.line, elements=elements, at=at, offset=offset,
+            parent=parent, supports=supports, kind=kind,
         )
 
     def new_girder(
-        self, name, *, elements=None, at=None, anchor=None,
-        anchor_offset=None, parent=None, mount=None, contacts=None, feet_local_m=None,
+        self, name, *, elements=None, at=None, offset=None, parent=None,
+        supports=None,
     ):
-        """Create a physical support, optionally locating it from a line survey."""
+        """Create a physical support located on this line; see mech.new_body."""
         return self.new_body(
-            name, elements=elements, at=at, anchor=anchor,
-            anchor_offset=anchor_offset, parent=parent, mount=mount,
-            contacts=contacts, feet_local_m=feet_local_m, kind='girder',
+            name, elements=elements, at=at, offset=offset, parent=parent,
+            supports=supports, kind='girder',
         )
 
-    def new_girders(
-        self, assignments, *, anchor=None,
-        anchor_offset=None,
-    ):
-        """Create a batch of physical supports; see new_bodies."""
-        return self.new_bodies(
-            assignments, kind='girder',
-            anchor=anchor, anchor_offset=anchor_offset,
-        )
+    def new_girders(self, assignments, *, at=None, offset=None):
+        """Create a batch of physical supports; see mech.new_bodies."""
+        return self.new_bodies(assignments, kind='girder', at=at, offset=offset)
 
-    def new_bodies(
-        self, assignments, *, kind='body',
-        anchor=None, anchor_offset=None,
-    ):
+    def new_bodies(self, assignments, *, kind='body', at=None, offset=None):
         """Create bodies from explicit definitions or element attachment groups."""
         return self.manager.new_bodies(
-            assignments, line=self.line, kind=kind,
-            anchor=anchor, anchor_offset=anchor_offset,
+            assignments, line=self.line, kind=kind, at=at, offset=offset,
         )
-
-    @property
-    def ground(self):
-        return self.manager.ground
-
-    def connect(self, bodies, to, **kwargs):
-        """Declare connections in the environment using this line's survey."""
-        return self.manager.connect(bodies, to, line=self.line, **kwargs)
 
     def attach(self, body, *, elements):
         """Explicitly attach selected elements to an existing physical body."""
@@ -3036,7 +3031,7 @@ class LineMechanics:
         self._install_candidates(candidates)
         self.manager._revision += 1
 
-    def new_solenoid_axis(self, name, *, elements, anchor='center'):
+    def new_solenoid_axis(self, name, *, elements, at=None):
         """Mount one independent longitudinal field axis inside a rigid chart.
 
         Select previously attached VariableSolenoid elements sharing one chart
@@ -3048,14 +3043,13 @@ class LineMechanics:
 
         Relative pitch/yaw/roll or longitudinal motion of the solenoid profile
         is not represented by x0/y0. Use the parent for shared rigid motion.
-        The child's frame has the first selected element's adopted axes by
-        default; all selected field chart axes must be parallel or antiparallel
-        to its longitudinal axis.
+        By default, the child's datum is the midpoint of the adopted field axis
+        with the first selected element's axes; at=xt.Frame places it
+        explicitly. All selected field chart axes must be parallel or
+        antiparallel to its longitudinal axis.
         """
         names, parent = self._solenoid_chart(elements)
-        if isinstance(anchor, str):
-            if anchor != 'center':
-                raise ValueError("Use anchor='center' or an explicit Frame/XYZ")
+        if at is None:
             first, last = (self._attachments[n] for n in (names[0], names[-1]))
             frame = Frame(first['base_element'])
             endpoints = []
@@ -3067,9 +3061,11 @@ class LineMechanics:
                     matrix[:3, 3] + matrix[:3, :2] @ _values(element, _SOLENOID_AXIS_FIELDS)
                 )
             frame.matrix[:3, 3] = .5 * (endpoints[0] + endpoints[1])
-            anchor = frame
+            at = frame
+        elif not isinstance(at, Frame):
+            raise ValueError('Use the default field-axis datum or an explicit xt.Frame')
         body = self.manager._body_definition(
-            name, anchor=anchor, parent=parent, feet_local_m=None,
+            name, nominal=at, parent=parent, supports=None,
             kind='solenoid_axis', transverse_only=True,
         )
         candidates = self._solenoid_axis_candidates(body, names, parent)
@@ -3212,7 +3208,13 @@ class LineMechanics:
         self._bound_line = None
 
     def _resolve_at(self, references, *, survey):
-        """Resolve aperture-style element@anchor placements in the world frame."""
+        """Resolve nominal reference-path frames in the world frame.
+
+        A reference is an element@anchor string, ('element', spec),
+        ('s', s) or ('span', names). Centres lie on the reference path at
+        the middle in s: straight stretches use the exact chord midpoint,
+        curved ones the aperture survey interpolation.
+        """
         if self._attachments or self._pipes is not None:
             self._check(allow_built_aperture=True)
         if (
@@ -3229,37 +3231,77 @@ class LineMechanics:
         counts = {}
         for name in self.line.element_names:
             counts[name] = counts.get(name, 0) + 1
-        frames, curved_centres = {}, {}
-        for at in dict.fromkeys(references):
-            name, anchor = parse_anchor_spec(at, default_anchor='start')
+        n_elements = len(self.line.element_names)
+
+        def index_of(name):
             if counts.get(name, 0) > 1:
                 raise ValueError(f'{name}: select a unique survey occurrence with its suffix')
             try:
                 index = survey.rows.get_index(name)
             except KeyError as error:
                 raise ValueError(f'{name}: unknown survey reference') from error
-            if not 0 <= index < len(self.line.element_names):
+            if not 0 <= index < n_elements:
                 raise ValueError('Select an existing element survey reference')
-            start = survey.get_frame(index, which='ref_start')
-            end = survey.get_frame(index, which='ref_end')
-            if anchor == 'start':
-                frames[at] = self._reference @ start
-            elif anchor == 'end':
-                frames[at] = self._reference @ end
-            elif survey.drift_length[index] == 0.:
-                frames[at] = self._reference @ start
-            elif np.array_equal(start.E_matrix, end.E_matrix):
-                start.XYZ[:] = .5 * (start.XYZ + end.XYZ)
-                frames[at] = self._reference @ start
-            else:
-                curved_centres[at] = survey.s[index] + .5 * survey.drift_length[index]
+            return index
 
-        if curved_centres:
-            # Reuse the aperture reference-path interpolation for curved anchors,
-            # sampling all requested centres at once, not a temporary line per body.
+        def centre(key, first, last):
+            start = survey.get_frame(first, which='ref_start')
+            end = survey.get_frame(last, which='ref_end')
+            s0 = survey.s[first]
+            s1 = survey.s[last] + survey.drift_length[last]
+            if s1 == s0:
+                frames[key] = self._reference @ start
+            elif all(
+                np.array_equal(start.E_matrix, survey.get_frame(i, which=which).E_matrix)
+                for i in range(first, last + 1) for which in ('ref_start', 'ref_end')
+            ):
+                start.XYZ[:] = .5 * (start.XYZ + end.XYZ)
+                frames[key] = self._reference @ start
+            else:
+                curved[key] = .5 * (s0 + s1)
+
+        frames, curved = {}, {}
+        ends = np.array([[survey.X[i], survey.Y[i], survey.Z[i]] for i in (0, -1)])
+        closed = np.linalg.norm(ends[1] - ends[0]) <= 1e-6 * survey.s[-1]
+        for at in dict.fromkeys(references):
+            kind, value = ('element', at) if isinstance(at, str) else (at[0], at[1])
+            if kind == 'element':
+                name, anchor = parse_anchor_spec(value, default_anchor='start')
+                index = index_of(name)
+                if anchor == 'start':
+                    frames[at] = self._reference @ survey.get_frame(index, which='ref_start')
+                elif anchor == 'end':
+                    frames[at] = self._reference @ survey.get_frame(index, which='ref_end')
+                else:
+                    centre(at, index, index)
+            elif kind == 'span':
+                indices = sorted(index_of(name) for name in value)
+                if closed and len(indices) > 1:
+                    starts = survey.s[indices]
+                    ends = starts + survey.drift_length[indices]
+                    # The span is the arc outside the largest gap between its elements.
+                    if np.max(starts[1:] - ends[:-1]) > survey.s[-1] - ends[-1] + starts[0]:
+                        raise ValueError(
+                            f'{", ".join(value)}: the elements span the ring origin; '
+                            'give an explicit at'
+                        )
+                centre(at, indices[0], indices[-1])
+            elif kind == 's':
+                if not survey.s[0] <= value <= survey.s[-1]:
+                    raise ValueError(
+                        f'Position s = {value} m lies outside the line '
+                        f'[{survey.s[0]}, {survey.s[-1]}] m'
+                    )
+                curved[at] = value
+            else:
+                raise ValueError(f'Unknown survey reference {at!r}')
+
+        if curved:
+            # Reuse the aperture reference-path interpolation, sampling all
+            # requested positions at once rather than a temporary line per body.
             from ..aperture.structures import SurveyData
 
-            ordered = sorted(curved_centres.items(), key=lambda item: item[1])
+            ordered = sorted(curved.items(), key=lambda item: item[1])
             data = SurveyData.from_survey_table(survey, self.line)
             poses = data.resample([s for _, s in ordered]).pose.to_nplike()
             for (at, _), matrix in zip(ordered, poses):
@@ -3347,6 +3389,8 @@ class LineMechanics:
         _check_alignment_consumers(line.env.ref_manager, alignment_refs)
         if survey is None:
             survey = line.survey(include_element_frames=True, reverse=False)
+        elif callable(survey):
+            survey = survey()
         output = []
         selected_names = set(names)
         for name in order:
@@ -3552,13 +3596,14 @@ class LineMechanics:
         return element_table(self, time_s=time_s, time_series=time_series,
                              disabled_sources=disabled_sources)
 
-    def get_contact_table(self):
-        """Nominal contacts of this line's attached bodies and their ancestors."""
-        from .tables import contact_table
+    def get_connection_table(self, body=None):
+        """Connections of this line's bodies and their ancestors; see mech.get_connection_table."""
+        from .tables import connection_table
 
+        if body is not None:
+            return self.manager.get_connection_table(body)
         names = self.manager._body_closure(self._consumed_bodies())
-        return contact_table(body for body in self.manager.bodies.values()
-                             if body.name in names)
+        return connection_table(self.manager, None, names=names)
 
     def get_applied_table(self):
         """Read the element-entry frames currently installed on this line.

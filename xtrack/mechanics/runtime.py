@@ -36,10 +36,6 @@ FIELDS = (
     'rot_shift_anchor',
 )
 
-# Bound receiver coefficients on the host. This storage is independent of
-# track duration and is never copied to the tracking context.
-_SPECTRAL_RECEIVER_BUDGET = 32 * 1024**2
-
 
 def _compile(context):
     if all(
@@ -49,8 +45,6 @@ def _compile(context):
             'mechanics_lower',
             'mechanics_lower_solenoid_axis',
             'mechanics_sources',
-            'mechanics_sources_mixed',
-            'mechanics_source_values',
             'mechanics_publish_clock',
         )
     ):
@@ -78,17 +72,6 @@ def _compile(context):
             'mechanics_body_update': xo.Kernel(args=body, n_threads='n'),
             'mechanics_lower': xo.Kernel(args=lower, n_threads='n'),
             'mechanics_lower_solenoid_axis': xo.Kernel(args=axis_lower, n_threads='n'),
-            'mechanics_sources': xo.Kernel(
-                args=[
-                    xo.Arg(xo.Int64, name='n'),
-                    arg(xo.Int64, 'source_starts'),
-                    arg(xo.Float64, 'source_data'),
-                    xo.Arg(xo.Float64, name='time_s'),
-                    xo.Arg(xo.Float64, name='time_s_error'),
-                    arg(xo.Float64, 'dynamic_local'),
-                ],
-                n_threads='n',
-            ),
             'mechanics_publish_clock': xo.Kernel(
                 args=[
                     arg(xo.Int8, 'buffer'),
@@ -100,17 +83,7 @@ def _compile(context):
                 ],
                 n_threads=1,
             ),
-            'mechanics_source_values': xo.Kernel(
-                args=[
-                    xo.Arg(xo.Int64, name='n'),
-                    arg(xo.Int64, 'source_starts'),
-                    arg(xo.Int64, 'source_rows'),
-                    arg(xo.Float64, 'values'),
-                    arg(xo.Float64, 'dynamic_local'),
-                ],
-                n_threads='n',
-            ),
-            'mechanics_sources_mixed': xo.Kernel(
+            'mechanics_sources': xo.Kernel(
                 args=[
                     xo.Arg(xo.Int64, name='n'),
                     arg(xo.Int64, 'source_starts'),
@@ -134,7 +107,6 @@ class _ConsumedSource:
     indices: np.ndarray
     selected: np.ndarray
     positions: np.ndarray
-    axes: np.ndarray
 
 
 def has_fixed_reference(tracker):
@@ -276,24 +248,13 @@ class PreparedMechanics:
             )
             # Keep the original receiver set for every relevant binding.
             # Custom stochastic realizations may depend on its length/order.
-            frames = np.array(
-                [self.manager[target]._nominal for target in binding.targets]
-            )
-            self.sources.append(
-                _ConsumedSource(
-                    name,
-                    binding,
-                    indices,
-                    selected,
-                    frames[:, :3, 3],
-                    frames[:, :3, :3],
-                )
-            )
+            self.sources.append(_ConsumedSource(
+                name, binding, indices, selected, self.manager._receivers(binding),
+            ))
         self._dispatch_key = None
         self._dispatch_record = object()
         self._dispatch_values = None
         self._spectral_receivers = {}
-        self._spectral_receiver_bytes = 0
         self._prepare_dispatch(None)
         self.bodyout = self.context.zeros(n * 12, dtype=np.float64)
         self.values = array(
@@ -331,7 +292,6 @@ class PreparedMechanics:
         # A composed exact provider may also contain finite Fourier replay
         # belonging to this particular record, not just continuous modes.
         self._spectral_receivers.clear()
-        self._spectral_receiver_bytes = 0
         recorded = frozenset() if time_series is None else frozenset(time_series.values)
         exact = frozenset() if time_series is None else frozenset(
             name for name in recorded if time_series.replay_modes[name] == 'source'
@@ -347,7 +307,12 @@ class PreparedMechanics:
         self._bounded_native = False
         self.live_values = {}
         offset = 0
-        empty_analytic = (0.0,) * 8
+        empty_analytic = (0.0,) * 5
+
+        def analytic(body, lines):
+            # One source contributes one increment: -1 starts it, -2 continues.
+            rows[body].extend((-1 if index == 0 else -2, line) for index, line in enumerate(lines))
+
         for item in self.sources:
             binding, source = item.binding, item.binding.source
             waveform = source.waveform if type(source) in (PlaneWave, PointSource) else source
@@ -360,7 +325,7 @@ class PreparedMechanics:
             if not native:
                 self.host_sources.append(item)
                 if binding.live:
-                    self.live_values[item.name] = np.empty((len(item.positions), 6))
+                    self.live_values[item.name] = np.empty((len(binding.targets), 6))
                 self.row_slices[item.name] = slice(offset, offset + len(item.indices))
                 for index, body in enumerate(item.indices):
                     rows[body].append((offset + index, empty_analytic))
@@ -374,19 +339,27 @@ class PreparedMechanics:
             if type(source) in (Harmonic, Spectrum):
                 component = ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(binding.component)
                 for body in item.indices:
-                    for frequency, amplitude, phase in zip(frequencies, amplitudes, phases):
-                        rows[body].append((-1, [component, amplitude, frequency, phase,
-                                               0., 0., 0., 0.]))
+                    analytic(body, [[component, amplitude, frequency, phase, 0.] for frequency,
+                                    amplitude, phase in zip(frequencies, amplitudes, phases)])
             else:
-                positions, axes = item.positions[item.selected], item.axes[item.selected]
-                delay = source._delays(positions)
-                gains = (np.exp(-delay * source.speed_m_s / source.decay_length_m)
-                         if type(source) is PointSource else np.ones(len(delay)))
-                polarization = np.einsum('bji,j->bi', axes, source.polarization)
-                for body, delay_s, gain, direction in zip(item.indices, delay, gains, polarization):
-                    for frequency, amplitude, phase in zip(frequencies, amplitudes, phases):
-                        rows[body].append((-1, [-1, amplitude*gain, frequency, phase,
-                                               delay_s, *direction]))
+                plan = self.manager._world_plan(binding.targets)
+                gains = source._gains(plan.receivers)
+                for index, body in zip(item.selected, item.indices):
+                    receivers = plan.indices[index]
+                    datum = self.manager[binding.targets[index]]._nominal[None, :3, 3]
+                    delay = float(source._delays(datum)[0])
+                    offsets = source._relative_delays(plan.receivers[receivers], datum[0])
+                    weights = plan.operators[index].matrix @ np.asarray(source.polarization)
+                    # Receiver sinusoids relative to the datum delay, summed per coordinate.
+                    response = (gains[receivers] * np.exp(-2j * np.pi * np.outer(
+                        frequencies, offsets))) @ weights.T
+                    line, component = np.nonzero(response)
+                    value = response[line, component]
+                    analytic(body, np.column_stack([
+                        component, np.asarray(amplitudes)[line] * np.abs(value),
+                        np.asarray(frequencies)[line],
+                        np.asarray(phases)[line] + np.angle(value),
+                        np.full(len(line), delay)]))
 
         def array(value):
             return to_context(self.context, value)
@@ -397,22 +370,14 @@ class PreparedMechanics:
             )
         )
         entries = [entry for row in rows for entry in row]
-        data = (
-            np.array([entry[1] for entry in entries], dtype=float).ravel()
-            if self.native_sources and entries
-            else np.zeros(1)
-        )
+        data = (np.array([entry[1] for entry in entries], dtype=float).ravel()
+                if entries else np.zeros(5))
         self.source_data = array(data)
         self.analytic = not self.host_sources
-        self.raw_values = None
-        self.sample_values = None
-        self.source_rows = None
-        if not self.analytic:
-            self.source_rows = array(
-                np.array([entry[0] for entry in entries], dtype=np.int64)
-            )
-            self.raw_values = np.zeros((offset, 6))
-            self.sample_values = array(self.raw_values.ravel())
+        self.source_rows = array(
+            np.array([entry[0] for entry in entries] or [0], dtype=np.int64))
+        self.raw_values = np.zeros((max(offset, 1), 6))
+        self.sample_values = array(self.raw_values.ravel())
         self._dispatch_key = layout
 
     def _current_source_modes(self):
@@ -507,29 +472,6 @@ class PreparedMechanics:
         if self._bounded_native:
             time_series._check_time(time_s)
         live_inputs = {}
-        if self.analytic:
-            self.view._preflight_applied(
-                time_s,
-                live_inputs,
-                disabled_sources=self.disabled_sources,
-                time_series=time_series,
-            )
-            self.context.kernels.mechanics_sources(
-                n=len(self.names),
-                source_starts=self.source_starts,
-                source_data=self.source_data,
-                time_s=time_s,
-                time_s_error=time_s_error,
-                dynamic_local=self.dynamic_local,
-            )
-            self._apply_kernels()
-            self.view._remember_applied(
-                time_s,
-                live_inputs,
-                disabled_sources=self.disabled_sources,
-                time_series=time_series,
-            )
-            return
         for item in self.host_sources:
             name, binding = item.name, item.binding
             source = binding.source
@@ -547,21 +489,18 @@ class PreparedMechanics:
             )):
                 if name not in self._spectral_receivers:
                     provider = time_series._providers[name] if exact else source
-                    prepared, size = prepare_spectral_receivers(
-                        provider, item.positions,
-                        max_bytes=_SPECTRAL_RECEIVER_BUDGET-self._spectral_receiver_bytes,
-                    )
-                    self._spectral_receivers[name] = prepared
-                    self._spectral_receiver_bytes += size
+                    # Host coefficients, fixed in size and independent of track duration.
+                    self._spectral_receivers[name] = prepare_spectral_receivers(
+                        provider, item.positions)
                 spectral = self._spectral_receivers[name]
             if spectral is not None:
                 values = self.manager._evaluate_source(
                     binding, np.array([time_s]), positions=item.positions,
-                    axes=item.axes, provider=spectral,
+                    provider=spectral,
                 )[0]
             elif recorded:
                 values = time_series._sample(
-                    binding, time_s, positions=item.positions, axes=item.axes,
+                    binding, time_s, positions=item.positions,
                 )
             elif requires_time_series(source):
                 raise ValueError(
@@ -571,10 +510,10 @@ class PreparedMechanics:
                 values = sample_at(source.time_s, source.values, time_s)
             else:
                 values = self.manager._evaluate_source(
-                    binding, np.array([time_s]), positions=item.positions, axes=item.axes,
+                    binding, np.array([time_s]), positions=item.positions,
                 )[0]
             if (
-                values.shape != (len(item.positions), 6)
+                values.shape != (len(binding.targets), 6)
                 or np.iscomplexobj(values)
                 or not np.all(np.isfinite(values))
             ):
@@ -595,26 +534,18 @@ class PreparedMechanics:
             disabled_sources=self.disabled_sources,
             time_series=time_series,
         )
-        upload_into(self.context, self.sample_values, self.raw_values.ravel())
-        if self.native_sources:
-            self.context.kernels.mechanics_sources_mixed(
-                n=len(self.names),
-                source_starts=self.source_starts,
-                source_rows=self.source_rows,
-                source_data=self.source_data,
-                sample_values=self.sample_values,
-                time_s=time_s,
-                time_s_error=time_s_error,
-                dynamic_local=self.dynamic_local,
-            )
-        else:
-            self.context.kernels.mechanics_source_values(
-                n=len(self.names),
-                source_starts=self.source_starts,
-                source_rows=self.source_rows,
-                values=self.sample_values,
-                dynamic_local=self.dynamic_local,
-            )
+        if self.host_sources:
+            upload_into(self.context, self.sample_values, self.raw_values.ravel())
+        self.context.kernels.mechanics_sources(
+            n=len(self.names),
+            source_starts=self.source_starts,
+            source_rows=self.source_rows,
+            source_data=self.source_data,
+            sample_values=self.sample_values,
+            time_s=time_s,
+            time_s_error=time_s_error,
+            dynamic_local=self.dynamic_local,
+        )
         self._apply_kernels()
         self.view._remember_applied(
             time_s,

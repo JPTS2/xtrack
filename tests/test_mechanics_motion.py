@@ -10,9 +10,9 @@ import xtrack as xt
 def test_measured_total_poses_are_converted_into_finite_mount_motion():
     env = xt.Environment()
     mech = env.mechanics
-    parent = mech.new_girder('parent', anchor=xt.Frame.from_survey_angles(X=500., psi=.2))
+    parent = mech.new_girder('parent', at=xt.Frame.from_survey_angles(X=500., psi=.2))
     child = mech.new_body('child', parent=parent,
-                          mount=xt.Frame.from_survey_angles(Y=.45, Z=2., phi=.15))
+                          offset=xt.Frame.from_survey_angles(Y=.45, Z=2., phi=.15))
     parent.installation.shift_y = .005
     parent.installation.rot_s_rad = .025
     child.installation.shift_x = .004
@@ -55,7 +55,7 @@ def test_relative_record_reconstructs_total_finite_offset_at_the_carried_port():
 
 def test_angular_units_and_noncommuting_source_composition():
     env = xt.Environment()
-    env.mechanics.new_girder('body', anchor=xt.Frame())
+    env.mechanics.new_girder('body', at=xt.Frame())
     with pytest.raises(ValueError, match='unit'):
         env.mechanics.add_source('bad', xt.mechanics.Harmonic(.2, 0, np.pi/2), targets=['body'], component='yaw')
     for name, component, amplitude in [('pitch', 'pitch', .2), ('yaw', 'yaw', .3)]:
@@ -68,25 +68,6 @@ def test_angular_units_and_noncommuting_source_composition():
     table = record.get_table('body')
     np.testing.assert_allclose(xt.Frame.from_survey_angles(phi=table.rot_x_rad[0],
         theta=table.rot_y_rad[0], psi=table.rot_s_rad[0]).matrix, expected.matrix, atol=1e-15)
-
-
-def test_rigid_fit_recovers_known_finite_transform_and_reports_deformation():
-    feet = np.array([[-.3, -.5, -1], [.3, -.5, -1], [-.3, -.5, 1], [.3, -.5, 1.]])
-    frame = xt.Frame.from_survey_angles(X=12, Y=2, Z=-3, theta=.7, psi=.1)
-    delta = xt.Frame.from_survey_angles(X=.002, Y=.003, Z=-.001, phi=.02, theta=.03, psi=-.01)
-    positions = feet @ frame.matrix[:3, :3].T + frame.XYZ
-    moved = feet @ (frame @ delta).matrix[:3, :3].T + (frame @ delta).XYZ
-    values = np.broadcast_to(moved-positions, (2, 4, 3)).copy()
-    field = xt.mechanics.FieldMotion([0., 1.], positions, values)
-    motion, residual = field.fit_rigid_bodies(frames=[frame], feet_local_m=feet)
-    np.testing.assert_allclose(motion.values[0, 0], [.002, .003, -.001, .02, .03, -.01], atol=2e-14)
-    assert residual.max() < 1e-14
-    values[0, 0, 1] += 1e-3
-    distorted = xt.mechanics.FieldMotion([0., 1.], positions, values)
-    _, residual = distorted.fit_rigid_bodies(frames=[frame], feet_local_m=feet)
-    assert residual[0, 0] > 1e-5
-    with pytest.raises(ValueError, match='Collinear'):
-        field.fit_rigid_bodies(frames=[frame], feet_local_m=[[0, 0, -1], [0, 0, 0], [0, 0, 1]])
 
 
 def test_loaded_response_matches_force_equilibrium_and_exact_cascade():
@@ -146,8 +127,9 @@ def test_matrix_filter_phase_and_causal_block_state():
 
 
 def test_continuous_ground_field_subset_and_chunks_are_the_same_process():
-    source = xt.mechanics.SpectralGroundMotion([0, 1, 2, 10, 12], [0, 0, 1e-18, 1e-18, 0],
-                                               seed=956, correlation_length_m=20, n_modes=128)
+    scalar = xt.mechanics.PSD([0, 1, 2, 10, 12], [0, 0, 1e-18, 1e-18, 0], seed=956,
+                              correlation_length_m=20, method='modes', n_modes=128)
+    source = xt.mechanics.VectorGroundMotion((None, scalar, None))
     positions = np.array([[0., 0, 0], [2., 0, 0], [40., 0, 0]])
     times = np.arange(100)/128
     whole = source.evaluate(times, positions)
@@ -155,19 +137,17 @@ def test_continuous_ground_field_subset_and_chunks_are_the_same_process():
     np.testing.assert_allclose(chunks, whole, atol=1e-22, rtol=0)
     np.testing.assert_allclose(source.evaluate(times, positions[[2, 0]]), whole[:, [2, 0]], atol=1e-22, rtol=0)
     field = xt.mechanics.sample_field(source, time_s=times, positions_m=positions)
-    np.testing.assert_allclose(field.values[..., 1], whole, atol=1e-22)
-    with pytest.raises(ValueError, match='workspace'):
-        xt.mechanics.sample_field(source, time_s=times, positions_m=positions, max_memory_bytes=1000)
+    np.testing.assert_allclose(field.values, whole, atol=1e-22)
 
 
-def test_located_source_delay_gain_and_regional_seed_contract():
-    source = xt.mechanics.LocatedSource(xt.mechanics.Harmonic(1e-8, 5), (0, 0, 0), 10, 100)
+def test_located_source_delay_gain_and_vector_seed_contract():
+    source = xt.mechanics.PointSource(xt.mechanics.Harmonic(1e-8, 5), (0, 0, 0), 10, 100)
     positions = np.array([[0., 0, 0], [10., 0, 0]])
     actual = source.evaluate(np.array([.05]), positions)
     np.testing.assert_allclose(actual[0, :, 1], [1e-8, -1e-8*np.exp(-1)], atol=1e-22)
-    background = xt.mechanics.SpectralGroundMotion([0, 1, 2], [0, 1e-18, 0], 5, 10, 32)
+    background = xt.mechanics.PSD([0, 1, 2], [0, 1e-18, 0], 5, 10, method='modes', n_modes=32)
     with pytest.raises(ValueError, match='distinct seeds'):
-        xt.mechanics.RegionalGroundMotion(background, (xt.mechanics.GaussianRegion(background, (0,0,0), 10),))
+        xt.mechanics.VectorGroundMotion((background, background, None))
 
 
 def test_adopted_reference_installation_and_dynamic_seeds_are_independent():
@@ -181,7 +161,7 @@ def test_adopted_reference_installation_and_dynamic_seeds_are_independent():
         installation.apply(env.mechanics)
         expected = installation.values.copy()
         # Dynamic source seeds do not enter the static generator.
-        source = xt.mechanics.DisplacementPSD([0,1,2], [0,1e-18,0], dynamic_seed)
+        source = xt.mechanics.PSD([0,1,2], [0,1e-18,0], dynamic_seed)
         source.evaluate(np.arange(128)/64, np.zeros((1,3)))
         np.testing.assert_array_equal(env.mechanics.generate_installation_errors(
             seed=956, translation_sigma_m=(1e-5,2e-5,0)).values, expected)
@@ -206,7 +186,7 @@ def test_adopted_reference_installation_and_dynamic_seeds_are_independent():
 def test_installation_draw_identity_groups_and_subset_stability():
     env = xt.Environment()
     for name in ('a','b','c'):
-        env.mechanics.new_girder(name, anchor=xt.Frame())
+        env.mechanics.new_girder(name, at=xt.Frame())
     args = dict(seed=956, translation_sigma_m=(1e-4,1e-4,1e-4), rotation_sigma_rad=(1e-6,1e-6,1e-6))
     all_errors = env.mechanics.generate_installation_errors(**args)
     subset = env.mechanics.generate_installation_errors(**args, bodies=['c','a'])
@@ -229,7 +209,7 @@ def test_pickup_projection_is_rigid_covariant_with_offset_roll_and_pitch():
 
 def test_survey_separates_three_position_classes_without_writes():
     env = xt.Environment()
-    body = env.mechanics.new_girder('g',anchor=xt.Frame())
+    body = env.mechanics.new_girder('g',at=xt.Frame())
     body.shift_y = 1e-3
     body.installation.shift_y = 2e-5
     env.mechanics.add_source('tone',xt.mechanics.Harmonic(1e-8,0,np.pi/2),targets=['g'])
@@ -300,11 +280,8 @@ def test_finite_rigid_port_transport_includes_lever_arm_and_axes():
 
 def test_vector_field_seed_ownership_projection_and_roundtrip():
     from xtrack.mechanics.sources import encode_source,decode_source
-    background = xt.mechanics.SpectralGroundMotion([0,1,2],[0,1e-18,0],5,10,32)
-    regional = xt.mechanics.RegionalGroundMotion(background,())
-    with pytest.raises(ValueError,match='distinct seeds'):
-        xt.mechanics.VectorGroundMotion((background,regional,None))
-    source = xt.mechanics.VectorGroundMotion((None,regional,None))
+    background = xt.mechanics.PSD([0,1,2],[0,1e-18,0],5,10,method='modes',n_modes=32)
+    source = xt.mechanics.VectorGroundMotion((None,background,None))
     copied = decode_source(encode_source(source))
     times = np.arange(100)/128
     frame = xt.Frame.from_survey_angles(theta=.3,psi=.1)
@@ -323,22 +300,25 @@ def test_rigid_record_serializes_and_psd_band_edge_is_not_silently_truncated():
     copied = decode_source(json.loads(json.dumps(encode_source(record))))
     np.testing.assert_array_equal(copied.values,record.values)
     assert copied.target_names == record.target_names
-    source = xt.mechanics.DisplacementPSD([0,1,40,60],[0,1e-18,1e-18,0],5)
+    source = xt.mechanics.PSD([0,1,40,60],[0,1e-18,1e-18,0],5)
     with pytest.raises(ValueError,match='Nyquist'):
         source.evaluate(np.arange(1024)/100,np.zeros((1,3)))
 
 
-def test_support_contacts_are_owned_immutable_geometry_and_survive_copy():
+def test_supports_are_owned_immutable_geometry_and_survive_copy():
     env = xt.Environment()
-    feet = np.array([[-.3,-.5,-1],[.3,-.5,-1],[-.3,-.5,1],[.3,-.5,1]])
-    body = env.mechanics.new_girder('g',anchor=xt.Frame.from_survey_angles(X=2,Z=3,theta=.2),feet_local_m=feet)
-    before = body.nominal_feet_m.copy()
-    feet[:] = 99
-    np.testing.assert_array_equal(body.nominal_feet_m,before)
+    columns = dict(x=np.array([-.3,.3,-.3,.3]),y=np.full(4,-.5),s=np.array([-1.,-1,1,1]))
+    body = env.mechanics.new_girder('g',at=xt.Frame.from_survey_angles(X=2,Z=3,theta=.2),
+                                    supports=columns)
+    before = body.supports
+    columns['x'][:] = 99
+    for key in before._col_names:
+        np.testing.assert_array_equal(body.supports[key],before[key])
     with pytest.raises(ValueError):
-        body.feet_local_m[0,0] = 10
+        body._supports[0,0] = 10
     copied = env.copy(with_progress=False)
-    np.testing.assert_array_equal(copied.mechanics['g'].nominal_feet_m,before)
+    for key in before._col_names:
+        np.testing.assert_array_equal(copied.mechanics['g'].supports[key],before[key])
 
 
 def test_located_psd_requires_a_joint_record_before_automatic_tracking():
@@ -346,8 +326,8 @@ def test_located_psd_requires_a_joint_record_before_automatic_tracking():
     env.new('q',xt.Quadrupole,length=1,k1=0)
     line = env.new_line(name='line',components=['q'])
     line.mechanics.new_girder('g',elements=['q'])
-    source = xt.mechanics.LocatedSource(
-        xt.mechanics.DisplacementPSD([0,1,2,10,12],[0,0,1e-18,1e-18,0],956),
+    source = xt.mechanics.PointSource(
+        xt.mechanics.PSD([0,1,2,10,12],[0,0,1e-18,1e-18,0],956),
         (0,0,0),10,100)
     env.mechanics.add_source('pump',source,targets=['g'])
     with pytest.raises(ValueError,match='compute_time_series'):
@@ -365,7 +345,8 @@ def test_plot_body_view_focuses_contacts_instead_of_full_line():
     env.new('q',xt.Quadrupole,length=1,k1=0)
     env.new('d',xt.Drift,length=100)
     line = env.new_line(name='line',components=['q','d'])
-    line.mechanics.new_girder('g',elements=['q'],feet_local_m=[[-.3,-.5,-1],[.3,-.5,1]])
+    line.mechanics.new_girder('g',elements=['q'],
+                               supports=dict(x=[-.3,.3],y=[-.5,-.5],s=[-1.,1.]))
     fig,(layout,_) = env.mechanics.plot(line=line,view='bodies')
     assert np.diff(layout.get_ylim())[0] < 5
     assert len(fig._mechanics_geometry) == 3  # contacts and physical element span
@@ -399,7 +380,7 @@ def test_dynamic_plot_baseline_excludes_installation():
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     env = xt.Environment()
-    body = env.mechanics.new_girder('girder',anchor=xt.Frame())
+    body = env.mechanics.new_girder('girder',at=xt.Frame())
     body.installation.shift_y = 3e-6
     env.mechanics.add_source('tone',xt.mechanics.Harmonic(2e-8,0,np.pi/2),targets='girder')
     fig,(axis,_) = env.mechanics.plot(bodies='girder',baseline='static',displacement_scale=1e6,view='bodies')

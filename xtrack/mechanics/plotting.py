@@ -194,8 +194,8 @@ def plot_motion(
     index_by_name = {name: i for i, name in enumerate(survey.name)}
     for name, index in index_by_name.items():
         body = manager[name]
-        if body.feet_local_m is not None:
-            for foot in body.feet_local_m:
+        if body._supports is not None:
+            for foot in body._supports[:, :3]:
                 geometry.append((index, np.array([np.zeros(3), foot])))
     if line is not None:
         line_view = manager.for_line(line)

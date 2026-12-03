@@ -7,8 +7,8 @@ import xtrack as xt
 def test_installation_cases_replace_only_named_bodies():
     """Partial cases preserve other bodies and replace all selected coordinates."""
     mech = xt.Environment().mechanics
-    girder = mech.new_girder('girder', anchor=xt.Frame())
-    magnet = mech.new_body('magnet', parent=girder, mount=xt.Frame().translate_s(1.))
+    girder = mech.new_girder('girder', at=xt.Frame())
+    magnet = mech.new_body('magnet', parent=girder, offset=xt.Frame().translate_s(1.))
     girder.shift_y = 1e-6
     xt.mechanics.InstallationErrors('girder', [[0., 2e-6, 0., 0., 0., 0.]]).apply(mech)
     first = xt.mechanics.InstallationErrors('magnet', [[0., .3e-6, 0., 0., 0., .01]])
@@ -28,11 +28,11 @@ def test_installation_cases_replace_only_named_bodies():
 def test_survey_installation_round_trip_with_nested_mounts(use_fiducials):
     """Absolute poses resolve selected parents first and preserve other mounts."""
     mech = xt.Environment().mechanics
-    girder = mech.new_girder('girder', anchor=xt.Frame.from_survey_angles(
+    girder = mech.new_girder('girder', at=xt.Frame.from_survey_angles(
         X=12., Y=.5, Z=30., theta=.3, phi=.1, psi=-.2))
-    mount = mech.new_body('mount', parent=girder, mount=xt.Frame.from_survey_angles(
+    mount = mech.new_body('mount', parent=girder, offset=xt.Frame.from_survey_angles(
         X=.2, Y=.4, Z=1.2, theta=-.1, psi=.15))
-    magnet = mech.new_body('magnet', parent=mount, mount=xt.Frame.from_survey_angles(
+    magnet = mech.new_body('magnet', parent=mount, offset=xt.Frame.from_survey_angles(
         Y=.2, Z=.1, phi=.08))
     girder.rot_s_rad = .02
     magnet.shift_x = .003
@@ -81,9 +81,9 @@ def test_survey_installation_round_trip_with_nested_mounts(use_fiducials):
 def test_position_only_survey_retains_carried_orientation(use_fiducial):
     """A position-only child survey must not cancel its parent's rotation."""
     mech = xt.Environment().mechanics
-    girder = mech.new_girder('girder', anchor=xt.Frame.from_survey_angles(
+    girder = mech.new_girder('girder', at=xt.Frame.from_survey_angles(
         X=4., Y=2., Z=8., theta=.6, phi=.1))
-    magnet = mech.new_body('magnet', parent=girder, mount=xt.Frame.from_survey_angles(
+    magnet = mech.new_body('magnet', parent=girder, offset=xt.Frame.from_survey_angles(
         Z=1.5, Y=.2, psi=.2))
     girder.installation.rot_x_rad = .03
     girder.installation.shift_y = .004
@@ -118,7 +118,7 @@ def test_position_only_survey_retains_carried_orientation(use_fiducial):
 def test_survey_installation_rejects_invalid_input_without_writes(updates):
     """Invalid world survey inputs are rejected before any static changes."""
     mech = xt.Environment().mechanics
-    girder = mech.new_girder('girder', anchor=xt.Frame())
+    girder = mech.new_girder('girder', at=xt.Frame())
     girder.installation.shift_y = .02
     data = dict(name=['girder'], X=[0.], Y=[0.], Z=[0.])
     data.update(updates)
@@ -129,11 +129,11 @@ def test_survey_installation_rejects_invalid_input_without_writes(updates):
 
 
 @pytest.mark.parametrize('anchor, station', [
-    ('start', 0.), ('center', 1.), ('centre', 1.), ('end', 2.),
+    ('q1@start', 0.), (None, 1.), ('gap@centre', 1.), ('q2@end', 2.),
     ('q2@start', 1.5), ('q1@end', .5),
 ])
 def test_composer_style_body_anchors(anchor, station):
-    """The span/element shortcuts resolve nominal surveyed world frames."""
+    """The default span and element references resolve surveyed world frames."""
     env = xt.Environment()
     env.new('q1', xt.Quadrupole, length=.5)
     env.new('gap', xt.Drift, length=1.)
@@ -141,7 +141,7 @@ def test_composer_style_body_anchors(anchor, station):
     line = env.new_line(components=['q1', 'gap', 'q2'])
     reference = xt.Frame.from_survey_angles(X=12., Y=.8, Z=30., theta=.3, psi=.1)
     line.mechanics.set_reference_frame(reference)
-    girder = line.mechanics.new_girder('g', elements=['q2', 'q1'], anchor=anchor)
+    girder = line.mechanics.new_girder('g', elements=['q2', 'q1'], at=anchor)
     expected = reference.copy().translate_s(station)
     np.testing.assert_allclose(girder.nominal_frame.matrix, expected.matrix,
                                atol=5e-15, rtol=0)
@@ -158,7 +158,7 @@ def test_survey_face_measurement_retains_center_anchor(survey_at, distance):
     env.new('unused', xt.Drift, length=1.)
     unused_line = env.new_line(components=['unused'])
     unused_line.mechanics  # An unattached view must not affect anchor resolution.
-    body = line.mechanics.new_girder('g', elements=['q'], anchor='center')
+    body = line.mechanics.new_girder('g', elements=['q'])
     mech = env.mechanics
     expected = xt.mechanics.InstallationErrors('g', [[.001, .002, -.003, .03, .02, -.01]])
     expected.apply(mech)
@@ -176,7 +176,7 @@ def test_survey_face_measurement_retains_center_anchor(survey_at, distance):
 
 def test_survey_face_shortcut_requires_known_span():
     mech = xt.Environment().mechanics
-    mech.new_girder('g', anchor=xt.Frame())
+    mech.new_girder('g', at=xt.Frame())
     survey = dict(name=['g'], X=[0.], Y=[0.], Z=[0.])
     with pytest.raises(ValueError, match='explicit body-local measurement Frame'):
         mech.installation_errors_from_survey(survey, survey_at='start')
@@ -188,11 +188,11 @@ def test_same_face_measurement_with_different_rotation_anchors():
         X=.0001, Y=.0002, Z=.0003, phi=.02, theta=-.01, psi=.03)
     survey = dict(name=['g'], **{key: [getattr(measured, key)]
                   for key in ('X', 'Y', 'Z', 'phi', 'theta', 'psi')})
-    for anchor in ('start', 'center', 'end'):
+    for anchor in ('q@start', None, 'q@end'):
         env = xt.Environment()
         env.new('q', xt.Quadrupole, length=.5, shift_y=.2e-3)
         line = env.new_line(components=['q'])
-        line.mechanics.new_girder('g', elements=['q'], anchor=anchor)
+        line.mechanics.new_girder('g', elements=['q'], at=anchor)
         mech = env.mechanics
         case = mech.installation_errors_from_survey(survey, survey_at='start')
         case.apply(mech)
@@ -230,9 +230,9 @@ def test_shared_body_survey_point_requires_unambiguous_traversal():
 def test_installation_snapshot_patch_correction_and_reset():
     """Staged cases, sparse patches and reset leave the other layers intact."""
     mech = xt.Environment().mechanics
-    g = mech.new_girder('g', anchor=xt.Frame())
-    q = mech.new_body('q', parent=g, mount=xt.Frame().translate_s(1.))
-    bpm = mech.new_body('bpm', parent=q, mount=xt.Frame().translate_s(.2))
+    g = mech.new_girder('g', at=xt.Frame())
+    q = mech.new_body('q', parent=g, offset=xt.Frame().translate_s(1.))
+    bpm = mech.new_body('bpm', parent=q, offset=xt.Frame().translate_s(.2))
     g.shift_y = .5e-6
     for name, dy, roll in [('g', 2e-6, 0.), ('q', .3e-6, 1e-5), ('bpm', -.4e-6, 0.)]:
         xt.mechanics.InstallationErrors(name, [[0., dy, 0., 0., 0., roll]]).apply(mech)

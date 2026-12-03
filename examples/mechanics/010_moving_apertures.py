@@ -89,14 +89,14 @@ for policy in labels:
     ########################################
     mech = env.mechanics
     line.mechanics.adopt_reference()
-    girder = mech.new_girder('girder', anchor = xt.Frame.from_survey_angles(
+    girder = mech.new_girder('girder', at = xt.Frame.from_survey_angles(
         Y = -.6, Z = .75 + QUAD_LENGTH_M))
     half_spacing_m = (QUAD_LENGTH_M + .5) / 2
-    magnet = mech.new_body('magnet1', parent = girder,
-        mount = xt.Frame.from_survey_angles(Y = .6, Z = -half_spacing_m),
+    magnet = mech.new_body('magnet1', parent = girder, at = 'parent',
+        offset = xt.Frame.from_survey_angles(Y = .6, Z = -half_spacing_m),
         elements = ['q1'], line = line, kind = 'magnet')
-    mech.new_body('magnet2', parent = girder,
-        mount = xt.Frame.from_survey_angles(Y = .6, Z = half_spacing_m),
+    mech.new_body('magnet2', parent = girder, at = 'parent',
+        offset = xt.Frame.from_survey_angles(Y = .6, Z = half_spacing_m),
         elements = ['q2'], line = line, kind = 'magnet')
     girder.installation.shift_y = GIRDER_INSTALL_Y_M
     magnet.installation.shift_y = MAGNET_INSTALL_Y_M

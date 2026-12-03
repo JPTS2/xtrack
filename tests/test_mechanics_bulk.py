@@ -41,11 +41,13 @@ def test_bulk_resolves_one_survey_and_geometry_signature(monkeypatch):
     assert list(bodies) == ['first', 'second']
     assert bodies['first'].kind == 'girder'
     assert bodies['second'].kind == 'girder'
-    # Each group's centre uses entrance/exit in line order, not input order.
+    # The span runs from the q1 entrance to the b exit in line order, not
+    # input order; its centre s = 1.2 m lies 0.3 m into the 1.5 m bend.
     reference = survey(include_element_frames=True)
-    expected = (reference.get_frame('q1', which='ref_start').XYZ
-                + reference.get_frame('b', which='ref_end').XYZ)/2
-    np.testing.assert_array_equal(bodies['first'].nominal_frame.XYZ, expected)
+    expected = reference.get_frame('b', which='ref_start').copy().arc(
+        length=.3, angle=.03 * .3 / 1.5)
+    np.testing.assert_allclose(bodies['first'].nominal_frame.matrix, expected.matrix,
+                               atol=1e-15, rtol=0)
     assert list(line.mechanics._attachments) == ['q1', 'b', 'q2']
     assert list(env.mechanics.get_table().rows.match(kind='girder').name) == ['first', 'second']
     assert list(line.mechanics.get_table().rows.match(body='first').name) == ['q1', 'b']
@@ -105,9 +107,9 @@ def test_alignment_expressions_stay_owned_and_aliases_remain_rejected():
 
 def test_body_hierarchy_roundtrip_and_existing_parent():
     env, line = make_line()
-    parent = env.mechanics.new_girder('floor', anchor=xt.Frame())
+    parent = env.mechanics.new_girder('floor', at=xt.Frame())
     env.mechanics.new_girders({'g': {'elements': ['q1', 'b'], 'parent': parent,
-        'feet_local_m': [[-.3, -.5, -.5], [.3, -.5, .5]]}}, line=line)
+        'supports': dict(x=[-.3, .3], y=[-.5, -.5], s=[-.5, .5])}}, line=line)
     copied = env.copy()
     assert copied.mechanics['g'].parent == 'floor'
     assert copied.mechanics['g'].kind == 'girder'
@@ -118,7 +120,7 @@ def test_body_hierarchy_roundtrip_and_existing_parent():
 
 def test_bulk_magnet_children_have_one_survey_and_preserve_body_kinds(monkeypatch):
     env, line = make_line()
-    support = env.mechanics.new_girder('support', anchor=xt.Frame())
+    support = env.mechanics.new_girder('support', at=xt.Frame())
     calls = []
     survey = line.survey
     def measured_survey(*args, **kwargs):
@@ -196,8 +198,8 @@ def test_bulk_attach_existing_bodies_reverse_line(monkeypatch):
 ])
 def test_invalid_existing_body_batch_is_atomic(assignments):
     env, line = make_line()
-    env.mechanics.new_girder('g1', anchor=xt.Frame())
-    env.mechanics.new_girder('g2', anchor=xt.Frame())
+    env.mechanics.new_girder('g1', at=xt.Frame())
+    env.mechanics.new_girder('g2', at=xt.Frame())
     revision = env.mechanics._revision
     with pytest.raises(ValueError):
         line.mechanics.attach_bodies(assignments)
@@ -221,7 +223,7 @@ def test_bulk_survey_placements_and_common_local_anchor_offset(monkeypatch):
     monkeypatch.setattr(line, 'survey', counted_survey)
     girders = line.mechanics.new_girders(
         {'g1': dict(at='d@center'), 'g2': dict(at='q2@centre')},
-        anchor_offset=(0., -1., 0.))
+        offset=(0., -1., 0.))
     assert len(calls) == 1
     assert not line.mechanics._attachments
     # A drift can locate the physical support without claiming its alignment.
@@ -233,8 +235,8 @@ def test_bulk_survey_placements_and_common_local_anchor_offset(monkeypatch):
     magnets = line.mechanics.new_bodies({
         'm1': dict(elements=['q1'], parent=girders['g1']),
         'm2': dict(elements=['q2'], parent=girders['g2'],
-                   anchor_offset=(.03, -.3, .01)),
-    }, kind='magnet', anchor_offset=(0., -.2, 0.))
+                   offset=(.03, -.3, .01)),
+    }, kind='magnet', offset=(0., -.2, 0.))
     assert len(calls) == 2
     assert list(line.mechanics._attachments) == ['q1', 'q2']
     for name, quad, offset in [
@@ -261,17 +263,17 @@ def test_survey_placement_and_invalid_offset_are_atomic():
     with pytest.raises(ValueError, match='finite XYZ'):
         line.mechanics.new_girders({
             'g1': dict(at='q1@center'),
-            'g2': dict(at='q2@center', anchor_offset=(0., np.nan, 0.)),
+            'g2': dict(at='q2@center', offset=(0., np.nan, 0.)),
         })
     assert not env.mechanics.bodies
     assert not line.mechanics._attachments
 
     stand = line.mechanics.new_girder(
-        'stand', at='q1@start', anchor_offset=(0., -1., 0.))
+        'stand', at='q1@start', offset=(0., -1., 0.))
     assert not line.mechanics._attachments
     magnet = env.mechanics.new_body(
         'magnet', elements=['q1'], line=line, parent=stand,
-        anchor_offset=(0., -.2, 0.))
+        offset=(0., -.2, 0.))
     np.testing.assert_allclose(magnet.nominal_frame.XYZ, [0., -.2, .2],
                                atol=2e-14, rtol=0)
     assert list(line.mechanics._attachments) == ['q1']
@@ -282,12 +284,12 @@ def test_body_first_bulk_construction_without_a_line():
     env = xt.Environment()
     mech = env.mechanics
     supports = mech.new_girders({
-        'stand1': dict(anchor=(0., -1., .25)),
-        'stand2': dict(anchor=(0., -1., 1.25)),
+        'stand1': dict(at=xt.Frame.from_survey_angles(X=0., Y=-1., Z=.25)),
+        'stand2': dict(at=xt.Frame.from_survey_angles(X=0., Y=-1., Z=1.25)),
     })
     magnets = mech.new_bodies({
-        'm1': dict(parent=supports['stand1'], mount=(0., .8, 0.)),
-        'm2': dict(parent=supports['stand2'], mount=(0., .8, 0.)),
+        'm1': dict(parent=supports['stand1'], offset=(0., .8, 0.)),
+        'm2': dict(parent=supports['stand2'], offset=(0., .8, 0.)),
     }, kind='magnet')
     assert not env.lines
     env.new('q1', xt.Quadrupole, length=.5)
@@ -317,7 +319,7 @@ def test_survey_placement_and_attachment_share_one_survey(monkeypatch):
         's': dict(at='d@center'),
         'm1': dict(at='q1@center', elements=['q1']),
         'm2': dict(at='q2@end', elements=['q2']),
-    }, anchor_offset=(0., -.2, 0.))
+    }, offset=(0., -.2, 0.))
     assert len(count) == 1
     assert list(line.mechanics._attachments) == ['q1', 'q2']
     np.testing.assert_allclose(bodies['s'].nominal_frame.XYZ, [0., -.2, .65])
@@ -350,10 +352,10 @@ def test_at_requires_explicit_occurrence_and_unambiguous_placement():
     line = env.new_line(components=['d', 'd'])
     with pytest.raises(ValueError, match='unique survey occurrence'):
         line.mechanics.new_girder('g', at='d@center')
-    with pytest.raises(ValueError, match='Specify at'):
-        line.mechanics.new_girder('g', at='d::1@center', anchor=xt.Frame())
-    with pytest.raises(ValueError, match='Specify at'):
-        line.mechanics.new_girder('g', at='d::1@center', anchor='center')
+    with pytest.raises(ValueError, match='element@start'):
+        line.mechanics.new_girder('g', at='d::1')
+    with pytest.raises(ValueError, match='xt.Frame'):
+        line.mechanics.new_girder('g', at=(0., 0., .75))
     assert not env.mechanics.bodies
     body = line.mechanics.new_girder('g', at='d::1@center')
     np.testing.assert_allclose(body.nominal_frame.XYZ, [0., 0., .75])
@@ -375,7 +377,7 @@ def test_native_inventory_tables_define_and_attach_separately(monkeypatch):
     supports = xt.Table(dict(
         name=np.array(['g1', 'g2']),
         at=np.array(['q1@center', 'q2@center']),
-        anchor_offset_y=np.array([-1., -.8]),
+        offset_y=np.array([-1., -.8]),
         parent=np.array(['', '']),
     ))
     girders = view.new_girders(supports)
@@ -383,7 +385,7 @@ def test_native_inventory_tables_define_and_attach_separately(monkeypatch):
         name=np.array(['m1', 'm2']),
         parent=np.array(['g1', 'g2']),
         at=np.array(['q1@center', 'q2@center']),
-        anchor_offset_y=np.array([-.2, -.3]),
+        offset_y=np.array([-.2, -.3]),
     ))
     bodies = view.new_bodies(magnets, kind='magnet')
     assert len(calls) == 2
@@ -422,15 +424,16 @@ def test_inventory_tables_validate_before_writing():
     assert not view._attachments
     conflicting_offsets = xt.Table(dict(
         name=np.array(['g']), at=np.array(['q1@center']),
-        anchor_offset=np.array([[0., -1., 0.]]),
-        anchor_offset_y=np.array([-1.])))
+        offset=np.array([[0., -1., 0.]]),
+        offset_y=np.array([-1.])))
     with pytest.raises(ValueError, match='not both'):
         view.new_girders(conflicting_offsets)
     assert not env.mechanics.bodies
 
     table = xt.Table(dict(
-        name=np.array(['g']), anchor=np.array([[0., -1., .2]])))
-    env.mechanics.new_girders(table)
+        name=np.array(['g']), X=np.array([0.]), Y=np.array([-1.]), Z=np.array([.2])))
+    np.testing.assert_array_equal(env.mechanics.new_girders(table)['g'].nominal_frame.XYZ,
+                                  [0., -1., .2])
     for elements, bodies in [
         (['q1', 'q2'], ['g', 'missing']),
         (['q1', 'q1'], ['g', 'g']),

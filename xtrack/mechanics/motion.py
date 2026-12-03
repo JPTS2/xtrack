@@ -387,10 +387,6 @@ class ModalMotion:
         return (self.time_s.nbytes + self.amplitudes.nbytes + self.mode_shapes.nbytes
                 + (0 if groups is None else groups.nbytes))
 
-    def workspace_bytes(self, n_times, n_targets):
-        group_count = 1 if self.amplitude_groups is None else self.amplitudes.shape[1]
-        return 8 * n_times * len(self.mode_names) * (4 * group_count + n_targets)
-
     def evaluate(self, time_s, positions_m):
         if len(positions_m) != len(self.target_names):
             raise ValueError('Modal motion channels must match source targets')
@@ -475,218 +471,121 @@ class FieldMotion:
             )
         return FieldMotion(self.time_s, self.positions_m, self.values + other.values)
 
-    def fit_rigid_bodies(self, *, frames, feet_local_m, target_names=(), weights=None):
-        """Weighted Kabsch fit of sampled contacts, not a force/dynamics model.
 
-        Receivers are ordered body-major then foot-major. At least three
-        noncollinear feet per body are needed to determine all rotations.
-        Returns (RigidMotion, residual_rms_m), including deformation residuals.
-        """
-        frames = checked_frames(frames)
-        if np.iscomplexobj(feet_local_m) or np.iscomplexobj(weights):
-            raise ValueError('Support contacts and weights must be real')
-        feet = np.asarray(feet_local_m, dtype=float)
-        if feet.ndim == 2:
-            feet = np.broadcast_to(feet, (len(frames), *feet.shape))
-        if (
-            feet.ndim != 3
-            or feet.shape[0] != len(frames)
-            or feet.shape[2] != 3
-            or feet.shape[1] < 3
-            or frames.shape != (len(feet), 4, 4)
-            or not np.all(np.isfinite(feet))
-        ):
-            raise ValueError(
-                'Use proper body frames and at least three finite feet per body'
-            )
-        count = feet.shape[1]
-        weight = np.ones(count) if weights is None else np.asarray(weights, dtype=float)
-        if (
-            weight.shape != (count,)
-            or np.any(weight <= 0)
-            or not np.all(np.isfinite(weight))
-        ):
-            raise ValueError('Foot weights must be finite and positive')
-        weight = weight / weight.sum()
-        center = np.einsum('j,bjk->bk', weight, feet)
-        centered = feet - center[:, None, :]
-        if np.any(np.linalg.matrix_rank(centered) < 2):
-            raise ValueError('Collinear feet do not determine all rigid rotations')
-        receivers = (
-            np.einsum('bij,bfj->bfi', frames[:, :3, :3], feet) + frames[:, None, :3, 3]
-        )
-        if self.positions_m.shape != (len(frames) * count, 3) or not np.allclose(
-            receivers.reshape(-1, 3), self.positions_m, atol=1e-10, rtol=0
-        ):
-            raise ValueError(
-                'Field receivers must match body-major nominal foot positions'
-            )
-        displacements = self.values.reshape(len(self.time_s), len(frames), count, 3)
-        local = feet[None] + np.einsum(
-            'bji,tbfj->tbfi', frames[:, :3, :3], displacements
-        )
-        moved_center = np.einsum('f,tbfj->tbj', weight, local)
-        covariance = np.einsum(
-            'bfi,tbfj,f->tbij', centered, local - moved_center[:, :, None], weight
-        )
-        uu, _, vh = np.linalg.svd(covariance)
-        correction = np.broadcast_to(np.eye(3), covariance.shape).copy()
-        correction[..., 2, 2] = np.linalg.det(
-            np.swapaxes(vh, -1, -2) @ np.swapaxes(uu, -1, -2)
-        )
-        rotation = np.swapaxes(vh, -1, -2) @ correction @ np.swapaxes(uu, -1, -2)
-        translation = moved_center - np.einsum('tbij,bj->tbi', rotation, center)
-        fitted = np.einsum('tbij,bfj->tbfi', rotation, feet) + translation[:, :, None]
-        residual = np.sqrt(
-            np.einsum('tbfi,tbfi,f->tb', fitted - local, fitted - local, weight)
-        )
-        return RigidMotion(
-            self.time_s,
-            np.concatenate((translation, angles_from_matrix(rotation)), axis=-1),
-            target_names,
-        ), residual
+def sample_field(source, *, time_s, positions_m):
+    """Sample one world displacement field (times, receivers, XYZ) [m] jointly.
 
-
-def sample_field(
-    source,
-    *,
-    time_s,
-    positions_m,
-    polarization=(0.0, 1.0, 0.0),
-    max_memory_bytes=128 * 1024**2,
-):
-    """Sample one joint field at all receivers; scalar sources use polarization.
-
-    A scalar source may supply one shared waveform (times,) or separate
-    waveforms (times, receivers).
-    This bounded host reference does not allocate a GPU time-by-body history.
-    DisplacementPSD has dense spatial cost; account for that workspace too.
+    A scalar field becomes world displacement as a component of
+    VectorGroundMotion. The result holds every time at every receiver on the
+    host; an FFT PSD also has dense spatial cost.
     """
-    from .sources import _scalar_displacement_samples
-
     times, positions = checked_times(time_s), frozen_array(positions_m)
     if positions.ndim != 2 or positions.shape[1] != 3 or not len(positions):
         raise ValueError('Use nonempty receiver XYZ positions')
+    if getattr(source, 'frame', None) != 'world':
+        raise ValueError(
+            'Sample a world displacement field; wrap scalar fields in VectorGroundMotion')
     if getattr(source, 'unit', 'm') != 'm':
         raise ValueError('A ground field requires displacement [m], not angular input')
     channels = len(positions)
-    estimate = 112 * len(times) * channels + getattr(
-        source, 'workspace_bytes', lambda nt, nr: 0
-    )(len(times), channels)
-    if (
-        not isinstance(max_memory_bytes, int)
-        or max_memory_bytes <= 0
-        or estimate > max_memory_bytes
-    ):
-        raise ValueError(
-            f'Estimated field workspace {estimate} bytes exceeds max_memory_bytes'
-        )
     values = np.asarray(source.evaluate(time_s=times, positions_m=positions))
-    if values.shape in ((len(times),), (len(times), channels)):
-        values = _scalar_displacement_samples(values, times, positions)
-        if np.iscomplexobj(polarization):
-            raise ValueError('World polarization must be real')
-        vector = np.asarray(polarization, dtype=float)
-        if (
-            vector.shape != (3,)
-            or not np.all(np.isfinite(vector))
-            or np.linalg.norm(vector) == 0
-        ):
-            raise ValueError('Use a finite nonzero world polarization')
-        values = values[..., None] * (vector / np.linalg.norm(vector))
-    elif getattr(source, 'frame', None) != 'world':
-        raise ValueError('A vector displacement source must declare frame=world')
+    if values.shape != (len(times), channels, 3):
+        raise ValueError('A world field must return shape (times, receivers, 3)')
     return FieldMotion(times, positions, values)
 
 
-def _compute_support_motion(source, bodies, *, time_s, floor_tilt, max_memory_bytes):
-    """Small-displacement contact fit with floor tilt in unconstrained axes.
+SUPPORT_PAD_M = 1e-3
 
-    Sample all distinct contact positions together to retain spatial coherence.
-    The positional fit determines all observable rigid coordinates. Floor
-    tilt supplies rotations not determined by positions.
+
+def _patch_points(supports):
+    """Support points and their in-plane patch points, support-major.
+
+    Each support adds four points at +-pad along two tangents of its surface.
+    The square's second moment is isotropic in the plane, so the fit does not
+    depend on which tangents are chosen.
     """
-    from .local_deformations import rotation_increment
+    points, normals, pads = supports[:, :3], supports[:, 3:6], supports[:, 6]
+    other = np.where(np.abs(normals[:, :1]) < .9, [[1., 0., 0.]], [[0., 1., 0.]])
+    first = np.cross(normals, other)
+    first /= np.linalg.norm(first, axis=1, keepdims=True)
+    second = np.cross(normals, first)
+    offsets = np.stack([np.zeros_like(first), first, -first, second, -second], axis=1)
+    return (points[:, None] + pads[:, None, None] * offsets).reshape(-1, 3)
 
-    times = checked_times(time_s)
-    if floor_tilt not in ('auto', 'required', 'ignore'):
-        raise ValueError("floor_tilt must be 'auto', 'required' or 'ignore'")
 
-    frames = checked_frames([body.nominal_frame for body in bodies])
-    contacts = [np.zeros((1, 3)) if body.feet_local_m is None
-                else body.feet_local_m for body in bodies]
-    counts = np.array([len(feet) for feet in contacts])
-    positions = np.concatenate([
-        feet @ frame[:3, :3].T + frame[:3, 3]
-        for feet, frame in zip(contacts, frames)
-    ])
-    receivers, first_occurrence, inverse = np.unique(
-        positions, axis=0, return_index=True, return_inverse=True)
-    order = np.argsort(first_occurrence)
-    receivers = receivers[order]
-    inverse = np.argsort(order)[inverse]
-    # Reserve additional workspace beyond the guard in sample_field.
-    # Include the per-body finite rotation workspace as well as the output
-    # records and optional tilt values.
-    reserved = len(times) * (160 * len(bodies) + 160 * len(positions) + 512)
-    if not isinstance(max_memory_bytes, int) or max_memory_bytes <= reserved:
-        raise ValueError('Support motion exceeds max_memory_bytes')
-    field = sample_field(
-        source, time_s=times, positions_m=receivers,
-        max_memory_bytes=max_memory_bytes - reserved,
-    )
+@dataclass(frozen=True)
+class SupportOperator:
+    """Linear rigid response of one body to world displacement of its floor patches.
 
-    # Eliminate translation using the centroid. The remaining design matrix
-    # describes omega cross r in local right-handed rigid-body coordinates.
-    fits = []
-    for feet in contacts:
-        centroid = feet.mean(axis=0)
-        centered = feet - centroid
-        design = np.cross(np.eye(3)[:, None, :], centered[None, :, :])
-        design = design.reshape(3, -1).T
-        # Use the same numerical rank for the inverse and the null space.
-        singular_values = np.linalg.svd(design, compute_uv=False)
-        rank = np.count_nonzero(singular_values > 1e-12 * singular_values[0])
-        inverse_design = np.linalg.pinv(design, rcond=1e-12)
-        missing_rotation = np.eye(3) - inverse_design @ design
-        fits.append((centroid, inverse_design, missing_rotation, rank))
+    The body follows the least-squares rigid motion of the patch points under
+    its supports. matrix maps world displacement at the world receivers to
+    body coordinates (x, y, s, pitch, yaw, roll) [m, rad]; the map is linear
+    to first order in the displacement.
+    """
 
-    need_tilt = any(rank < 3 for _, _, _, rank in fits)
-    tilt = None
-    if need_tilt and floor_tilt != 'ignore':
-        provider = getattr(source, 'evaluate_floor_tilt', None)
-        if provider is not None:
-            supplied = provider(time_s=times, positions_m=receivers)
-            if supplied is not None:
-                tilt = frozen_array(supplied)
-                if tilt.shape != field.values.shape:
-                    raise ValueError('Floor tilt must have shape (times, receivers, 3)')
-        if tilt is None and floor_tilt == 'required':
-            raise ValueError('The ground source does not supply floor tilt')
+    receivers: np.ndarray
+    matrix: np.ndarray
+    misfit: np.ndarray
 
-    values = np.zeros((len(times), len(bodies), 6))
-    residual = np.empty((len(times), len(bodies)))
-    first = 0
-    for ib, (feet, frame, fit, count) in enumerate(zip(contacts, frames, fits, counts)):
-        centroid, inverse_design, missing_rotation, rank = fit
-        indices = inverse[first:first + count]
-        first += count
+    @classmethod
+    def from_body(cls, frame, supports):
+        frame = np.asarray(frame)
         axes = frame[:3, :3]
-        displacement = field.values[:, indices] @ axes
-        mean = displacement.mean(axis=1)
-        centered = displacement - mean[:, None, :]
-        omega = centered.reshape(len(times), -1) @ inverse_design.T
-        if rank < 3 and tilt is not None:
-            reference = tilt[:, indices].mean(axis=1) @ axes
-            omega += reference @ missing_rotation.T
+        local = _patch_points(supports)
+        skew = np.zeros((len(local), 3, 3))
+        skew[:, 0, 1], skew[:, 0, 2], skew[:, 1, 2] = local[:, 2], -local[:, 1], local[:, 0]
+        skew -= np.swapaxes(skew, 1, 2)
+        # skew is -[p]x, so t + skew @ omega = t + omega x p.
+        design = np.concatenate(
+            [np.broadcast_to(np.eye(3), skew.shape), skew], axis=2).reshape(-1, 6)
+        if np.linalg.matrix_rank(design, tol=1e-12 * np.linalg.norm(design, 2)) < 6:
+            raise ValueError('Support patches do not determine a rigid motion')
+        fit = np.linalg.pinv(design, rcond=1e-12)
+        world_to_local = np.kron(np.eye(len(local)), axes.T)
+        # Misfit is evaluated at the support points, the first of each patch.
+        rows = (np.arange(0, len(local), 5)[:, None] * 3 + np.arange(3)).ravel()
+        misfit = (np.eye(len(design)) - design @ fit)[rows] @ world_to_local
         # Survey pitch has the opposite sign to a right-handed X rotation.
-        angles = omega * [-1., 1., 1.]
-        rotation = rotation_increment(*angles.T)
-        # Preserve the centroid exactly under the finite tracking transform.
-        translation = mean - rotation @ centroid
-        values[:, ib, :3] = translation
-        values[:, ib, 3:] = angles
-        fitted = translation[:, None, :] + np.einsum('tij,fj->tfi', rotation, feet)
-        residual[:, ib] = np.sqrt(np.mean(np.sum((fitted - displacement)**2, axis=2), axis=1))
+        fit[3] *= -1.
+        return cls(
+            receivers=frozen_array(local @ axes.T + frame[:3, 3]),
+            matrix=frozen_array((fit @ world_to_local).reshape(6, len(local), 3)),
+            misfit=frozen_array(misfit.reshape(-1, 3, len(local), 3)),
+        )
 
-    return RigidMotion(times, values, tuple(body.name for body in bodies)), residual
+
+@dataclass(frozen=True)
+class WorldPlan:
+    """Shared receivers of several bodies driven by one world field.
+
+    Coincident receivers are sampled once, in first-occurrence order, so a
+    stochastic field gives one value per physical point.
+    """
+
+    receivers: np.ndarray
+    operators: tuple
+    indices: tuple
+
+    @classmethod
+    def from_operators(cls, operators):
+        stacked = np.concatenate([operator.receivers for operator in operators])
+        unique, first, inverse = np.unique(
+            stacked, axis=0, return_index=True, return_inverse=True)
+        order = np.argsort(first)
+        rank = np.argsort(order)[inverse.ravel()]
+        bounds = np.cumsum([0] + [len(operator.receivers) for operator in operators])
+        return cls(frozen_array(unique[order]), tuple(operators),
+                   tuple(rank[a:b] for a, b in zip(bounds[:-1], bounds[1:])))
+
+    def apply(self, values):
+        """Body coordinates (times, bodies, 6) from world displacement (times, receivers, 3)."""
+        return np.stack([np.einsum('irj,trj->ti', operator.matrix, values[:, index])
+                         for operator, index in zip(self.operators, self.indices)], axis=1)
+
+    def residual(self, values):
+        """RMS support displacement each body cannot follow rigidly (times, bodies) [m]."""
+        return np.stack([
+            np.sqrt(np.mean(np.sum(np.einsum(
+                'sirj,trj->tsi', operator.misfit, values[:, index])**2, axis=2), axis=1))
+            for operator, index in zip(self.operators, self.indices)], axis=1)
+
