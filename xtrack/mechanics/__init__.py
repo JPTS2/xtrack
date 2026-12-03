@@ -10,6 +10,7 @@ from .sources import (
     PSD,
 
     Harmonic,
+    LiveValue,
     PlaneWave,
     PointSource,
     VectorGroundMotion,

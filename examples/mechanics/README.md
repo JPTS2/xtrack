@@ -17,13 +17,13 @@ and leaves the Xsuite objects available for inspection after `%run`.
 | [003_rigid_transforms.py](003_rigid_transforms.py) | Specify physical mounts, all six rigid coordinates, and rotations about the support base, magnet mount and magnetic axis |
 | [004_shared_supports.py](004_shared_supports.py) | Use one support in opposite beam directions with independent revolution clocks |
 | [005_motion_sources.py](005_motion_sources.py) | Define time series, deterministic spectra and scalar/joint PSDs; compare a travelling plane wave, regional excess and point excitation |
-| [006_mechanical_responses.py](006_mechanical_responses.py) | Apply loaded transfer functions to an effective floor input, and bind differential magnet and pickup motion |
-| [007_support_geometry.py](007_support_geometry.py) | Compare the rigid response of stands, pillars and tables to a ground field using their contact geometry |
+| [006_support_geometry.py](006_support_geometry.py) | Compare the rigid response of stands, pillars and tables to a ground field using their contact geometry |
+| [007_mechanical_responses.py](007_mechanical_responses.py) | Apply loaded transfer functions to an effective floor input, and bind differential magnet and pickup motion |
 | [008_cantilever_motion.py](008_cantilever_motion.py) | Prescribe bending and torsion of a cantilever carrying two rigid magnets |
-| [009_tracked_bpm_centroids.py](009_tracked_bpm_centroids.py) | Acquire weighted centroids at several BPMs on every turn, with moving pickup references and different launch phases |
-| [010_live_motion.py](010_live_motion.py) | Supply live applied control positions, remove vibration and replay bounded recorded history |
-| [011_moving_apertures.py](011_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |
-| [012_field_assemblies.py](012_field_assemblies.py) | Move a common field chart and an independent parallel solenoid axis, preserving adopted field offsets |
+| [009_field_assemblies.py](009_field_assemblies.py) | Field assemblies (provisional lesson: common chart and parallel solenoid axis; general rigid sections pending) |
+| [010_moving_apertures.py](010_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |
+| [011_tracking_with_mechanics.py](011_tracking_with_mechanics.py) | Track with vibration, measure fixed and moving centroids, operate a live mover, remove vibration and replay the applied motion on one physical clock |
+| [012_demo_ring.py](012_demo_ring.py) | Assemble the shared demonstration ring with repeated girders, final-focus cantilevers, installation errors, correlated ground motion and turn-by-turn BPM tracking |
 
 Run from the Xtrack checkout in an Xsuite Python environment:
 
@@ -140,6 +140,13 @@ only the diagrams. First use may compile kernels in a source installation.
 - The supplied response and modal examples are kinematic or conditional linear
   models, not a structural stiffness/eigenmode solver. Specify port frames,
   reaction-loading assumptions and units when supplying external responses.
+- `line.mechanics.get_hierarchy_table()` lists physical bodies and attached
+  tracking elements, field-axis bindings and pipes in depth-first order.
+  `line.mechanics.plot_hierarchy(body=...)` draws a selected subtree (omit
+  the body to draw the whole line). These are read-only inspections.
+- `LiveValue(value, unit=...)` supplies a held scalar applied position or angle.
+  Bind it with `live=True` and change `value` between tracking calls. Its
+  current value can be serialized, but replay requires recorded applied inputs.
 - `BeamStatsMonitor` acquires weighted statistics. A moving pickup measures in
   its own electrical frame. Mask empty acquisition bins using the recorded weight.
 
@@ -149,7 +156,7 @@ The numeric alignment backend supports independent, unsliced alignment-capable
 occurrences and rejects conflicting alignment expressions, aliases and stale
 reference geometry. The proposed `rigid_section` attachment for a contiguous
 tracking chart is not yet implemented. It is distinct from the supported
-parallel transverse `VariableSolenoid` axis in 012. Independently moving
+parallel transverse `VariableSolenoid` axis demonstrated provisionally in 009. Lesson 009 must be extended to general rigid sections before the mechanics PR. Independently moving
 contributions already summed in a field map cannot be inferred from that map.
 
 Installed pipe ownership supports frozen geometry and generated tracking cuts,

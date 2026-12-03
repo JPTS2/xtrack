@@ -48,6 +48,19 @@ def expected_offsets(adopted, dx, dy, rolls=(.2, -.1, .3)):
     ))
 
 
+def test_hierarchy_distinguishes_chart_and_field_axis_bindings():
+    _, line, chart = make_line()
+    view = line.mechanics
+    view.new_solenoid_axis('field', elements=line.element_names)
+    table = view.get_hierarchy_table()
+    chart_leaf = table.rows.match(binding='element')
+    axis_leaf = table.rows.match(binding='field_axis')
+    np.testing.assert_array_equal(chart_leaf.name, line.element_names)
+    np.testing.assert_array_equal(axis_leaf.name, line.element_names)
+    np.testing.assert_array_equal(chart_leaf.parent, [chart.name] * 3)
+    np.testing.assert_array_equal(axis_leaf.parent, ['field'] * 3)
+
+
 @for_all_test_contexts
 def test_axis_group_tracking_and_restoration(test_context):
     env, line, chart = make_line(test_context)

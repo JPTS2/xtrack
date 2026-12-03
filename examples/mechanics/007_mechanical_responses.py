@@ -209,7 +209,7 @@ print('Mechanical hierarchy\n--------------------')
 mech.get_table().cols['name kind parent'].show()
 print('\nGround input\n------------')
 print('Uniform vertical displacement; no explicit contact geometry.')
-print('See example 007 for explicit support and contact arrangements.')
+print('See example 006 for explicit support and contact arrangements.')
 
 rms     = np.array([np.std(record.values[:, 0, 1]) for record in records]) * 1e9
 at_time = np.array([np.interp(INSPECT_TIME_S, times, record.values[:, 0, 1])

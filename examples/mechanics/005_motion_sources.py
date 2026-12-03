@@ -143,7 +143,7 @@ mech.add_source(
 # As the vertical (world Y) floor field it is sampled under each girder, which
 # follows its floor contact rigidly, as for the travelling wave below.
 # For this exponential spatial covariance the contact width is a physical
-# input to the angular response (see lesson 007 for supports).
+# input to the angular response (see lesson 006 for supports).
 # A scalar PSD bound directly with component='y' instead prescribes motion
 # at the body datum, without sampling the floor contact.
 background = xt.mechanics.PSD(
