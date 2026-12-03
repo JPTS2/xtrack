@@ -18,11 +18,12 @@ and leaves the Xsuite objects available for inspection after `%run`.
 | [004_shared_supports.py](004_shared_supports.py) | Use one support in opposite beam directions with independent revolution clocks |
 | [005_motion_sources.py](005_motion_sources.py) | Define time series, deterministic spectra and scalar/joint PSDs; compare a travelling plane wave, regional excess and point excitation |
 | [006_mechanical_responses.py](006_mechanical_responses.py) | Apply loaded transfer functions to an effective floor input, and bind differential magnet and pickup motion |
-| [007_flexible_supports.py](007_flexible_supports.py) | Rest stands, pillars and tables on the floor; drive them with one ground wave; compare tilt, sway and wavelength response; prescribe bending and torsion of a cantilever carrying two rigid magnets |
-| [008_tracked_bpm_centroids.py](008_tracked_bpm_centroids.py) | Acquire weighted centroids at several BPMs on every turn, with moving pickup references and different launch phases |
-| [009_live_motion.py](009_live_motion.py) | Supply live applied control positions, remove vibration and replay bounded recorded history |
-| [010_moving_apertures.py](010_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |
-| [011_field_assemblies.py](011_field_assemblies.py) | Move a common field chart and an independent parallel solenoid axis, preserving adopted field offsets |
+| [007_support_geometry.py](007_support_geometry.py) | Compare the rigid response of stands, pillars and tables to a ground field using their contact geometry |
+| [008_cantilever_motion.py](008_cantilever_motion.py) | Prescribe bending and torsion of a cantilever carrying two rigid magnets |
+| [009_tracked_bpm_centroids.py](009_tracked_bpm_centroids.py) | Acquire weighted centroids at several BPMs on every turn, with moving pickup references and different launch phases |
+| [010_live_motion.py](010_live_motion.py) | Supply live applied control positions, remove vibration and replay bounded recorded history |
+| [011_moving_apertures.py](011_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |
+| [012_field_assemblies.py](012_field_assemblies.py) | Move a common field chart and an independent parallel solenoid axis, preserving adopted field offsets |
 
 Run from the Xtrack checkout in an Xsuite Python environment:
 
@@ -77,7 +78,9 @@ only the diagrams. First use may compile kernels in a source installation.
   contact, sampled at its centre and +-width/2 along two tangents.
   `set_supports()` changes them. Nothing is assigned upward; `get_connection_table(body=...)`
   derives both directions: the body's own supports and those of every body
-  resting on it.
+  resting on it. Repeated support rows retain the body name and use native
+  table occurrence selectors, such as `girder::1`. Supply an optional
+  `name` column to name contacts independently.
 - A world ground field is a source like any other. Bound to root bodies,
   it is sampled across the floor contact of each support, and the body
   takes the least-squares rigid motion of those contacts, linear in the
@@ -146,7 +149,7 @@ The numeric alignment backend supports independent, unsliced alignment-capable
 occurrences and rejects conflicting alignment expressions, aliases and stale
 reference geometry. The proposed `rigid_section` attachment for a contiguous
 tracking chart is not yet implemented. It is distinct from the supported
-parallel transverse `VariableSolenoid` axis in 011. Independently moving
+parallel transverse `VariableSolenoid` axis in 012. Independently moving
 contributions already summed in a field map cannot be inferred from that map.
 
 Installed pipe ownership supports frozen geometry and generated tracking cuts,
