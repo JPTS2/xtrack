@@ -54,12 +54,12 @@ _SOLENOID_AXIS_FIELDS = ('x0', 'y0')
 def _support_input(supports):
     """Parse support points, contact widths and optional normals.
 
-    Returns (frame, points, normals, widths) with frame 'local' (x, y, s; nx,
+    Returns (frame, points, normals, widths, names) with frame 'local' (x, y, s; nx,
     ny, ns) or 'world' (X, Y, Z; NX, NY, NZ); normals are None when omitted.
     contact_width [m] is required: one value for all supports or a column.
     """
     if isinstance(supports, Table):
-        supports = {key: supports[key] for key in supports._col_names if key != 'name'}
+        supports = {key: supports[key] for key in supports._col_names}
     if not isinstance(supports, dict):
         raise ValueError('Give supports as a dict or Table of named columns')
     for frame, points, normals in (('local', 'xys', ('nx', 'ny', 'ns')),
@@ -68,15 +68,16 @@ def _support_input(supports):
             break
     else:
         raise ValueError('Supports need all of x, y, s (body frame) or X, Y, Z (survey frame)')
-    if set(supports) - {*points, *normals, 'contact_width'}:
+    if set(supports) - {*points, *normals, 'contact_width', 'name'}:
         raise ValueError(
             f'Support columns must be {", ".join(points)}, contact_width and '
-            f'optionally {", ".join(normals)}, in one frame'
+            f'optionally name and {", ".join(normals)}, in one frame'
         )
     if 'contact_width' not in supports:
         raise ValueError('Give each support a contact_width [m], the floor contact size')
     supports = dict(supports)
     widths = np.asarray(supports.pop('contact_width'), dtype=float)
+    names = supports.pop('name', None)
     def column(key):
         value = frozen_array(supports[key])
         if value.ndim != 1 or not len(value):
@@ -99,14 +100,28 @@ def _support_input(supports):
     widths = np.broadcast_to(widths, len(coordinates))
     if not np.all(np.isfinite(widths) & (widths > 0)):
         raise ValueError('Support contact widths must be finite and positive [m]')
-    return frame, coordinates, vectors, widths
+    return frame, coordinates, vectors, widths, _support_names(names, len(coordinates))
+
+
+def _support_names(names, count):
+    if names is None:
+        return None
+    if isinstance(names, str):
+        raise ValueError('Support names must be a column of nonempty strings')
+    try:
+        names = tuple(names)
+    except TypeError as exc:
+        raise ValueError('Support names must be a column of nonempty strings') from exc
+    if len(names) != count or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError('Give one nonempty name per support')
+    return names
 
 
 def _local_supports(supports, nominal):
     """Body-local (n, 7) points, unit normals and contact widths from parsed input."""
     if supports is None:
         return None
-    frame, points, normals, widths = supports
+    frame, points, normals, widths, _ = supports
     rotation, origin = nominal[:3, :3], nominal[:3, 3]
     if frame == 'world':
         points = (points - origin) @ rotation
@@ -421,6 +436,7 @@ class RigidBody:
     rot_s_rad: float = 0.0
     installation: RigidOffset = dataclass_field(default_factory=RigidOffset)
     _supports: object = None
+    _support_names: tuple | None = None
     kind: str = 'body'
     _transverse_only: bool = False
 
@@ -430,6 +446,7 @@ class RigidBody:
             'parent',
             '_nominal',
             '_supports',
+            '_support_names',
             'kind',
             '_transverse_only',
         ) and hasattr(self, name):
@@ -753,7 +770,8 @@ class MechanicsManager:
         ground, for a root): a dict or Table with equal-length columns x, y, s
         (body frame) or X, Y, Z (survey frame) [m], and optionally unit normals
         nx, ny, ns or NX, NY, NZ of the supporting surface (default body-local
-        +y, a floor). Each body stores its own copy.
+        +y, a floor). An optional name column labels individual contacts.
+        Each body stores its own copy.
         kind is an explicit table-selection label (body, magnet, pickup, ...).
         """
         if not isinstance(name, str) or not name:
@@ -943,6 +961,7 @@ class MechanicsManager:
         frozen = np.frombuffer(nominal.matrix.tobytes(), dtype=float).reshape(4, 4)
         return RigidBody(
             name, parent, frozen, _supports=_local_supports(supports, frozen), kind=kind,
+            _support_names=None if supports is None else supports[-1],
             _transverse_only=bool(transverse_only),
         )
 
@@ -1252,6 +1271,8 @@ class MechanicsManager:
         layouts = {name: _local_supports(parsed, self._bodies[name]._nominal) for name in names}
         for name, layout in layouts.items():
             object.__setattr__(self._bodies[name], '_supports', layout)
+            object.__setattr__(self._bodies[name], '_support_names',
+                               None if parsed is None else parsed[-1])
         self._revision += 1
         for view in self._line_views.values():
             view._runtime = None
@@ -1969,6 +1990,7 @@ class MechanicsManager:
                     alignment=alignment,
                     installation=installation.tolist(),
                     supports=None if body._supports is None else body._supports.tolist(),
+                    support_names=None if body._support_names is None else list(body._support_names),
                 )
             )
         lines = []
@@ -2097,6 +2119,8 @@ class MechanicsManager:
                 if stored.ndim != 2 or stored.shape[1] != 7 or not len(stored):
                     raise ValueError('Invalid stored support geometry')
                 object.__setattr__(b, '_supports', frozen_array(stored))
+                object.__setattr__(b, '_support_names',
+                                   _support_names(item.get('support_names'), len(stored)))
             self._bodies[b.name] = b
             self._revision += 1
         for item in data['sources']:
