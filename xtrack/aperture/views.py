@@ -300,6 +300,31 @@ class PipePositionView:
         self.set_transform(Transform(**as_dict))
 
 
+    def plot_3d(self, len_points=32, max_curve_angle_rad=np.deg2rad(1), ax=None):
+        """Plot the installed pipe in the line's survey frame.
+
+        The pipe's curved solid and its installation transformation are
+        both included, unlike plotting the unplaced pipe definition.
+        """
+        from xtrack.aperture.plot import plot_pipe_3d
+        from xtrack.survey import survey_relative_transform
+
+        if not self._owner.is_built:
+            self._owner.build_model()
+        transformation = survey_relative_transform(
+            self._owner.survey, 0, self.survey_reference_name
+        ) @ self.transformation
+        ax = plot_pipe_3d(
+            self.pipe,
+            len_points=len_points,
+            max_curve_angle_rad=max_curve_angle_rad,
+            ax=ax,
+            transformation=transformation,
+        )
+        ax.set_title(self.name)
+        return ax
+
+
 class PipePositionsView:
     """Read-only mapping-like view of the line pipe placements."""
 

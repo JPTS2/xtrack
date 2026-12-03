@@ -18,6 +18,56 @@ class HeldPosition:
         return np.full((len(time_s), len(positions_m)), self.value)
 
 
+def test_native_live_value_tracks_and_replays_applied_positions():
+    """A held native value is sampled at freezes, not reconstructed from its current value."""
+    env = xt.Environment()
+    env.new('q', xt.Quadrupole, length=.2)
+    line = env.new_line(name='ring', components=['q'])
+    line.set_particle_ref('proton', p0c=7e12)
+    line.mechanics.new_girder('g', elements=['q'])
+    mover = xt.mechanics.LiveValue(2e-6)
+    with pytest.raises(ValueError, match='live=True'):
+        env.mechanics.add_source('mover', mover, targets='g')
+    env.mechanics.add_source('mover', mover, targets='g', role='control', live=True)
+
+    line.mechanics.enable_controls()
+    recorder = line.mechanics.record_applied_sources(sources=['mover'], max_samples=4)
+    particles = line.build_particles()
+    line.track(particles, num_turns=2)
+    mover.value = -1e-6
+    line.track(particles, num_turns=2)
+    history = recorder.snapshot()
+    recorder.stop()
+    line.mechanics.freeze_updates()
+
+    mover.value = 10e-6
+    recorded = line.mechanics.get_table().rows['q'].get_time_series(applied_history=history)
+    np.testing.assert_allclose(recorded.dynamic_Y, [2e-6, 2e-6, -1e-6, -1e-6], atol=1e-18)
+    copied = env.copy(with_progress=False)
+    assert copied.mechanics.sources['mover'].source.value == 10e-6
+    assert copied.mechanics.sources['mover'].live
+    assert copied.mechanics.sources['mover'].source is not mover
+
+
+@pytest.mark.parametrize('value', [np.nan, np.inf, 1j, [1., 2.]])
+def test_live_value_rejects_nonfinite_or_nonscalar(value):
+    mover = xt.mechanics.LiveValue()
+    with pytest.raises(ValueError, match='finite real scalar'):
+        mover.value = value
+    assert mover.value == 0.
+
+
+def test_live_value_is_not_a_historical_world_field():
+    mover = xt.mechanics.LiveValue()
+    with pytest.raises(ValueError, match='body-local input'):
+        xt.mechanics.PlaneWave(source=mover, direction=(1., 0., 0.), speed_m_s=30.)
+    with pytest.raises(ValueError, match='body-local input'):
+        xt.mechanics.PointSource(source=mover, position_m=(0., 0., 0.),
+                                 decay_length_m=1., speed_m_s=30.)
+    with pytest.raises(ValueError, match='body-local input'):
+        xt.mechanics.VectorGroundMotion((None, mover, None))
+
+
 def make_controlled_line():
     env = xt.Environment()
     env.new('q', xt.Quadrupole, length=0.3, k1=0.1, shift_y=3e-6)

@@ -23,7 +23,7 @@ from ..table import Table
 from ..general import parse_anchor_spec
 from ..base_element import Replica
 from ..beam_elements.slice_base import _SliceBase
-from .sources import decode_source, encode_source, requires_time_series
+from .sources import LiveValue, decode_source, encode_source, requires_time_series
 from .motion import (RigidMotion, COORDINATES, frozen_array, checked_times,
                      sample_at)
 from .installation import RigidOffset
@@ -1015,6 +1015,8 @@ class MechanicsManager:
             raise ValueError("role must be 'disturbance' or 'control'")
         if not isinstance(live, (bool, np.bool_)):
             raise ValueError('live must be a boolean capability flag')
+        if isinstance(source, LiveValue) and not live:
+            raise ValueError('Bind LiveValue with live=True')
         if live and requires_time_series(source):
             raise ValueError(
                 'A finite FFT source requires a prescribed time series, not live evaluation'
@@ -3770,6 +3772,29 @@ class LineMechanics:
 
         return element_table(self, time_s=time_s, time_series=time_series,
                              disabled_sources=disabled_sources)
+
+    def get_hierarchy_table(self, body=None):
+        """Physical bodies and their attached line objects, in depth-first order.
+
+        The full hierarchy includes the implicit fixed ground reference.
+        Binding distinguishes bodies, tracking elements, field-axis bindings
+        and installed pipes. Independent solenoid-axis bindings may refer to
+        the same tracking element. The parent_index identifies a row of the
+        complete table, or -1 for a root. Select body to show its subtree.
+        """
+        from .tables import hierarchy_table
+
+        if isinstance(body, RigidBody):
+            if self.manager.bodies.get(body.name) is not body:
+                raise ValueError('Body must belong to this environment')
+            body = body.name
+        return hierarchy_table(self, body=body)
+
+    def plot_hierarchy(self, *, body=None, ax=None):
+        """Draw the mechanical hierarchy of this line without evaluating motion."""
+        from .plotting import plot_hierarchy
+
+        return plot_hierarchy(self.get_hierarchy_table(body=body), ax=ax)
 
     def get_connection_table(self, body=None):
         """Connections of this line's bodies and their ancestors; see mech.get_connection_table."""

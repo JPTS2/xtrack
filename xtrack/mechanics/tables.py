@@ -78,6 +78,67 @@ def connection_table(manager, body=None, *, names=None):
     return Table(data=data)
 
 
+def hierarchy_table(view, body=None):
+    """Read-only depth-first physical hierarchy and line bindings."""
+    attachments = element_table(view)
+    manager = view.manager
+    needed = manager._body_closure(view._consumed_bodies())
+    children = {name: [] for name in needed}
+    roots = []
+    for name, item in manager.bodies.items():
+        if name not in needed:
+            continue
+        if item.parent is None:
+            roots.append(name)
+        else:
+            children[item.parent].append(name)
+
+    leaves = {name: [] for name in needed}
+    for name, owner, kind in zip(attachments.name, attachments.body,
+                                 attachments.element_type):
+        leaves[owner].append((name, kind, 'element'))
+        if name in view._solenoid_axes:
+            axis = view._solenoid_axes[name]['body']
+            leaves[axis].append((name, kind, 'field_axis'))
+
+    fixed = []
+    if view._pipes is not None:
+        for name, owner in view._pipes.owners.items():
+            item = (name, 'Pipe', 'pipe')
+            (fixed if owner is None else leaves[owner]).append(item)
+
+    rows = []
+
+    def visit(name, parent, depth):
+        index = len(rows)
+        rows.append((name, manager[name].kind, 'body', parent, depth))
+        for child in children[name]:
+            visit(child, index, depth + 1)
+        for leaf, kind, binding in leaves[name]:
+            rows.append((leaf, kind, binding, index, depth + 1))
+
+    if body is not None:
+        if body not in needed:
+            raise ValueError(f'Body {body!r} is not attached to this line')
+        visit(body, -1, 0)
+    elif roots or fixed:
+        rows.append(('ground', 'fixed reference', 'ground', -1, 0))
+        for name in roots:
+            visit(name, 0, 1)
+        for name, kind, binding in fixed:
+            rows.append((name, kind, binding, 0, 1))
+
+    return Table(data=dict(
+        name=np.array([row[0] for row in rows], dtype=str),
+        kind=np.array([row[1] for row in rows], dtype=str),
+        binding=np.array([row[2] for row in rows], dtype=str),
+        parent=np.array([rows[row[3]][0] if row[3] >= 0 else '' for row in rows],
+                        dtype=str),
+        parent_index=np.array([row[3] for row in rows], dtype=int),
+        depth=np.array([row[4] for row in rows], dtype=int),
+    ))
+
+
 def pose_columns(nominal, reference, static, total):
     """World positions and finite relative rotations, never Euler subtraction."""
     from scipy.spatial.transform import Rotation

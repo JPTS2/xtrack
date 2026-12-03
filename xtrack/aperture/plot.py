@@ -537,6 +537,7 @@ def plot_pipe_3d(
     max_curve_angle_rad=np.deg2rad(1),
     ax=None,
     alpha=0.35,
+    transformation=None,
 ):
     from matplotlib import pyplot as plt
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
@@ -552,7 +553,9 @@ def plot_pipe_3d(
         len_points=len_points,
         max_curve_angle_rad=max_curve_angle_rad,
     )
-    faces_plot = [face[:, [2, 0, 1]] for face in solid.faces]
+    transform = np.identity(4) if transformation is None else transformation
+    faces_plot = [_transform_points(face, transform)[:, [2, 0, 1]]
+                  for face in solid.faces]
     if faces_plot:
         collection = Poly3DCollection(
             faces_plot,
@@ -564,15 +567,15 @@ def plot_pipe_3d(
         ax.add_collection3d(collection)
 
     for ring in solid.profile_rings:
-        ring_plot = ring[:, [2, 0, 1]]
+        ring_plot = _transform_points(ring, transform)[:, [2, 0, 1]]
         ring_plot = np.vstack([ring_plot, ring_plot[0]])
         ax.plot(ring_plot[:, 0], ring_plot[:, 1], ring_plot[:, 2], color=colour, linewidth=1.0)
 
     for line in solid.longitudinal_lines:
-        line_plot = line[:, [2, 0, 1]]
+        line_plot = _transform_points(line, transform)[:, [2, 0, 1]]
         ax.plot(line_plot[:, 0], line_plot[:, 1], line_plot[:, 2], color=colour, linewidth=0.35, alpha=0.6)
 
-    axis_plot = solid.axis[:, [2, 0, 1]]
+    axis_plot = _transform_points(solid.axis, transform)[:, [2, 0, 1]]
     ax.plot(axis_plot[:, 0], axis_plot[:, 1], axis_plot[:, 2], color=colour, linestyle='--', label='pipe axis')
 
     ax.set_xlabel(f"{'z' if frame == 'curved' else 's'} [m]")

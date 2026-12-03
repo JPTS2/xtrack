@@ -165,3 +165,48 @@ def test_curved_pipe_projection_uses_maximum_angular_step():
     )
     for endpoint in expected_endpoints:
         assert np.any(np.all(np.isclose(polygons[0], endpoint, atol=1e-14, rtol=0), axis=1))
+
+
+def test_installed_pipe_3d_uses_survey_reference_and_placement():
+    """Installed rendering includes both the reference station and rigid shift."""
+    import xtrack as xt
+    plt = pytest.importorskip('matplotlib.pyplot')
+
+    env = xt.Environment()
+    env.new('up', xt.Drift, length=1.)
+    env.new('d', xt.Drift, length=2.)
+    line = env.new_line(components=['up', 'd'])
+    profile = env.aperture.new_profile('section', 'Rectangle', max_x=.002, max_y=.001)
+    pipe = env.aperture.new_pipe('pipe', positions=[profile.place(at=.1), profile.place(at=1.9)])
+    line.aperture.place_pipe('installed', pipe, at='d', shift_x=.002, shift_y=-.003)
+    ax = line.aperture.pipe_positions['installed'].plot_3d()
+    axis = next(line for line in ax.lines if line.get_label() == 'pipe axis')
+    z, x, y = axis.get_data_3d()
+    np.testing.assert_allclose([z[0], z[-1]], [1.1, 2.9], atol=1e-14)
+    np.testing.assert_allclose(x, .002, atol=1e-14)
+    np.testing.assert_allclose(y, -.003, atol=1e-14)
+    plt.close(ax.figure)
+
+
+def test_transverse_plot_without_envelope_does_not_evaluate_optics(monkeypatch):
+    """The geometry-only viewer needs neither a tracker nor a line copy."""
+    import xtrack as xt
+    plt = pytest.importorskip('matplotlib.pyplot')
+
+    env = xt.Environment()
+    env.new('d', xt.Drift, length=2.)
+    line = env.new_line(components=['d'])
+    profile = env.aperture.new_profile('section', 'Rectangle', max_x=.002, max_y=.001)
+    pipe = env.aperture.new_pipe('pipe', positions=[profile.place(at=.1), profile.place(at=1.9)])
+    line.aperture.place_pipe('installed', pipe, at='d', shift_y=.0005)
+    section = line.aperture.get_cross_sections_at_s([1.]).cross_section[0]
+
+    def unexpected_copy(*args, **kwargs):
+        pytest.fail('Geometry-only plotting must not copy the line for optics')
+
+    monkeypatch.setattr(line, 'copy', unexpected_copy)
+    _, ax = plt.subplots()
+    line.aperture.plot_transverse(s_positions=[1.], show_envelope=False, ax=ax)
+    assert len(ax.lines) == 1
+    np.testing.assert_allclose(ax.lines[0].get_xydata(), section, atol=1e-14)
+    plt.close(ax.figure)

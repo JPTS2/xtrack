@@ -66,6 +66,39 @@ def test_attachment_table_joins_native_prototypes_and_physical_parent():
         assert list(table.body_parent) == ['girder', 'girder']
 
 
+def test_hierarchy_includes_tracking_leaves_and_selects_subtrees():
+    """Physical body and element names may coincide without conflating rows."""
+    env = xt.Environment()
+    env.new('q1', xt.Quadrupole, length=.2)
+    env.elements['bpm'] = xt.BeamStatsMonitor(stop_at_turn=1)
+    line = env.new_line(name='line', components=['q1', 'bpm'])
+    view = line.mechanics
+    girder = view.new_girder('girder', elements=['bpm'])
+    view.new_body('q1', parent=girder, elements=['q1'], kind='magnet')
+    env.mechanics.new_girder('unrelated', at=xt.Frame())
+
+    table = view.get_hierarchy_table()
+    np.testing.assert_array_equal(table.name, ['ground', 'girder', 'q1', 'q1', 'bpm'])
+    np.testing.assert_array_equal(table.binding, ['ground', 'body', 'body', 'element', 'element'])
+    np.testing.assert_array_equal(table.parent_index, [-1, 0, 1, 2, 1])
+    np.testing.assert_array_equal(table.depth, [0, 1, 2, 3, 2])
+    subset = view.get_hierarchy_table(body='q1')
+    np.testing.assert_array_equal(subset.name, ['q1', 'q1'])
+    np.testing.assert_array_equal(subset.parent_index, [-1, 0])
+    with pytest.raises(ValueError, match='not attached'):
+        view.get_hierarchy_table(body='unrelated')
+
+
+def test_plot_hierarchy_draws_one_node_per_tree_row():
+    """The hierarchy plot uses the complete tree, not the element name as an ID."""
+    plt = pytest.importorskip('matplotlib.pyplot')
+    _, line = model()
+    ax = line.mechanics.plot_hierarchy(body='support')
+    assert len(ax.artists) == len(line.mechanics.get_hierarchy_table(body='support'))
+    assert len(ax.lines) == 2
+    plt.close(ax.figure)
+
+
 def test_selected_history_has_inherited_lever_arm_and_finite_relative_rotations():
     env, line = model()
     times = np.linspace(0, .5, 31)

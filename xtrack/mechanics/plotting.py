@@ -590,3 +590,55 @@ def animate_cuboid(
         blit=False,
         cache_frame_data=False,
     )
+
+
+def plot_hierarchy(table, *, ax=None):
+    """Draw the physical hierarchy top-to-bottom, with line objects as leaves."""
+    import matplotlib.pyplot as plt
+    from matplotlib.offsetbox import AnnotationBbox, TextArea, VPacker
+
+    children = [[] for _ in table.name]
+    for index, parent in enumerate(table.parent_index):
+        if parent >= 0:
+            children[parent].append(index)
+
+    # Give leaves consecutive positions; place each parent over its children.
+    leaves = [index for index, group in enumerate(children) if not group]
+    x = np.zeros(len(table))
+    x[leaves] = np.arange(len(leaves))
+    for index in reversed(range(len(table))):
+        if children[index]:
+            x[index] = .5 * (x[children[index][0]] + x[children[index][-1]])
+    y = -table.depth
+
+    labels = [f'{name}\n{kind}' + (' (axis)' if binding == 'field_axis' else '')
+              for name, kind, binding in zip(table.name, table.kind, table.binding)]
+    width = max((len(part) for label in labels for part in label.splitlines()), default=10)
+    if ax is None:
+        _, ax = plt.subplots(figsize=(max(5, .095 * (width + 5) * len(leaves)),
+                                     max(2.5, 1.05 * (1 + max(table.depth, default=0)))))
+
+    for index, parent in enumerate(table.parent_index):
+        if parent >= 0:
+            middle = .5 * (y[parent] + y[index])
+            ax.plot([x[parent], x[parent], x[index], x[index]],
+                    [y[parent], middle, middle, y[index]], color='.5', lw=1, zorder=0)
+
+    colours = {'ground': '#e0e9df', 'body': '#dbe9f8'}
+    for index, (name, kind, binding) in enumerate(zip(
+            table.name, table.kind, table.binding)):
+        colour = colours.get(binding, '#f4f1ea')
+        title = TextArea(str(name), textprops=dict(weight='bold', size=10))
+        subtitle = TextArea(
+            str(kind) + (' (axis)' if binding == 'field_axis' else ''),
+            textprops=dict(color='.35', size=8))
+        box = VPacker(children=[title, subtitle], align='center', pad=1, sep=3)
+        ax.add_artist(AnnotationBbox(
+            box, (x[index], y[index]), frameon=True, pad=.35,
+            bboxprops=dict(boxstyle='round,pad=.35', facecolor=colour,
+                           edgecolor='.4'), zorder=3))
+
+    ax.set_xlim(-.6, max(len(leaves)-1, 0) + .6)
+    ax.set_ylim(-max(table.depth, default=0)-.55, .55)
+    ax.set_axis_off()
+    return ax

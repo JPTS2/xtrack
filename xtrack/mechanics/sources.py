@@ -509,6 +509,44 @@ class Harmonic:
         return np.broadcast_to(values[:, None], (len(time_s), len(positions_m))).copy()
 
 
+class LiveValue:
+    """Current applied scalar position [m] or angle [rad].
+
+    Update value between tracking calls. Bind as a live body-local source:
+    evaluation reads the current value without advancing an actuator model.
+    The source retains no history; use record_applied_sources for replay.
+    """
+
+    frame = 'body_local'
+
+    def __init__(self, value=0., *, unit='m'):
+        if unit not in ('m', 'rad'):
+            raise ValueError("LiveValue unit must be 'm' or 'rad'")
+        self._unit = unit
+        self.value = value
+
+    @property
+    def unit(self):
+        return self._unit
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, value):
+        self._value = checked_scalar(value, 'LiveValue value')
+
+    def evaluate(self, time_s, positions_m):
+        return np.full((len(time_s), len(positions_m)), self.value)
+
+    def __repr__(self):
+        return f'LiveValue(value={self.value!r}, unit={self.unit!r})'
+
+    def to_dict(self):
+        return dict(value=self.value, unit=self.unit)
+
+
 class _PropagatedMotion:
     """Common evaluation of a single excitation at delayed receiver times."""
 
@@ -567,6 +605,8 @@ class PlaneWave(_PropagatedMotion):
         elif amplitude is not None or frequency_hz is not None or phase_rad != 0.:
             raise ValueError('Specify source or harmonic parameters, not both')
         speed = checked_scalar(speed_m_s, 'speed_m_s')
+        if isinstance(waveform, LiveValue):
+            raise ValueError('LiveValue is a body-local input, not a spatial waveform')
         if (speed <= 0 or getattr(waveform, 'frame', None) != 'body_local'
                 or getattr(waveform, 'unit', 'm') != 'm'):
             raise ValueError('Use a scalar displacement waveform and positive propagation speed')
@@ -644,6 +684,8 @@ class PointSource(_PropagatedMotion):
         self.__post_init__()
 
     def __post_init__(self):
+        if isinstance(self.waveform, LiveValue):
+            raise ValueError('LiveValue is a body-local input, not a spatial waveform')
         for name in ('decay_length_m', 'speed_m_s'):
             object.__setattr__(self, name, checked_scalar(getattr(self, name), name))
         if any(
@@ -968,6 +1010,8 @@ class VectorGroundMotion:
 
     def __post_init__(self):
         components = tuple(self.components)
+        if any(isinstance(c, LiveValue) for c in components):
+            raise ValueError('LiveValue is a body-local input, not a spatial waveform')
         if np.iscomplexobj(self.mixing):
             raise ValueError('World mixing matrix must be real')
         mixing = np.asarray(self.mixing, dtype=float)
@@ -1025,6 +1069,7 @@ SOURCE_CLASSES = {
         Spectrum,
         PSD,
         Harmonic,
+        LiveValue,
         PlaneWave,
         PointSource,
         VectorGroundMotion,

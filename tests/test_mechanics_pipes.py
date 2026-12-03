@@ -32,6 +32,9 @@ def pipe_case(*, origin=(0., 0., 0.), angles=(0., 0., 0.)):
 def test_fixed_or_owned_pipe_preserves_placement_and_magnetic_reference(owned):
     env, line, girder = pipe_case()
     line.mechanics.attach_pipe('installed', body=girder if owned else None)
+    hierarchy = line.mechanics.get_hierarchy_table().rows['installed']
+    assert hierarchy.binding[0] == 'pipe'
+    assert hierarchy.parent[0] == ('g' if owned else 'ground')
     adopted = line.aperture.pipe_positions['installed'].transformation.copy()
     girder.installation.shift_y = 3e-6
     env.mechanics.add_source('vibration', xt.mechanics.Harmonic(50e-9, 1.),
