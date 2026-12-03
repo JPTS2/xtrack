@@ -112,6 +112,29 @@ def _local_supports(supports, nominal):
     return frozen_array(np.column_stack([points, normals, pads]))
 
 
+def _ring_span(survey, indices):
+    """Rotation of sorted element indices that starts the span on a closed ring.
+
+    The span is the arc outside the largest gap between its elements; a tie
+    has no unique arc. Returns (first, wrapped midpoint s or None).
+    """
+    from ..aperture.aperture import _survey_is_closed
+
+    if len(indices) < 2 or not _survey_is_closed(survey):
+        return 0, None
+    starts = survey.s[indices]
+    ends = starts + survey.drift_length[indices]
+    length = survey.s[-1] - survey.s[0]
+    gaps = np.r_[starts[1:] - ends[:-1], length - ends[-1] + starts[0]]
+    gap = int(np.argmax(gaps))
+    if np.count_nonzero(gaps[gap] - gaps <= 64 * np.finfo(float).eps * length) != 1:
+        raise ValueError('ambiguous circular span; give an explicit at')
+    if gap == len(indices) - 1:
+        return 0, None
+    midpoint = .5 * (starts[gap + 1] + ends[gap] + length)
+    return gap + 1, survey.s[0] + (midpoint - survey.s[0]) % length
+
+
 _DATUM_SUPPORT = np.array([[0., 0., 0., 0., 1., 0., SUPPORT_PAD_M]])
 
 
@@ -1945,7 +1968,7 @@ class MechanicsManager:
             )
         lines = []
         for line, view in self._line_views.items():
-            if not view._has_configuration:
+            if not view._has_configuration and view._element_names is None:
                 continue
             names = [name for name, ll in self.env.lines.items() if ll is line]
             if len(names) != 1:
@@ -1966,6 +1989,8 @@ class MechanicsManager:
                     line=names[0],
                     reference_frame=view._reference.matrix.tolist(),
                     reference_is_explicit=view._reference_is_explicit,
+                    element_names=(None if view._element_names is None
+                                   else list(view._element_names)),
                     adopted_reference={
                         name: values.tolist()
                         for name, values in view._reference_inputs.items()
@@ -2129,6 +2154,8 @@ class MechanicsManager:
             if item.get('pipes'):
                 view.attach_pipes({pipe['name']: pipe['body']
                                    for pipe in item['pipes']})
+            if item['element_names'] is not None:
+                view._restore_sequence(item['element_names'])
         self._check_aliases()
 
 
@@ -3333,10 +3360,7 @@ class LineMechanics:
             else:
                 curved[key] = .5 * (s0 + s1)
 
-        from ..aperture.aperture import _survey_is_closed
-
         frames, curved = {}, {}
-        closed = _survey_is_closed(survey)
         for at in dict.fromkeys(references):
             kind, value = ('element', at) if isinstance(at, str) else (at[0], at[1])
             if kind == 'element':
@@ -3350,25 +3374,14 @@ class LineMechanics:
                     centre(at, index, index)
             elif kind == 'span':
                 indices = sorted(index_of(name) for name in value)
-                if closed and len(indices) > 1:
-                    starts = survey.s[indices]
-                    ends = starts + survey.drift_length[indices]
-                    # The span is the arc outside the largest gap between its elements.
-                    length = survey.s[-1] - survey.s[0]
-                    gaps = np.r_[starts[1:] - ends[:-1], length - ends[-1] + starts[0]]
-                    gap = int(np.argmax(gaps))
-                    tolerance = 64 * np.finfo(float).eps * length
-                    if np.count_nonzero(gaps[gap] - gaps <= tolerance) != 1:
-                        raise ValueError(
-                            f'{", ".join(value)}: ambiguous circular span; '
-                            'give an explicit at'
-                        )
-                    if gap != len(indices) - 1:
-                        # The span crosses the survey origin; sample its mid-s
-                        # on the same reference path after wrapping.
-                        midpoint = .5 * (starts[gap + 1] + ends[gap] + length)
-                        curved[at] = survey.s[0] + (midpoint - survey.s[0]) % length
-                        continue
+                try:
+                    _, wrapped = _ring_span(survey, indices)
+                except ValueError as error:
+                    raise ValueError(f'{", ".join(value)}: {error}') from None
+                if wrapped is not None:
+                    # Across the survey origin: sample the wrapped mid-s on the reference path.
+                    curved[at] = wrapped
+                    continue
                 centre(at, indices[0], indices[-1])
             elif kind == 's':
                 if not survey.s[0] <= value <= survey.s[-1]:
@@ -3518,6 +3531,18 @@ class LineMechanics:
         if self._element_names is None:
             self._element_names = tuple(self.line.element_names)
             self._line_geometry = self._geometry_signature()
+
+    def _restore_sequence(self, names):
+        # A saved ring may be loaded cycled; anything else fails the usual check.
+        if self._element_names is None:
+            # Surveying binds native slice parents, which the signature reads.
+            self.line.survey(include_element_frames=True, reverse=False)
+        current = tuple(self.line.element_names)
+        geometry = self._geometry_signature()
+        first = current.index(names[0]) if names and current.count(names[0]) == 1 else 0
+        self._element_names = tuple(names)
+        self._line_geometry = geometry[first:] + geometry[:first]
+        self._check(allow_built_aperture=True)
 
     def _follow_cycle(self):
         """Keep world frames when a closed ring was only cycled to a new start.

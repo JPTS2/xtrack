@@ -221,3 +221,25 @@ def test_cycling_an_open_line_after_placement_is_rejected():
     line.cycle('q1')
     with pytest.raises(ValueError, match='Line sequence changed'):
         env.mechanics.new_girder('again', at='q1@centre', line=line)
+
+
+def test_saved_placement_keeps_its_sequence_through_a_later_cycle():
+    env, line = cycle_ring()
+    datum = env.mechanics.new_girder('datum', at='q2@centre', line=line)
+    copied = xt.Environment.from_dict(env.to_dict())
+    ring = copied.lines['ring']
+    assert ring.mechanics._element_names == tuple(line.element_names)
+    ring.cycle('q3')
+    again = copied.mechanics.new_girder('again', at='q2@centre', line=ring)
+    np.testing.assert_allclose(again.nominal_frame.matrix, datum.nominal_frame.matrix,
+                               atol=1e-14, rtol=0)
+
+
+@pytest.mark.parametrize('point, face', [('start', 'q3@start'), ('end', 'q0@end')])
+def test_span_ends_follow_the_arc_across_the_ring_origin(point, face):
+    env, line = cycle_ring()
+    line.mechanics.new_girder('g', elements=['q3', 'q0'])
+    survey = dict(name=['g'], X=[.1], Y=[.2], Z=[.3])
+    shortcut = env.mechanics.installation_errors_from_survey(survey, survey_at=point)
+    explicit = env.mechanics.installation_errors_from_survey(survey, survey_at=face)
+    np.testing.assert_array_equal(shortcut.values, explicit.values)
