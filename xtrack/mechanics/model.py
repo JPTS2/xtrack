@@ -560,6 +560,10 @@ class MechanicalTimeSeries:
             raise ValueError('Requested time lies outside the computed motion record')
 
     def _sample(self, binding, time_s, *, positions=None, selection=slice(None)):
+        from .sources import ATLGroundMotion
+
+        if type(binding.source) is ATLGroundMotion:
+            binding.source._check_time(time_s)
         name = binding.name
         provider = self._providers.get(name)
         if provider is None:
@@ -1111,9 +1115,9 @@ class MechanicsManager:
                 raise ValueError(
                     'World-field shortcut drives roots. Resolve a relative response at the mounted port'
                 )
-        from .sources import CrossSpectralDensity, validate_source_bindings
+        from .sources import ATLGroundMotion, CrossSpectralDensity, validate_source_bindings
 
-        if isinstance(source, CrossSpectralDensity):
+        if isinstance(source, (CrossSpectralDensity, ATLGroundMotion)):
             source._check_receivers(len(targets))
 
         validate_source_bindings(source, (b for key, b in self.sources.items() if key != name))
@@ -1217,7 +1221,7 @@ class MechanicsManager:
         (M, bodies, 6) with coordinate(t) = Im sum_m c_m exp(2 pi i f_m (t - delay)):
         the source's own lines through the same linear map as evaluation.
         """
-        from .sources import CrossSpectralDensity, PlaneWave, PointSource, sinusoid_terms
+        from .sources import ATLGroundMotion, CrossSpectralDensity, PlaneWave, PointSource, sinusoid_terms
 
         source, targets = binding.source, [binding.targets[i] for i in selected]
         frame = getattr(source, 'frame', 'body_local')
@@ -1226,7 +1230,12 @@ class MechanicsManager:
             # Joint body spectra use the full binding basis, not spatial coordinates.
             joint = type(source) is CrossSpectralDensity
             receivers = binding.targets if joint else targets
-            terms = sinusoid_terms(source, [self._bodies[name]._nominal[:3, 3] for name in receivers])
+            if type(source) is ATLGroundMotion:
+                # Relative clock; the zero-frequency term anchors at time_ref_s.
+                delays[:] = source.time_ref_s
+                terms = source._terms(np.asarray(source.s_m)[selected])
+            else:
+                terms = sinusoid_terms(source, [self._bodies[name]._nominal[:3, 3] for name in receivers])
             if terms is None:
                 return None
             frequencies, coefficients = terms
@@ -2638,6 +2647,7 @@ class LineMechanics:
             and (disturbances or binding.role == 'control')
         ]
         self._check_automatic_pipes(bindings)
+        self._check_atl_cadence(bindings, time_series)
         if sampling == 'passage' and any(binding.live for binding in bindings):
             raise ValueError(
                 'Live sources support turn freezes, not predicted passage-time motion'
@@ -2664,6 +2674,19 @@ class LineMechanics:
         self._vibrations_enabled = disturbances
         self._controls_enabled = True
         self._source_mode_configured = True
+
+    def _check_atl_cadence(self, bindings, time_series):
+        from .sources import ATLGroundMotion
+
+        for binding in bindings:
+            source = binding.source
+            if type(source) is ATLGroundMotion and source.cadence == 'shot':
+                if (time_series is None
+                        or time_series.replay_modes.get(binding.name) != 'previous'):
+                    raise ValueError(
+                        'Shot-held ATL: apply once and freeze updates, supply a previous '
+                        "shot record, or explicitly use cadence='turn'"
+                    )
 
     def _check_automatic_pipes(self, bindings):
         if self._pipes is None or not self._pipes.bodies:
@@ -2735,6 +2758,12 @@ class LineMechanics:
             binding for binding in self.manager.sources.values()
             if self._source_enabled(binding)
         )
+        needed = self.manager._body_closure(self._consumed_bodies())
+        self._check_atl_cadence(
+            (binding for binding in self.manager.sources.values()
+             if self._source_enabled(binding) and needed.intersection(binding.targets)),
+            self._time_series,
+        )
         if self._applied_source_recorder is not None:
             self._applied_source_recorder.check_case()
         if self._time_series is not None:
@@ -2796,7 +2825,7 @@ class LineMechanics:
         """Validate known finite replay domains before advancing any particles."""
         from scipy.constants import c
         from .runtime import has_fixed_reference
-        from .sources import PlaneWave, PointSource, VectorGroundMotion
+        from .sources import ATLGroundMotion, PlaneWave, PointSource, VectorGroundMotion
         from .sources import source_time_bounds
 
         if num_turns is None:
@@ -2813,6 +2842,9 @@ class LineMechanics:
                 continue
             if record is not None and not binding.live and name in record.values:
                 bounds = (record.time_s[0], record.time_s[-1])
+                if type(binding.source) is ATLGroundMotion:
+                    start, stop = source_time_bounds(binding.source, ())
+                    bounds = (max(bounds[0], start), min(bounds[1], stop))
             else:
                 positions = ()
                 if type(binding.source) in (PlaneWave, PointSource, VectorGroundMotion):

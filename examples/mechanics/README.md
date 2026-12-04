@@ -108,6 +108,54 @@ only the diagrams. First use may compile kernels in a source installation.
   regular expressions (escape literal dots with `re.escape`), a list of them,
   `True` for all or `False` for none. Selection is not a model change:
   computed time series include disabled sources and remain valid.
+- `RayleighWaveField(frequency_hz, density, seed, speed_m_s, ellipticity=0.)`
+  is a continuous world field with isotropic horizontal propagation,
+  one-sided vertical displacement PSD [m²/Hz], phase speed [m/s], and signed
+  radial/vertical amplitude ratio (positive retrograde, negative prograde).
+  Speed and ellipticity may be scalars or tables on the PSD frequency knots.
+  Its vertical coherency is `J0(2*pi*f*r/speed_m_s)` at horizontal separation
+  r; total horizontal PSD is ellipticity squared times the vertical PSD.
+  For a final-focus cantilever, sample the shared field with
+  `compute_support_motion()`, filter the rigid record with
+  `.through(BaseExcitedOscillator(...))` or a bending-mode matrix
+  `TabulatedResponse`, and bind the resulting record instead of the raw field.
+  Use an odd-length uniform grid for the offline FFT response to avoid an
+  unrepresentable complex Nyquist response. The FFT assumes period N*dt;
+  the resulting RigidMotion has finite replay bounds, so repeated long
+  tracking requires explicitly tiling the record (and repeats every N*dt).
+  Add independent local scalar PSD
+  bindings (different seeds) on the corresponding bodies to dilute coherency.
+  Translations add and finite rotations compose in source order. The oscillator
+  is an effective transfer, not a structural cantilever calculation.
+- `CrossSpectralDensity(frequency_hz, density, coherency, seed)` prescribes
+  a joint continuous spectrum of a scalar body coordinate in binding-target
+  order. It is not a spatial field. Supply auto-PSDs (frequencies, bodies)
+  and a Hermitian positive semidefinite unit-diagonal coherency matrix
+  (frequencies, bodies, bodies). For two bodies a coherency vector specifies
+  the off-diagonal; a density vector shares one auto-PSD across all bodies.
+  For magnitude-squared coherence K, supply sqrt(K)*exp(i*phase), with phase
+  measured or explicitly assumed. Linear complex interpolation can dilute
+  coherency magnitude when phase changes between frequency knots.
+- `ATLGroundMotion(coefficient_m_s, s_m, circumference_m, time_ref_s,
+  duration_s, min_period_s, min_wavelength_m, seed, n_modes)` is a scalar
+  closed-path displacement field (ATL A [m/s]), with explicit s coordinates
+  in binding order, zero ring mean and zero motion at the reference time.
+  The ideal differential variance is A*T*L*(1-L/C), with finite-band
+  restrictions. Choose min_period_s above the longest separately modelled
+  vibration period (e.g. 100 s), to avoid double counting. Each exact sample
+  costs O(n_modes × receivers). Default cadence='shot': apply once at shot
+  time and freeze updates. For simultaneous turn-resolved vibrations use
+  an ATL-only computed record at shot times with interpolation='previous'
+  (include the last validity endpoint), leaving other sources unrecorded.
+  cadence='turn' explicitly opts into costly exact turn updates. Evaluation
+  and replay are bounded by [time_ref_s, time_ref_s+duration_s].
+- Secular displacement rates need no new source: use a two-point linear
+  `TimeSeries([t_ref, t_ref+duration], [initial, initial+duration*rate])`,
+  with scalar or per-body columns in binding order, displacement in metres
+  and rate in m/s. The source rejects extrapolation; compiled tracking
+  currently evaluates this record on the host at each freeze. Long-term
+  disturbances are open loop, and realistic multi-day simulations require
+  orbit/alignment correction.
 - Body-local coordinates are `(x, y, s, pitch, yaw, roll)` in metres and
   survey radians, with rotation `Ry(yaw) Rx(-pitch) Rz(roll)`. A child always
   inherits its parent's motion. A source on a mounted child supplies relative

@@ -546,3 +546,50 @@ def test_rayleigh_tracking_clock_and_applied_history(test_context):
         expected.append(line.survey(include_element_frames=True)
                         .get_frame('q', which='elem_start').matrix)
     np.testing.assert_allclose(history.total_matrix, expected, atol=3e-15, rtol=0)
+
+
+@for_all_test_contexts
+def test_secular_rate_two_point_time_series(test_context):
+    env = xt.Environment()
+    for i in range(2):
+        env.new(f'q{i}', xt.Quadrupole, length=.5, k1=.1)
+    line = env.new_line(components=['q0', 'q1'])
+    line.set_particle_ref('proton', p0c=7e12)
+    line.build_tracker(_context=test_context)
+    mech = env.mechanics
+    for i in range(2):
+        line.mechanics.new_girder(f'g{i}', elements=[f'q{i}'])
+    t_ref, duration = 3600., 100000.
+    rates = np.array([3e-12, -7e-12])
+    drift = xt.mechanics.TimeSeries(
+        [t_ref, t_ref+duration], np.stack([np.zeros_like(rates), duration*rates]),
+    )
+    mech.add_source('settlement', drift, targets=['g0', 'g1'], component='y')
+    runtime = PreparedMechanics(line.mechanics)
+    assert not runtime.native_sources
+    record = mech.compute_time_series(time_s=[t_ref, t_ref+duration])
+
+    def shifts():
+        return np.array([line[f'q{i}'].shift_y for i in range(2)])
+
+    for t in [t_ref, t_ref+.123, t_ref+12345.67, t_ref+duration]:
+        expected = rates*(t-t_ref)
+        line.mechanics.apply(time_s=t, time_series=record)
+        np.testing.assert_allclose(shifts(), expected, atol=1e-20, rtol=0.)
+        runtime.apply(t, record)
+        runtime.finish()
+        np.testing.assert_allclose(shifts(), expected, atol=1e-20, rtol=0.)
+    for t in [t_ref-1., t_ref+duration+1.]:
+        with pytest.raises(ValueError, match='outside'):
+            line.mechanics.apply(time_s=t)
+        with pytest.raises(ValueError, match='outside'):
+            runtime.apply(t)
+    line.mechanics.enable_vibrations(backend='compiled', time_origin_s=t_ref)
+    particles = line.build_particles()
+    particles.time_s = 12345.67
+    line.track(particles, num_turns=1)
+    expected = rates*(line.mechanics.last_applied_time_s-t_ref)
+    np.testing.assert_allclose(shifts(), expected, atol=1e-20, rtol=0.)
+    particles.time_s = duration+1.
+    with pytest.raises(ValueError, match='outside'):
+        line.track(particles, num_turns=1)

@@ -605,7 +605,7 @@ class PlaneWave(_PropagatedMotion):
         elif amplitude is not None or frequency_hz is not None or phase_rad != 0.:
             raise ValueError('Specify source or harmonic parameters, not both')
         speed = checked_scalar(speed_m_s, 'speed_m_s')
-        if isinstance(waveform, (LiveValue, CrossSpectralDensity)):
+        if isinstance(waveform, (LiveValue, CrossSpectralDensity, ATLGroundMotion)):
             raise ValueError(f'{type(waveform).__name__} is a body-local input, not a spatial waveform')
         if (speed <= 0 or getattr(waveform, 'frame', None) != 'body_local'
                 or getattr(waveform, 'unit', 'm') != 'm'):
@@ -684,7 +684,7 @@ class PointSource(_PropagatedMotion):
         self.__post_init__()
 
     def __post_init__(self):
-        if isinstance(self.waveform, (LiveValue, CrossSpectralDensity)):
+        if isinstance(self.waveform, (LiveValue, CrossSpectralDensity, ATLGroundMotion)):
             raise ValueError(f'{type(self.waveform).__name__} is a body-local input, not a spatial waveform')
         for name in ('decay_length_m', 'speed_m_s'):
             object.__setattr__(self, name, checked_scalar(getattr(self, name), name))
@@ -1128,6 +1128,122 @@ class CrossSpectralDensity:
 
 
 @dataclass(frozen=True)
+class ATLGroundMotion:
+    """Finite-band ATL differential displacement along a closed reference path.
+
+    coefficient_m_s is the ATL A [m²/(s*m) = m/s], with no default.
+    s_m [m] is in binding-target order; circumference_m [m] sets the
+    spatial period. No zero spatial mode, so the ring-average displacement
+    is zero. The ideal double-increment variance is A*T*L*(1-L/C) for
+    shortest arc separation L and circumference C; finite cutoffs further
+    limit the ATL regime. Motion is zero at time_ref_s and defined through
+    time_ref_s+duration_s. The longest period is duration_s; the shortest
+    period and wavelength are min_period_s [s] and min_wavelength_m [m].
+    Choose min_period_s above the longest period of separately modelled
+    vibration (typically minutes or longer) to avoid double counting.
+
+    This scalar body-local field does not infer support tilts. Each exact
+    sample costs O(n_modes * receivers). By default cadence='shot': apply
+    once and hold the pose, or supply a previous-interpolation shot record
+    for automatic tracking. cadence='turn' explicitly opts into exact
+    automatic turn updates. No per-turn evaluation is needed for a shot.
+    """
+
+    coefficient_m_s: float
+    s_m: tuple
+    circumference_m: float
+    time_ref_s: float
+    duration_s: float
+    min_period_s: float
+    min_wavelength_m: float
+    seed: int
+    n_modes: int
+    cadence: str = 'shot'
+    unit = 'm'
+    frame = 'body_local'
+
+    def __post_init__(self):
+        from .motion import frozen_array
+
+        for name in ('coefficient_m_s', 'circumference_m', 'time_ref_s',
+                     'duration_s', 'min_period_s', 'min_wavelength_m'):
+            object.__setattr__(self, name, checked_scalar(getattr(self, name), name))
+        if (self.coefficient_m_s < 0 or self.circumference_m <= 0
+                or not 0 < self.min_period_s < self.duration_s
+                or not 0 < self.min_wavelength_m <= self.circumference_m
+                or not np.isfinite(self.time_ref_s+self.duration_s)
+                or self.time_ref_s+self.duration_s <= self.time_ref_s):
+            raise ValueError('Use nonnegative ATL coefficient, positive circumference and valid cutoffs')
+        if (isinstance(self.seed, (bool, np.bool_))
+                or not isinstance(self.seed, (int, np.integer)) or self.seed < 0):
+            raise ValueError('seed must be a nonnegative integer')
+        if not isinstance(self.n_modes, int) or isinstance(self.n_modes, bool) or self.n_modes < 16:
+            raise ValueError('Use at least 16 random modes')
+        if self.cadence not in ('shot', 'turn'):
+            raise ValueError("Use ATL cadence='shot' or 'turn'")
+        positions = frozen_array(self.s_m)
+        if positions.ndim != 1 or not len(positions):
+            raise ValueError('Use one s_m coordinate per binding target')
+        object.__setattr__(self, 's_m', tuple(positions))
+        object.__setattr__(self, 'seed', int(self.seed))
+
+        rng = np.random.default_rng(self.seed)
+        # Log-uniform temporal and harmonic-discrete spatial proposals.
+        omega_min = 2*np.pi/self.duration_s
+        log_range = np.log(self.duration_s/self.min_period_s)
+        omega = omega_min*np.exp(rng.random(self.n_modes)*log_range)
+        n_max = int(self.circumference_m/self.min_wavelength_m)
+        indices = np.arange(1, n_max+1, dtype=float)
+        probability = 1./indices
+        probability /= probability.sum()
+        selected = rng.choice(n_max, self.n_modes, p=probability)
+        k = 2*np.pi*indices[selected]/self.circumference_m
+        amplitude = np.sqrt(
+            (4*self.coefficient_m_s/(np.pi*self.circumference_m*self.n_modes))
+            * log_range/(omega*k**2*probability[selected])
+        )
+        k *= rng.choice([-1., 1.], self.n_modes)
+        phases = rng.uniform(0., 2*np.pi, self.n_modes)
+        for name, value in (
+            ('_frequencies', np.concatenate((omega/(2*np.pi), [0.]))),
+            ('_wavevectors', k),
+            ('_coefficients', amplitude*np.exp(1j*phases)),
+        ):
+            value.flags.writeable = False
+            object.__setattr__(self, name, value)
+
+    def _check_receivers(self, count):
+        if count != len(self.s_m):
+            raise ValueError('ATLGroundMotion s_m count must match binding targets')
+
+    def _check_time(self, time_s, time_s_error=0.):
+        times = np.asarray(time_s)
+        if (not np.all(np.isfinite(times))
+                or np.any((times-self.time_ref_s)+time_s_error < 0.)
+                or np.any((times-(self.time_ref_s+self.duration_s))+time_s_error > 0.)):
+            raise ValueError('Requested time lies outside the ATL motion interval')
+
+    def _terms(self, s_m):
+        s = np.remainder(s_m, self.circumference_m)
+        lines = self._coefficients[:, None]*np.exp(1j*self._wavevectors[:, None]*s)
+        constant = -1j*lines.imag.sum(axis=0)
+        return self._frequencies, np.concatenate((lines, constant[None, :]), axis=0)
+
+    def evaluate(self, time_s, positions_m):
+        self._check_receivers(len(positions_m))
+        self._check_time(time_s)
+        phase = np.exp(2j*np.pi*(np.asarray(time_s)[:, None]-self.time_ref_s)
+                       * self._frequencies)
+        chunk = max(1, _SPECTRAL_RECEIVER_SCRATCH_BYTES // (64*self.n_modes))
+        output = np.empty((len(time_s), len(self.s_m)))
+        for start in range(0, len(self.s_m), chunk):
+            stop = min(start+chunk, len(self.s_m))
+            _, coefficients = self._terms(self.s_m[start:stop])
+            output[:, start:stop] = (phase @ coefficients).imag
+        return output
+
+
+@dataclass(frozen=True)
 class RayleighWaveField:
     """Isotropic continuous Rayleigh-wave displacement field in world XYZ.
 
@@ -1263,7 +1379,7 @@ class VectorGroundMotion:
     def __post_init__(self):
         components = tuple(self.components)
         for component in components:
-            if isinstance(component, (LiveValue, CrossSpectralDensity)):
+            if isinstance(component, (LiveValue, CrossSpectralDensity, ATLGroundMotion)):
                 raise ValueError(f'{type(component).__name__} is a body-local input, not a spatial waveform')
         if np.iscomplexobj(self.mixing):
             raise ValueError('World mixing matrix must be real')
@@ -1328,6 +1444,7 @@ SOURCE_CLASSES = {
         VectorGroundMotion,
         RayleighWaveField,
         CrossSpectralDensity,
+        ATLGroundMotion,
     )
 }
 
@@ -1404,6 +1521,8 @@ def source_time_bounds(source, positions_m):
     """Replay bounds for built-in sources with finite support."""
     from .motion import ModalMotion, RigidMotion
 
+    if type(source) is ATLGroundMotion:
+        return source.time_ref_s, source.time_ref_s+source.duration_s
     if type(source) in (TimeSeries, ModalMotion, RigidMotion):
         return float(source.time_s[0]), float(source.time_s[-1])
     if type(source) in (PointSource, PlaneWave):
@@ -1544,7 +1663,7 @@ def prepare_source_replay(source, times, positions):
             return all(supported(child) for child in children)
         return type(node) in (
             Harmonic, Spectrum, TimeSeries, _ScalarModeField, PSD,
-            RigidMotion, ModalMotion, RayleighWaveField, CrossSpectralDensity,
+            RigidMotion, ModalMotion, RayleighWaveField, CrossSpectralDensity, ATLGroundMotion,
         )
 
     def prepare(node, receivers):
