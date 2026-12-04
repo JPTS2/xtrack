@@ -56,9 +56,10 @@ only the diagrams. First use may compile kernels in a source installation.
   closed ring, the attached span wraps across the origin if necessary;
   ambiguous spans require an explicit `at`. Once a line has placed or
   attached anything, cycling a closed ring can preserve world frames while
-  moving the turn boundary. Rigid sections with repeated occurrences are
-  not yet qualified for cycling; avoid this combination. Other sequence or
-  geometry changes require reconstruction. As for
+  moving the turn boundary. As for aperture placements, `name::k` means the
+  k-th occurrence in the current order: a cycle that renumbers a repeated
+  element inside a rigid section is rejected; clear and rebuild the section.
+  Other sequence or geometry changes require reconstruction. As for
   aperture pipes, `at` never attaches anything. Only an explicit `elements`
   list or `line.mechanics.attach()` / `attach_bodies()` binds tracking maps.
   World and parent placements can be constructed in bulk before a line even
@@ -71,10 +72,11 @@ only the diagrams. First use may compile kernels in a source installation.
   `name` and `body` columns. Keep engineering
   catalogue dimensions separate from required kinematic inputs.
 - Each body only describes how it rests on the body below it: its `parent`
-  (the ground, for a root) and its own `supports`. Supports are a dict or
-  Table of equal-length columns `x, y, s` (body frame) or `X, Y, Z` (survey
-  frame) [m], with optional unit normals of the supporting surface `nx, ny,
-  ns` / `NX, NY, NZ` (default body-local +y, a floor). Each support also
+  (the ground, for a root; `ground` is reserved as a body name) and its own
+  `supports`. Supports are a dict or Table of equal-length columns `x, y, s`
+  (body frame) or `X, Y, Z` (survey frame) [m], with optional unit normals of
+  the supporting surface `nx, ny, ns` / `NX, NY, NZ` (default body-local +y,
+  a floor). Each support also
   needs a `contact_width` [m], one value or a column: the size of its floor
   contact, sampled at its centre and +-width/2 along two tangents.
   `set_supports()` changes them. Nothing is assigned upward; `get_connection_table(body=...)`
@@ -102,8 +104,10 @@ only the diagrams. First use may compile kernels in a source installation.
   omit `component` for world fields or six-coordinate sources.
   `compute_support_motion()` returns the
   same motion with the fit residual, without binding anything. `mech.disable(source=...)` and
-  `mech.enable(source=...)` take a name, regular expression, list or `True`,
-  as for match targets.
+  `mech.enable(source=...)` select like `Optimize.disable/enable`: full-match
+  regular expressions (escape literal dots with `re.escape`), a list of them,
+  `True` for all or `False` for none. Selection is not a model change:
+  computed time series include disabled sources and remain valid.
 - Body-local coordinates are `(x, y, s, pitch, yaw, roll)` in metres and
   survey radians, with rotation `Ry(yaw) Rx(-pitch) Rz(roll)`. A child always
   inherits its parent's motion. A source on a mounted child supplies relative
@@ -186,5 +190,7 @@ Packed bunch phases, long-duration streaming and actual GPU acceptance remain
 separate work. CPU and OpenMP numerical tests do not establish GPU throughput.
 
 Whole-environment serialization preserves supported serializable definitions,
-not automatic enable flags, prepared records or live providers. Use independent
-environment copies for independent scenarios.
+not automatic enable flags, prepared records or live providers. As for the
+aperture data, a deep `line.copy()` or `line.to_dict()` carries the whole
+mechanics model into the copy's own environment; `env.copy()` keeps bodies
+shared between lines. Use independent copies for independent scenarios.

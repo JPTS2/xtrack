@@ -249,3 +249,11 @@ def test_selected_quad_animation_renders_without_applying_motion(tmp_path):
         assert not np.array_equal(first, np.array(gif.convert('RGB')))
     assert (line['q1'].shift_x, line['q1'].shift_y) == before
     plt.close('all')
+
+
+def test_ground_is_reserved_for_the_fixed_reference():
+    mech = xt.Environment().mechanics
+    with pytest.raises(ValueError, match='fixed reference'):
+        mech.new_girder('ground', at=xt.Frame())
+    with pytest.raises(ValueError, match='fixed reference'):
+        mech.new_girders({'ground': dict(at=xt.Frame())})

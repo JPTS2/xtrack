@@ -27,6 +27,7 @@ from .sources import LiveValue, decode_source, encode_source, requires_time_seri
 from .motion import (RigidMotion, COORDINATES, frozen_array, checked_times,
                      sample_at)
 from .installation import RigidOffset
+from .tables import GROUND
 from .local_deformations import (
     rotation_increment,
     compose_rotation,
@@ -786,8 +787,7 @@ class MechanicsManager:
         if not isinstance(name, str) or not name:
             raise ValueError('Use a new nonempty body name')
         if rigid_section is not None:
-            if name in self._bodies:
-                raise ValueError('Use a new nonempty body name')
+            self._check_new_body_name(name)
             if elements is not None:
                 raise ValueError('Select elements or rigid_section, not both')
             from .sections import prepare_sections, install_sections
@@ -864,8 +864,7 @@ class MechanicsManager:
         definitions = []
         all_elements, survey_references = [], []
         for name, value in assignments.items():
-            if not isinstance(name, str) or not name or name in self._bodies:
-                raise ValueError('Use a new nonempty body name')
+            self._check_new_body_name(name)
             options = dict(value) if isinstance(value, dict) else {'elements': value}
             if set(options) - {
                 'elements', 'at', 'offset', 'parent', 'supports', 'kind',
@@ -969,6 +968,12 @@ class MechanicsManager:
         """Create a transverse field-axis body relative to one attached chart."""
         return self._line(line).new_solenoid_axis(name, elements=elements, at=at)
 
+    def _check_new_body_name(self, name):
+        if not isinstance(name, str) or not name or name in self._bodies:
+            raise ValueError('Use a new nonempty body name')
+        if name == GROUND:
+            raise ValueError(f"'{GROUND}' names the fixed reference below every root body")
+
     def _body_definition(
         self,
         name,
@@ -987,8 +992,7 @@ class MechanicsManager:
             )
         if not isinstance(transverse_only, (bool, np.bool_)):
             raise ValueError('A transverse-only body flag must be boolean')
-        if not isinstance(name, str) or not name or name in self._bodies:
-            raise ValueError('Use a new nonempty body name')
+        self._check_new_body_name(name)
         bodies = self._bodies if bodies is None else bodies
         if isinstance(parent, RigidBody):
             if bodies.get(parent.name) is not parent:
@@ -1319,42 +1323,44 @@ class MechanicsManager:
             view._runtime = None
 
     def enable(self, source=True):
-        """Enable sources by name, regular expression, list, or True for all."""
+        """Enable sources by name or regular expression, a list of them, or True.
+
+        Selectors follow Optimize.enable: strings are full-match regular
+        expressions, True selects all sources and False disables all.
+        """
         self._set_enabled(source, True)
 
     def disable(self, source=True):
-        """Disable sources by name, regular expression, list, or True for all.
+        """Disable sources by name or regular expression, a list of them, or True.
 
-        A disabled source stays bound and is listed in get_source_table();
-        it contributes nothing until enabled again. The disabled_sources
-        argument of individual calls disables further sources temporarily.
+        A disabled source stays bound, listed in get_source_table() and
+        included in computed time series; it contributes nothing until enabled
+        again. The disabled_sources argument of individual calls disables
+        further sources temporarily. False enables all sources.
         """
         self._set_enabled(source, False)
 
     def _set_enabled(self, selector, enabled):
         import re
 
-        if selector is True:
-            names = tuple(self._sources)
+        if selector is True or selector is False:
+            names = set(self._sources)
+            enabled = enabled if selector else not enabled
         else:
-            if not isinstance(selector, (str, list, tuple)):
-                raise ValueError('Select sources by name, regular expression, list or True')
-            patterns = (selector,) if isinstance(selector, str) else tuple(selector)
-            names = []
-            for pattern in patterns:
-                if not isinstance(pattern, str):
-                    raise ValueError('Select sources by name or regular expression')
-                matched = [name for name in self._sources if re.fullmatch(pattern, name)]
-                if not matched:
-                    raise ValueError(f'No source matches {pattern!r}')
-                names.extend(matched)
+            patterns = (selector,) if isinstance(selector, str) else selector
+            if not isinstance(patterns, (list, tuple)) or not all(
+                    isinstance(pattern, str) for pattern in patterns):
+                raise ValueError('Select sources by name or regular expression, a list of them, or True')
+            names = {name for pattern in patterns for name in self._sources
+                     if re.fullmatch(pattern, name)}
         self._check_source_edit()
-        disabled = set(self._disabled) | set(names) if not enabled else (
-            set(self._disabled) - set(names))
-        self._disabled = tuple(name for name in self._sources if name in disabled)
-        self._revision += 1
-        for view in self._line_views.values():
-            view._runtime = None
+        disabled = set(self._disabled) - names if enabled else set(self._disabled) | names
+        disabled = tuple(name for name in self._sources if name in disabled)
+        if disabled != self._disabled:
+            # Selection is not a model change: records and support operators stay valid.
+            self._disabled = disabled
+            for view in self._line_views.values():
+                view._runtime = None
 
     def _world_plan(self, targets):
         """Shared receivers and support operators of root bodies, cached per revision."""
@@ -1403,7 +1409,8 @@ class MechanicsManager:
         if interpolation not in ('auto', 'linear', 'previous'):
             raise ValueError('Use auto, linear or previous record interpolation')
         times = checked_times(time_s)
-        mask = self._source_mask(disabled_sources)
+        # A record is a realization: globally disabled sources are included.
+        mask = self._source_names(disabled_sources)
         prescribed = {
             name: binding for name, binding in self.sources.items()
             if not binding.live and name not in mask
@@ -1439,12 +1446,15 @@ class MechanicsManager:
                 parent = self.bodies[parent].parent
         return needed
 
-    def _source_mask(self, names):
+    def _source_names(self, names):
         names = (names,) if isinstance(names, str) else tuple(names)
         for name in names:
             if not isinstance(name, str) or name not in self.sources:
                 raise ValueError(f'Unknown disabled source {name!r}')
-        return tuple(dict.fromkeys((*names, *self._disabled)))
+        return tuple(dict.fromkeys(names))
+
+    def _source_mask(self, names):
+        return tuple(dict.fromkeys((*self._source_names(names), *self._disabled)))
 
     def _sample_live_values(self, time_s, *, bodies=None, disabled_sources=()):
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
@@ -2004,6 +2014,10 @@ class MechanicsManager:
         environment. Conflicting local edits or changed reference geometry
         must be resolved before saving, just as before application.
         """
+        return self._to_dict()
+
+    def _to_dict(self, lines=None):
+        """Lines are saved by environment name, or by the keys of a given mapping."""
         from .sections import serialize_sections
 
         self._check_aliases()
@@ -2040,15 +2054,21 @@ class MechanicsManager:
                     support_names=None if body._support_names is None else list(body._support_names),
                 )
             )
-        lines = []
+        stored_lines = []
         for line, view in self._line_views.items():
             if not view._has_configuration and view._element_names is None:
                 continue
-            names = [name for name, ll in self.env.lines.items() if ll is line]
-            if len(names) != 1:
-                raise ValueError(
-                    'Register configured lines under one environment name before serialization'
-                )
+            if lines is None:
+                names = [name for name, ll in self.env.lines.items() if ll is line]
+                if len(names) != 1:
+                    raise ValueError(
+                        'Register configured lines under one environment name before '
+                        'serialization, or copy/save the line itself'
+                    )
+            else:
+                names = [key for key, ll in lines.items() if ll is line]
+                if not names:
+                    continue
             attachments = []
             for a in view._attachments.values():
                 attachments.append(
@@ -2058,7 +2078,7 @@ class MechanicsManager:
                         if key not in ('last_written', 'object_id')
                     }
                 )
-            lines.append(
+            stored_lines.append(
                 dict(
                     line=names[0],
                     reference_frame=view._reference.matrix.tolist(),
@@ -2097,7 +2117,7 @@ class MechanicsManager:
                 )
                 for b in self.sources.values()
             ],
-            lines=lines,
+            lines=stored_lines,
         )
 
     def from_dict(self, data):
@@ -2107,17 +2127,22 @@ class MechanicsManager:
         Existing attachments, adopted inputs or explicit survey placements must
         be cleared first. Automatic vibrations remain disabled after loading.
         """
+        return self._from_dict(data)
+
+    def _from_dict(self, data, lines=None):
+        """Lines are found by environment name, or in a given mapping."""
         if self._has_configuration:
             raise ValueError('Load mechanics into an empty manager')
+        lines = self.env.lines if lines is None else lines
         candidate = MechanicsManager(self.env)
-        aperture_lines = [self.env.lines[item['line']] for item in data['lines']
+        aperture_lines = [lines[item['line']] for item in data['lines']
                           if item.get('pipes')]
         if aperture_lines:
             aperture_env = self.env.aperture
             was_built = aperture_env.is_built
             unbuilt = [line.aperture for line in aperture_lines if not line.aperture.is_built]
         try:
-            candidate._load_definitions(data)
+            candidate._load_definitions(data, lines)
         except Exception:
             if aperture_lines:
                 if not was_built:
@@ -2146,7 +2171,7 @@ class MechanicsManager:
         self._revision += 1
         return self
 
-    def _load_definitions(self, data):
+    def _load_definitions(self, data, lines):
         for item in data['bodies']:
             b = self._body_definition(
                 item['name'],
@@ -2185,7 +2210,7 @@ class MechanicsManager:
         self._disabled = tuple(item['name'] for item in data['sources']
                                if not item.get('enabled', True))
         for item in data['lines']:
-            view = self.for_line(item['line'])
+            view = self.for_line(lines[item['line']])
             view.set_reference_frame(Frame(item['reference_frame']))
             from .sections import load_sections
 
@@ -2408,6 +2433,7 @@ class LineMechanics:
     def _disabled_tracking_sources(self):
         key = (
             self.manager._revision,
+            self.manager._disabled,
             self._source_mode_configured,
             self._vibrations_enabled,
             self._controls_enabled,
@@ -2591,14 +2617,16 @@ class LineMechanics:
             raise ValueError('Rigid sections require one common pose per turn')
         if backend == 'compiled' and sampling != 'turn':
             raise ValueError('Compiled mechanics currently freezes at turn boundaries')
+        # The line mask holds only its own names; global selection is read at use.
         mask = (self._tracking_source_mask if disabled_sources is None
-                else self.manager._source_mask(disabled_sources))
+                else self.manager._source_names(disabled_sources))
         needed = self.manager._body_closure(self._consumed_bodies())
         bindings = [
             binding
             for binding in self.manager.sources.values()
             if needed.intersection(binding.targets)
             and binding.name not in mask
+            and binding.name not in self.manager._disabled
             and (disturbances or binding.role == 'control')
         ]
         self._check_automatic_pipes(bindings)
@@ -2731,9 +2759,13 @@ class LineMechanics:
                 self._check()
                 try:
                     self._runtime = PreparedMechanics(self)
-                except NotImplementedError:
+                except NotImplementedError as error:
                     if self._backend == 'compiled':
                         raise
+                    from .kernels import KernelsUnavailable
+                    if isinstance(error, KernelsUnavailable):
+                        import warnings
+                        warnings.warn(f'{error}; using reference mechanics updates')
                     self._runtime = None
             else:
                 self._runtime.guard.check()
@@ -3708,11 +3740,20 @@ class LineMechanics:
         if (new != old[shift:] + old[:shift]
                 or geometry != self._line_geometry[shift:] + self._line_geometry[:shift]):
             return False
+        occurrences = None
         for section in self._sections.values():
             boundaries = section['boundary_names']
             indices = [new.index(name) for name in boundaries]
             if indices != sorted(indices):
                 return False
+            if occurrences is None:
+                occurrences = list(self.line.get_table().name)
+            # As for aperture placements, an occurrence name is its current
+            # ordinal; a cycle that renumbers a section member needs a rebuild.
+            if occurrences[indices[1] + 1:indices[2]] != list(section['members']):
+                raise ValueError(
+                    f"{section['body']}: line cycle renumbers repeated occurrences "
+                    'inside its rigid section; clear and rebuild the section')
         survey = self._nominal_survey(include_element_frames=True, reverse=False)
         if not _survey_is_closed(survey):
             return False

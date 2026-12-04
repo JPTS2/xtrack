@@ -167,10 +167,45 @@ def test_environment_roundtrip_and_copy_do_not_double_apply():
         assert copied['q1'].shift_y == pytest.approx(before, abs=1e-18)
         copied.mechanics.restore()
         assert copied['q1'].shift_y == 3e-6
-    with pytest.raises(NotImplementedError, match='complete environment'):
-        line.to_dict()
-    with pytest.raises(NotImplementedError, match='env.copy'):
-        line.copy()
+    # A deep line copy carries the whole model into its own environment, as
+    # the aperture data does; only a shallow copy would share attached objects.
+    for copied in (line.copy(), xt.Line.from_dict(line.to_dict())):
+        assert copied.env is not env
+        assert copied['q1'].shift_y == before
+        copied.env.mechanics.apply(time_s=.1)
+        assert copied['q1'].shift_y == pytest.approx(before, abs=1e-18)
+        copied.env.mechanics['g'].shift_y = 0.
+        copied.env.mechanics.restore()
+        assert copied['q1'].shift_y == 3e-6
+    assert line['q1'].shift_y == before
+    with pytest.raises(NotImplementedError, match='shallow copy'):
+        line.copy(shallow=True)
+
+
+def test_anonymous_line_copy_and_dict_track_like_the_original():
+    line = xt.Line(elements={'q': xt.Quadrupole(length=.5, k1=.1),
+                             'd': xt.Drift(length=1.)}, element_names=['q', 'd'])
+    line.particle_ref = xt.Particles(p0c=1e9)
+    body = line.mechanics.new_girder('g', elements=['q'])
+    body.installation.shift_x = 1e-3
+    line.env.mechanics.add_source('tone', Harmonic(1e-6, 3.), targets='g')
+    line.env.mechanics.disable('tone')
+    line.env.mechanics.apply(time_s=.2)
+
+    def track(ll):
+        particles = ll.build_particles(x=[0.])
+        ll.track(particles)
+        return particles.px[0]
+
+    expected = track(line)
+    for copied in (line.copy(), xt.Line.from_dict(line.to_dict())):
+        assert copied.env.mechanics.get_source_table().enabled.tolist() == [False]
+        copied.env.mechanics.apply(time_s=.2)
+        assert track(copied) == expected
+        copied.env.mechanics['g'].installation.shift_x = 2e-3
+        copied.env.mechanics.apply(time_s=.2)
+        assert track(copied) != expected
+    assert track(line) == expected
 
 
 def test_conflicting_edits_aliases_and_topology_fail_before_writes():

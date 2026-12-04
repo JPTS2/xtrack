@@ -278,10 +278,9 @@ def test_unattached_configuration_uses_environment_snapshot_not_line_copy_or_pic
     assert '_mechanics' not in env.__getstate__()
 
     line.mechanics.set_reference_frame(xt.Frame.from_survey_angles(X=123.))
-    with pytest.raises(NotImplementedError, match='complete environment'):
-        line.to_dict()
-    with pytest.raises(NotImplementedError, match='env.copy'):
-        line.copy()
+    for copied in (line.copy(), xt.Line.from_dict(line.to_dict())):
+        assert copied.env is not env
+        assert copied.mechanics.reference_frame.X == 123.
     with pytest.raises(NotImplementedError, match='to_dict'):
         env.__getstate__()
 

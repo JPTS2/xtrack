@@ -11,6 +11,9 @@ import numpy as np
 from ..table import Table
 from .motion import angles_from_matrix, checked_times
 
+# The fixed reference below every root body; reserved as a body name.
+GROUND = 'ground'
+
 
 def _support_rows(body):
     """Body-local and survey-frame supports; a body without supports is listed at its datum."""
@@ -57,8 +60,8 @@ def connection_table(manager, body=None, *, names=None):
         rows['name'].extend(item._support_names or [item.name] * count)
         rows['body'].extend([item.name] * count)
         rows['kind'].extend([item.kind] * count)
-        rows['to'].extend([below or 'ground'] * count)
-        rows['to_kind'].extend(['ground' if below is None else bodies[below].kind] * count)
+        rows['to'].extend([below or GROUND] * count)
+        rows['to_kind'].extend([GROUND if below is None else bodies[below].kind] * count)
         rows['explicit'].extend([explicit] * count)
         if below is None:
             other = np.full((count, 3), np.nan)
@@ -122,7 +125,7 @@ def hierarchy_table(view, body=None):
             raise ValueError(f'Body {body!r} is not attached to this line')
         visit(body, -1, 0)
     elif roots or fixed:
-        rows.append(('ground', 'fixed reference', 'ground', -1, 0))
+        rows.append((GROUND, 'fixed reference', GROUND, -1, 0))
         for name in roots:
             visit(name, 0, 1)
         for name, kind, binding in fixed:

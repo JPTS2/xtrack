@@ -434,10 +434,62 @@ def test_sources_enable_and_disable_like_match_targets():
     mech.remove_source('pump')
     mech.enable(source=True)
     assert total() == pytest.approx(3e-6)
-    with pytest.raises(ValueError, match='No source matches'):
-        mech.disable(source='missing')
-    with pytest.raises(ValueError, match='list or True'):
-        mech.disable(source=False)
+    # As Optimize.disable: no match selects nothing, and False selects the complement.
+    mech.disable(source='missing')
+    assert total() == pytest.approx(3e-6)
+    mech.disable(source=False)
+    assert total() == pytest.approx(3e-6)
+    mech.enable(source=False)
+    assert total() == 0.
+    with pytest.raises(ValueError, match='list of them, or True'):
+        mech.disable(source=1)
+
+
+def test_source_selection_is_separate_from_records_and_line_masks():
+    line = xt.Line(elements={'q': xt.Quadrupole(length=.5)})
+    mech = line.env.mechanics
+    line.mechanics.new_body('girder', elements=['q'])
+    mech.add_source('a', M.Harmonic(1e-6, 3.), targets='girder', component='y')
+    mech.add_source('b', M.Harmonic(2e-6, 5.), targets='girder', component='x')
+    mech.add_source('bx1', M.Harmonic(3e-6, 7.), targets='girder', component='x')
+    record = mech.compute_time_series(time_s=np.linspace(0., 1., 11))
+    mech.disable(source='b')
+    # A record survives selection, and the same realization is replayed.
+    with_record = mech.get_table(time_s=.3, time_series=record)
+    masked = mech.get_table(time_s=.3, time_series=record, disabled_sources='b')
+    assert with_record['dynamic_X', 'girder'] == masked['dynamic_X', 'girder']
+    mech.enable(source='b')
+    assert mech.get_table(time_s=.3, time_series=record)['dynamic_X', 'girder'] != (
+        with_record['dynamic_X', 'girder'])
+    # A full-match regex: 'b' selects neither 'bx1' nor a prefix.
+    assert mech.get_source_table().enabled.tolist() == [True, True, True]
+    mech.disable(source='b')
+    assert mech.get_source_table().enabled.tolist() == [True, False, True]
+    # A line override never captures the global selection.
+    line.mechanics.enable_vibrations(disabled_sources=())
+    assert line.mechanics._tracking_source_mask == ()
+    line.mechanics.freeze_updates()
+    mech.enable(source='b')
+    line.mechanics.enable_vibrations()
+    assert line.mechanics._source_enabled(mech.sources['b'])
+    line.mechanics.freeze_updates()
+    # Globally disabled records are computed: a realization is not a selection.
+    mech.disable(source='b')
+    assert 'b' in mech.compute_time_series(time_s=[0., 1.]).values
+
+
+def test_a_disabled_fft_source_needs_no_record_for_tracking():
+    line = xt.Line(elements={'q': xt.Quadrupole(length=.5)})
+    mech = line.env.mechanics
+    line.mechanics.new_body('girder', elements=['q'])
+    mech.add_source('ground', M.PSD([1., 10.], [1e-18, 1e-18], seed=42),
+                    targets='girder')
+    mech.disable('ground')
+    line.mechanics.enable_vibrations()
+    line.mechanics.freeze_updates()
+    mech.enable('ground')
+    with pytest.raises(ValueError, match='compute_time_series'):
+        line.mechanics.enable_vibrations()
 
 
 def test_point_source_relative_delays_are_exact_and_finite_at_the_source():
