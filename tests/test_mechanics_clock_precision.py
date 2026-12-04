@@ -23,6 +23,13 @@ def make_clock_line():
     return line
 
 
+def compensated_clock(line, particles):
+    """The clock that the next prepared call continues, on either clock layout."""
+    return line.mechanics._runtime._clock_for(
+        particles, *(float(getattr(particles, name))
+                     for name in ('time_s', 'reference_turns', 't_sim')))
+
+
 def test_compensated_fcc_clock_preserves_kilohertz_phase_over_one_million_turns():
     step = .000302343162587492
     count = 1000000
@@ -52,10 +59,9 @@ def test_prepared_clock_and_mechanical_phase_are_chunk_invariant():
     assert line['q'].shift_x == whole_value
     expected_source = 1e-7*math.sin(2*np.pi*1000.*(96*step)+.4)
     assert whole_value == pytest.approx(expected_source,rel=1e-14,abs=1e-23)
-    runtime = line.mechanics._runtime
-    assert isinstance(runtime._clocks[whole][0],CompensatedFloat)
-    assert runtime._clocks[whole][0].lo != 0.
-    assert runtime._clocks[whole][0] == runtime._clocks[divided][0]
+    clock = compensated_clock(line,whole)
+    assert clock.lo != 0.
+    assert clock == compensated_clock(line,divided)
 
 
 def test_prepared_clock_external_time_edit_starts_a_new_epoch():
@@ -79,12 +85,17 @@ def test_prepared_clock_period_change_keeps_published_physical_origin():
     line = make_clock_line()
     particle = line.build_particles()
     line.track(particle,num_turns=7)
-    origin, previous_step = particle.time_s, particle.t_sim
+    previous_step = particle.t_sim
+    # A native residual travels with the particles; otherwise the new period
+    # starts a new epoch at the published time.
+    if hasattr(particle,'_time_s_error'):
+        expected = CompensatedFloat(particle.time_s,particle._time_s_error)
+    else:
+        expected = CompensatedFloat(particle.time_s)
     particle.update_p0c(np.array([3e9]))
     line.track(particle,num_turns=3)
     assert particle.t_sim != previous_step
-    expected = CompensatedFloat(origin)
     for _ in range(3):
         expected = expected+particle.t_sim
     assert particle.time_s == float(expected)
-    assert line.mechanics._runtime._clocks[particle][2] == particle.t_sim
+    assert compensated_clock(line,particle) == expected

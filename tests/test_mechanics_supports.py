@@ -145,11 +145,13 @@ def test_rigid_floor_motion_is_followed_exactly(layout):
     motion, residual = mech.compute_support_motion(
         RigidField(translation, rotation, origin=frame.XYZ), time_s=[0., 1.])
     local_rotation = frame.E_matrix.T @ rotation
+    # Exact up to rounding in the support fit, a few hundred ulp of the motion.
+    atol = 1e-12 * np.abs(np.r_[translation, rotation]).max()
     np.testing.assert_allclose(motion.values[0, 0, :3], frame.E_matrix.T @ translation,
-                               rtol=0, atol=1e-18)
+                               rtol=0, atol=atol)
     np.testing.assert_allclose(motion.values[0, 0, 3:], local_rotation * [-1., 1., 1.],
-                               rtol=0, atol=1e-18)
-    assert residual.max() < 1e-18
+                               rtol=0, atol=atol)
+    assert residual.max() < atol
 
 
 def test_many_supports_retain_linear_fit_storage():

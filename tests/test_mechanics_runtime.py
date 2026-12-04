@@ -400,7 +400,8 @@ def test_fixed_scheduler_falls_back_for_reference_energy_changes():
 
 
 @for_all_test_contexts
-def test_prepared_scheduler_accepts_spare_particle_capacity(test_context):
+def test_prepared_scheduler_accepts_spare_particle_capacity(test_context, monkeypatch):
+    from xtrack.mechanics import runtime
     from xtrack.mechanics.runtime import can_track_prepared
 
     _, line = make_case(test_context)
@@ -410,8 +411,16 @@ def test_prepared_scheduler_accepts_spare_particle_capacity(test_context):
         x=[1e-7, -2e-7], y=[2e-8, -1e-8], _capacity=8)
     reference = particles.copy()
     assert can_track_prepared(line.tracker, particles, {})
+    prepared_calls = []
+    track_prepared = runtime.track_prepared
+
+    def spy(tracker, pp, **kwargs):
+        prepared_calls.append(pp)
+        return track_prepared(tracker, pp, **kwargs)
+
+    monkeypatch.setattr(runtime, 'track_prepared', spy)
     line.track(particles, num_turns=3)
-    assert particles in line.mechanics._runtime._clocks
+    assert len(prepared_calls) == 1 and prepared_calls[0] is particles
     line.track(reference, num_turns=3, log=xt.Log())
     for name in ('x', 'px', 'y', 'py', 'zeta', 'delta', 'at_turn', 'state'):
         np.testing.assert_array_equal(
