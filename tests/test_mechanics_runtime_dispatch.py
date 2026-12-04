@@ -411,12 +411,14 @@ def _rigid_psd():
     (xt.mechanics.VectorGroundMotion((None, _mode_psd(6, region_center_m=(3., 0., 10.),
                                                       region_width_m=20.), None)), {}),
     (_rigid_psd(), {}),
+    (xt.mechanics.RayleighWaveField([1., 10., 30.], [1e-14, 4e-15, 1e-15],
+                                  42, [300., 250., 200.], [.7, .4, -.2], n_modes=24), {}),
     (xt.mechanics.PlaneWave(1e-6, 4., direction=(0, 0, 1), speed_m_s=300.,
                             origin_m=(1e3, 0., -2e4)), {}),
     (xt.mechanics.PointSource(xt.mechanics.Spectrum([3., 9.], [1e-6, 5e-7]),
                               (2., 1., 12.), 10., 80.), {}),
     (xt.mechanics.PointSource(_mode_psd(8), (2., 1., 12.), 10., 80.), {}),
-], ids=['harmonic', 'spectrum', 'scalar_modes', 'floor_modes', 'region', 'rigid_modes',
+], ids=['harmonic', 'spectrum', 'scalar_modes', 'floor_modes', 'region', 'rigid_modes', 'rayleigh_wave',
         'plane_wave', 'point_spectrum', 'point_modes'])
 @for_all_test_contexts
 def test_native_sinusoids_equal_host_evaluation(source, options, test_context):
@@ -451,6 +453,15 @@ def test_native_sinusoids_equal_host_evaluation(source, options, test_context):
         rotation = 1e-12 * np.max(np.abs(host)) / 1e-3
         np.testing.assert_allclose(poses()[:, 3:], host[:, 3:], rtol=0, atol=rotation)
         np.testing.assert_allclose(poses()[:, :3], host[:, :3], rtol=0, atol=.5*rotation)
+
+    if type(source) is xt.mechanics.RayleighWaveField:
+        record = env.mechanics.compute_time_series(time_s=[0., 1., 15.])
+        assert record.replay_modes['source'] == 'source'
+        line.mechanics.apply(time_s=.37, time_series=record)
+        host = poses()
+        runtime.apply(.37, record)
+        runtime.finish()
+        np.testing.assert_allclose(poses(), host, rtol=0, atol=rotation)
 
 
 def test_native_plane_wave_fit_is_exact_at_a_large_travel_delay():
@@ -498,3 +509,40 @@ def test_shared_phasors_and_zero_analytic_sources(test_context):
     runtime.apply(.1)
     runtime.finish()
     np.testing.assert_array_equal(alignment(line), expected)
+
+
+@for_all_test_contexts
+def test_rayleigh_tracking_clock_and_applied_history(test_context):
+    env, line = make_line(test_context)
+    mech = env.mechanics
+    field = xt.mechanics.RayleighWaveField(
+        [1., 40.], [1e-14, 2e-15], 42, 300., .7, n_modes=32,
+    )
+    mech.add_source('rayleigh', field, targets='floor')
+    mover = xt.mechanics.LiveValue(2e-8)
+    mech.add_source('mover', mover, targets='g', role='control', live=True)
+    record = mech.compute_time_series(time_s=[0., 1.])
+    line.mechanics.enable_vibrations(
+        backend='compiled', time_series=record, time_origin_s=.2,
+    )
+    particles = line.build_particles()
+    recorder = line.mechanics.record_applied_sources(
+        sources='mover', max_samples=4, case_scope='line',
+    )
+    line.track(particles, num_turns=2)
+    line.track(particles, num_turns=2)
+    applied = recorder.snapshot()
+    recorder.stop()
+    line.mechanics.freeze_updates()
+    assert applied.prescribed_record is record
+    np.testing.assert_allclose(applied.time_s, .2+np.arange(4)*particles.t_sim,
+                               rtol=0, atol=1e-16)
+    selected = line.mechanics.get_table().rows['q']
+    history = selected.get_time_series(applied_history=applied)
+    # Exact host evaluation at the historical freezes has the same field phase.
+    expected = []
+    for time in applied.time_s:
+        line.mechanics.apply(time_s=time, time_series=record)
+        expected.append(line.survey(include_element_frames=True)
+                        .get_frame('q', which='elem_start').matrix)
+    np.testing.assert_allclose(history.total_matrix, expected, atol=3e-15, rtol=0)
