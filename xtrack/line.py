@@ -518,6 +518,9 @@ class Line:
         if 'aperture' in dct:
             self.aperture.from_dict(dct['aperture'], context=_context)
 
+        if 'mechanics' in dct and _env is None:
+            self.env.mechanics._from_dict(dct['mechanics'], lines={None: self})
+
         if ('energy_program' in self._element_dict
              and self._element_dict['energy_program'] is not None):
             self.energy_program.line = self
@@ -835,9 +838,6 @@ class Line:
             If an element to be serialized has no callable ``to_dict`` method.
         '''
 
-        if (include_element_dict and self.env.__dict__.get('_mechanics') is not None
-                and self.mechanics._has_configuration):
-            raise NotImplementedError('Save the complete environment to preserve shared mechanics')
         out = {}
         out['__class__'] = self.__class__.__name__
 
@@ -882,6 +882,15 @@ class Line:
 
         if include_aperture and not self.aperture.empty:
             out['aperture'] = self.aperture.to_dict()
+
+        if include_element_dict and self._has_mechanics_configuration:
+            if not include_aperture and self.mechanics._pipes is not None:
+                raise ValueError(
+                    'Use include_aperture=True when exporting mechanical pipe '
+                    'ownership; its adopted pipe definitions are required')
+            # As for the aperture environment, the shared model comes with
+            # the element definitions; within an environment it is saved once.
+            out['mechanics'] = self.env.mechanics._to_dict(lines={None: self})
 
         return out
 
@@ -1316,9 +1325,10 @@ class Line:
             # 0.2
         '''
 
-        if (self.env.__dict__.get('_mechanics') is not None
-                and self.mechanics._has_configuration):
-            raise NotImplementedError('Use env.copy() for mechanics; line-copy binding ownership is not defined yet')
+        if shallow and self._has_mechanics_configuration:
+            raise NotImplementedError(
+                'A shallow copy shares the attached element objects; use a deep '
+                'copy, which carries an independent mechanics model')
         if shallow==True:
             assert _context is None and _buffer is None, (
                 'Shallow copy with _context or _buffer is not supported')
@@ -1362,6 +1372,10 @@ class Line:
 
         if not self.aperture.empty:
             out.aperture.from_dict(self.aperture.to_dict())
+
+        if not shallow and self._has_mechanics_configuration:
+            out.env.mechanics._from_dict(
+                self.env.mechanics._to_dict(lines={None: self}), lines={None: out})
 
         if out.energy_program is not None:
             out.energy_program.line = out
@@ -1957,6 +1971,15 @@ class Line:
     def mechanics(self):
         """Attachments and survey placement in the environment mechanics world."""
         return self.env.mechanics.for_line(self)
+
+    @property
+    def _has_mechanics_configuration(self):
+        manager = self.env.__dict__.get('_mechanics')
+        if manager is None:
+            return False
+        view = manager._line_views.get(self)
+        return view is not None and (view._has_configuration
+                                     or view._element_names is not None)
 
     @property
     def _mechanics_updates_enabled(self):

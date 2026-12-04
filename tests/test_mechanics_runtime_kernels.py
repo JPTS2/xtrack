@@ -12,10 +12,11 @@ from xtrack.mechanics.local_deformations import compose, inherit, rotation_incre
 @pytest.mark.parametrize('context_class', [xo.ContextCupy, xo.ContextPyopencl])
 def test_prepared_kernel_registration_uses_portable_context_api(context_class):
     """Exercise the GPU registration signature without requiring a device."""
-    from xtrack.mechanics.geometry_guard import _compile as compile_guard
-    from xtrack.mechanics.runtime import _compile as compile_runtime
+    from xtrack.mechanics.kernels import compile_kernels as compile_runtime
 
     class RegistrationContext(context_class):
+        allow_prebuilt_kernels = False
+
         def __init__(self):
             self._kernels = {}
             self.registrations = []
@@ -26,17 +27,21 @@ def test_prepared_kernel_registration_uses_portable_context_api(context_class):
 
     context = RegistrationContext()
     compile_runtime(context)
-    compile_guard(context)
     compile_runtime(context)
-    compile_guard(context)
-    assert len(context.registrations) == 2
+    assert len(context.registrations) == 1
     assert 'mechanics_sources' in context.kernels
     assert 'mechanics_guard_gather' in context.kernels
 
 
 def compile_kernels(context):
-    from xtrack.mechanics.runtime import _compile
-    _compile(context)
+    from xtrack.mechanics.kernels import compile_kernels
+    compile_kernels(context)
+
+
+def test_mechanics_kernels_are_listed_for_prebuilding():
+    from xtrack.mechanics.kernels import MechanicsKernels
+    from xtrack.prebuilt_kernel_definitions import NON_TRACKING_ELEMENTS
+    assert MechanicsKernels in NON_TRACKING_ELEMENTS
 
 
 def run_sources(context, starts, rows, lines, samples, time_s):
@@ -276,3 +281,31 @@ def test_prepared_general_source_rows_compose_in_declared_order(test_context):
     np.testing.assert_allclose(actual[:, 3:], expected[:, 3:], atol=5e-16, rtol=2e-14)
     np.testing.assert_allclose(actual[3, 3:], expected[3, 3:], atol=1e-35, rtol=2e-14)
     np.testing.assert_array_equal(actual[4], np.zeros(12))
+
+
+def test_auto_falls_back_when_kernels_are_neither_prebuilt_nor_compilable(monkeypatch):
+    import xtrack as xt
+    from xtrack.mechanics import kernels
+
+    def unavailable(cls, *args, **kwargs):
+        raise RuntimeError('no suitable prebuilt kernel')
+
+    monkeypatch.setattr(kernels.MechanicsKernels._XoStruct, 'compile_class_kernels',
+                        classmethod(unavailable))
+    monkeypatch.setattr(xo.context_cpu, 'require_prebuilt_kernel', lambda *a, **k: True)
+
+    def track(backend):
+        line = xt.Line(elements={'q': xt.Quadrupole(length=.5, k1=.1)})
+        line.particle_ref = xt.Particles(p0c=1e9)
+        line.mechanics.new_girder('g', elements=['q'])
+        line.env.mechanics.add_source('h', xt.mechanics.Harmonic(1e-6, 3.),
+                                      targets='g', component='x')
+        line.mechanics.enable_vibrations(backend=backend)
+        particles = line.build_particles(x=[0.])
+        line.track(particles, num_turns=3)
+        return particles.px[0]
+
+    with pytest.warns(UserWarning, match='using reference mechanics updates'):
+        assert track('auto') == track('reference')
+    with pytest.raises(kernels.KernelsUnavailable):
+        track('compiled')

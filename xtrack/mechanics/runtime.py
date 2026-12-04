@@ -10,7 +10,6 @@ Rotation composition, hierarchy and alignment writes execute in context kernels.
 No particle evaluates a source, and no full-run pose history is allocated.
 """
 
-from pathlib import Path
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
@@ -22,6 +21,7 @@ from .local_deformations import attachment_reference, rotation_increment, static
 from .motion import RigidMotion, sample_at
 from .sources import prepare_spectral_receivers, requires_time_series
 from .context_arrays import to_context, upload_into
+from .kernels import compile_kernels
 
 
 FIELDS = (
@@ -33,91 +33,6 @@ FIELDS = (
     'rot_s_rad_no_frame',
     'rot_shift_anchor',
 )
-
-
-def _compile(context):
-    if all(
-        name in context.kernels
-        for name in (
-            'mechanics_body_update',
-            'mechanics_lower',
-            'mechanics_lower_sections',
-            'mechanics_relative_bodies',
-            'mechanics_lower_solenoid_axis',
-            'mechanics_sources',
-            'mechanics_source_phasors',
-            'mechanics_publish_clock',
-        )
-    ):
-        return
-
-    def arg(dtype, name):
-        return xo.Arg(dtype, name=name, pointer=True)
-
-    body = [xo.Arg(xo.Int64, name='n')]
-    body += [arg(xo.Int64, n) for n in ('paths_offsets', 'paths')]
-    body += [arg(xo.Float64, n) for n in ('relations', 'static_local', 'dynamic_local')]
-    body += [arg(xo.Float64, 'out')]
-    lower = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'body_indices')]
-    lower += [arg(xo.Float64, n) for n in ('geometry', 'baseline')]
-    lower += [arg(xo.Int64, 'offsets'), arg(xo.Float64, 'bodyout')]
-    lower += [arg(xo.Int8, 'buffer'), arg(xo.Float64, 'values')]
-    section_lower = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'body_indices')]
-    section_lower += [arg(xo.Float64, name) for name in ('relations', 'bodyout')]
-    section_lower += [arg(xo.Int64, 'offsets'), arg(xo.Int8, 'buffer'),
-                      arg(xo.Float64, 'values')]
-    relative = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'pairs'),
-                arg(xo.Float64, 'relations'), arg(xo.Float64, 'bodyout'),
-                xo.Arg(xo.Int64, name='first_output')]
-    axis_lower = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'body_indices')]
-    axis_lower += [arg(xo.Float64, n) for n in ('projection', 'baseline')]
-    axis_lower += [arg(xo.Int64, 'offsets')]
-    axis_lower += [arg(xo.Float64, n) for n in ('static_local', 'dynamic_local')]
-    axis_lower += [arg(xo.Int8, 'buffer'), arg(xo.Float64, 'values')]
-    context.add_kernels(
-        sources=[Path(__file__).parent / 'runtime_src/update.h'],
-        kernels={
-            'mechanics_body_update': xo.Kernel(args=body, n_threads='n'),
-            'mechanics_lower': xo.Kernel(args=lower, n_threads='n'),
-            'mechanics_lower_sections': xo.Kernel(args=section_lower, n_threads='n'),
-            'mechanics_relative_bodies': xo.Kernel(args=relative, n_threads='n'),
-            'mechanics_lower_solenoid_axis': xo.Kernel(args=axis_lower, n_threads='n'),
-            'mechanics_publish_clock': xo.Kernel(
-                args=[
-                    arg(xo.Int8, 'buffer'),
-                    arg(xo.Int64, 'offsets'),
-                    xo.Arg(xo.Float64, name='time_s'),
-                    xo.Arg(xo.Float64, name='time_s_error'),
-                    xo.Arg(xo.Float64, name='reference_turns'),
-                    xo.Arg(xo.Float64, name='t_sim'),
-                ],
-                n_threads=1,
-            ),
-            'mechanics_source_phasors': xo.Kernel(
-                args=[
-                    xo.Arg(xo.Int64, name='n'),
-                    arg(xo.Float64, 'phasors'),
-                    xo.Arg(xo.Float64, name='time_s'),
-                    xo.Arg(xo.Float64, name='time_s_error'),
-                    arg(xo.Float64, 'phasor_values'),
-                ],
-                n_threads='n',
-            ),
-            'mechanics_sources': xo.Kernel(
-                args=[
-                    xo.Arg(xo.Int64, name='n'),
-                    arg(xo.Int64, 'source_starts'),
-                    arg(xo.Int64, 'source_rows'),
-                    arg(xo.Int64, 'source_terms'),
-                    arg(xo.Float64, 'source_coefficients'),
-                    arg(xo.Float64, 'phasor_values'),
-                    arg(xo.Float64, 'sample_values'),
-                    arg(xo.Float64, 'dynamic_local'),
-                ],
-                n_threads='n',
-            ),
-        },
-    )
 
 
 @dataclass(frozen=True)
@@ -154,7 +69,7 @@ class PreparedMechanics:
         self._clocks = WeakKeyDictionary()
         self._source_modes = self._current_source_modes()
         self.fixed_reference = has_fixed_reference(view.line.tracker)
-        _compile(self.context)
+        compile_kernels(self.context)
         needed = self.manager._body_closure(view._consumed_bodies())
         self.names = tuple(name for name in self.manager.bodies if name in needed)
         self.indices = {name: i for i, name in enumerate(self.names)}
@@ -447,6 +362,7 @@ class PreparedMechanics:
             self.view._vibrations_enabled,
             self.view._controls_enabled,
             self.view._tracking_source_mask,
+            self.manager._disabled,
         )
 
     def _clock_for(self, particles, time_s, reference_turns, step):

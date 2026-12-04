@@ -268,6 +268,30 @@ def test_rigid_section_cycle_outside_chart():
         env.mechanics.apply()
 
 
+def test_rigid_section_cycle_that_renumbers_repeated_occurrences_needs_a_rebuild():
+    """Occurrence names are current ordinals, as for aperture placements."""
+    env = xt.Environment()
+    env.new('b', xt.Bend, length=1., angle=np.pi/2)
+    for i in range(4):
+        env.new(f'm{i}', xt.Marker)
+    line = env.new_line(name='ring', components=[
+        'm0', 'b', 'm1', 'b', 'm2', 'b', 'm3', 'b'])
+    body = line.mechanics.new_body('assembly', rigid_section=('b::0', 'b::0'))
+    body.installation.shift_y = .001
+    env.mechanics.apply()
+    before = line.mechanics.get_applied_table().pose.copy()
+    # A seam at the section entry keeps every ordinal: the cycle is followed.
+    line.cycle(name_first_element='assembly..entry_translation', inplace=True)
+    env.mechanics.apply()
+    np.testing.assert_allclose(line.mechanics.get_applied_table().pose, before, atol=1e-13)
+    env.copy(with_progress=False)
+    line.cycle(name_first_element='m2', inplace=True)
+    with pytest.raises(ValueError, match='renumbers repeated occurrences'):
+        env.mechanics.apply()
+    line.mechanics.clear()
+    assert not any('assembly' in name for name in line.element_names)
+
+
 @for_all_test_contexts
 @pytest.mark.parametrize('backend', ['reference', 'compiled'])
 def test_rigid_section_relative_rotation(test_context, backend):

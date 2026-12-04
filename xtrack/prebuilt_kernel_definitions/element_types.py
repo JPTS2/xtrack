@@ -6,6 +6,7 @@
 from ..beam_elements import *
 from ..monitors import *
 from ..multisetter import MultiSetter
+from ..mechanics.kernels import MechanicsKernels
 from ..random import *
 from ..aperture.structures import (
     ApertureEnvStruct, LineApertureModel, Circle, Rectangle, Ellipse, RectEllipse,
@@ -163,6 +164,7 @@ NON_TRACKING_ELEMENTS = [
     RandomNormal,
     RandomRutherford,
     MultiSetter,
+    MechanicsKernels,
     ApertureEnvStruct,
     LineApertureModel,
     Circle,

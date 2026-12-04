@@ -11,30 +11,9 @@ No tracking-turn hook invokes this guard. Fixed geometry during a tracking call
 remains a scheduler contract; explicit edits are checked at the next entry.
 """
 
-from pathlib import Path
-
 import numpy as np
-import xobjects as xo
 from .context_arrays import to_context
-
-
-def _compile(context):
-    if 'mechanics_guard_gather' not in context.kernels:
-        context.add_kernels(
-            sources=[Path(__file__).parent / 'runtime_src/geometry_guard.h'],
-            kernels={
-                'mechanics_guard_gather': xo.Kernel(
-                    args=[
-                        xo.Arg(xo.Int64, name='n'),
-                        xo.Arg(xo.Int64, name='offsets', pointer=True),
-                        xo.Arg(xo.Int8, name='sizes', pointer=True),
-                        xo.Arg(xo.Int8, name='buffer', pointer=True),
-                        xo.Arg(xo.UInt64, name='out', pointer=True),
-                    ],
-                    n_threads='n',
-                )
-            },
-        )
+from .kernels import compile_kernels
 
 
 class GeometryGuard:
@@ -167,7 +146,7 @@ class GeometryGuard:
                 for field in _attachment_fields(a)
             }
         )
-        _compile(self.context)
+        compile_kernels(self.context)
         array = lambda value: to_context(self.context, value)
         self.offsets = array(np.array(offsets, dtype=np.int64))
         self.sizes = array(np.array(sizes, dtype=np.int8))
