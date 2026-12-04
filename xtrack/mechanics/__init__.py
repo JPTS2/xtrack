@@ -8,6 +8,7 @@ from .sources import (
     TimeSeries,
     Spectrum,
     PSD,
+    CrossSpectralDensity,
 
     Harmonic,
     LiveValue,
