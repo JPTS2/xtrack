@@ -220,15 +220,22 @@ def _frame(value):
             raise ValueError('Use an xt.Frame or finite XYZ coordinates [m]')
         matrix = np.eye(4)
         matrix[:3, 3] = point
-    rotation = matrix[:3, :3]
-    if (
-        not np.all(np.isfinite(matrix))
-        or not np.allclose(matrix[3], [0, 0, 0, 1], atol=1e-14, rtol=0)
-        or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-12, rtol=0)
-        or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-12, rtol=0)
+    _check_rigid_transforms(matrix[None])
+    return Frame(matrix)
+
+
+def _check_rigid_transforms(matrices):
+    """Require finite proper rigid 4x4 transforms, stacked on the first axis."""
+    rotation = matrices[:, :3, :3]
+    finite = np.all(np.isfinite(matrices), axis=(1, 2))
+    rotation = np.where(finite[:, None, None], rotation, np.eye(3))
+    if not (
+        np.all(finite)
+        and np.all(np.abs(matrices[:, 3] - [0, 0, 0, 1]) <= 1e-14)
+        and np.all(np.abs(np.swapaxes(rotation, 1, 2) @ rotation - np.eye(3)) <= 1e-12)
+        and np.all(np.abs(np.linalg.det(rotation) - 1.0) <= 1e-12)
     ):
         raise ValueError('Frame must be a finite proper rigid transform')
-    return Frame(matrix)
 
 
 def _placement_spec(name, at, element_names, parent):
@@ -397,7 +404,8 @@ class FrozenMechanicalState:
     coordinates. design_alignment holds the adopted element alignment fields.
     live_values contains the normalized enabled live inputs used in this freeze.
     Element frames and aperture checks are detached outputs for inspection
-    or for building a frozen tracking line.
+    or for building a frozen tracking line, except persistent aperture
+    limits, which later freezes with the same limits overwrite.
     """
 
     time_s: float
@@ -3031,7 +3039,7 @@ class LineMechanics:
 
     def freeze_at(
         self, *, time_s, time_series=None, disabled_sources=(), applied_history=None,
-        aperture_at_s=(),
+        aperture_at_s=(), aperture_limits=None,
     ):
         """Apply one matched magnet and pipe state to this line at physical time [s].
 
@@ -3040,6 +3048,8 @@ class LineMechanics:
         uses the fixed survey plane at its s position. Insert the limits into a
         separate frozen line for loss tracking or use the returned aperture for
         inspection. The original line.aperture remains the adopted geometry.
+        Alternatively, aperture_limits from new_aperture_limits are rewritten
+        in place, so a tracking line built once follows each frozen pose.
 
         Stop automatic updates before applying. By default, enabled live inputs
         are sampled once. For replay, supply an applied history that covers the
@@ -3057,6 +3067,11 @@ class LineMechanics:
         self._check()
         if self._pipes is None and np.asarray(aperture_at_s).size:
             raise ValueError('Declare installed pipe ownership before requesting limits')
+        if aperture_limits is not None:
+            if np.asarray(aperture_at_s).size:
+                raise ValueError('Request aperture_at_s or aperture_limits, not both')
+            if self._pipes is None or aperture_limits._bindings is not self._pipes:
+                raise ValueError('Aperture limits belong to other pipe ownership; create new limits')
         if self._applied_source_recorder is not None:
             self._applied_source_recorder.check_case()
         disabled_sources = self.manager._source_mask(disabled_sources)
@@ -3100,13 +3115,18 @@ class LineMechanics:
         element_poses = self._element_poses_from_bodies(poses)
         aperture, pipe_table, limits = None, None, {}
         query_kind = 'fresh_freeze' if applied_history is None else 'applied_history'
-        if self._pipes is not None:
+        if aperture_limits is None and self._pipes is not None:
             aperture = self._pipes.build_aperture(time_s, pose_time_s, deformations, query_kind)
             limits = aperture.get_limit_elements_at_s(aperture_at_s)
+        if self._pipes is not None:
             pipe_table = self._pipes.get_table(
                 time_s=time_s, _resolved=(pose_time_s, deformations, query_kind),
             )
-        updates = self._updates(poses)
+        updates = self._updates(poses, check=False)
+        if aperture_limits is not None:
+            # Last fallible step: shared limits never run ahead of the line.
+            aperture_limits._update(time_s, pose_time_s, deformations, query_kind)
+            aperture, limits = aperture_limits.aperture, aperture_limits.elements
         self._commit_applied(updates, pose_time_s, live_values, disabled_sources, time_series)
         return FrozenMechanicalState(
             time_s=float(time_s), pose_time_s=pose_time_s, query_kind=query_kind,
@@ -3132,6 +3152,21 @@ class LineMechanics:
         self._reference = _frame(frame)
         self._reference_is_explicit = True
         self.manager._revision += 1
+
+    def new_aperture_limits(self, s_positions):
+        """Create tracking limits at fixed s positions [m] for repeated freezes.
+
+        Insert limits.elements into a tracking line once; each
+        freeze_at(..., aperture_limits=limits) then rewrites the same elements
+        for its frozen pose. They start at the installed reference geometry.
+        """
+        from .pipes import ApertureLimits
+
+        self._check()
+        if self._pipes is None:
+            raise ValueError('Declare installed pipe ownership before requesting limits')
+        self._pipes.validate()
+        return ApertureLimits(self._pipes, s_positions)
 
     def attach_pipe(self, name, *, body):
         """Declare ownership of an installed pipe placement, not its shared shape.

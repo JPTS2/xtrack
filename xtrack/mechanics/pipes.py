@@ -11,6 +11,7 @@ yaw require new intersections with the reference survey planes.
 """
 
 from copy import deepcopy
+from types import MappingProxyType
 import hashlib
 import json
 
@@ -56,7 +57,7 @@ def _used_shape_definitions(environment, pipe_names):
     )
 
 
-def _check_profile_coverage(aperture, survey):
+class _ProfileCoverage:
     """Admit profile planes with a bracketed reference-path intersection.
 
     The existing aperture bounds kernel assumes finite survey intersections.
@@ -64,34 +65,74 @@ def _check_profile_coverage(aperture, survey):
     check can reject a large curved excursion whose crossings both lie inside
     one survey segment; it does not infer an extrapolated chamber.
     """
-    from .model import _frame
 
-    path = np.column_stack((survey.X, survey.Y, survey.Z))
-    indices = {name: index for index, name in enumerate(survey.name)}
+    def __init__(self, aperture, survey):
+        self.path = np.column_stack((survey.X, survey.Y, survey.Z))
+        indices = {name: index for index, name in enumerate(survey.name)}
+        self.names, placement, surveys, profiles, windows = [], [], [], [], []
+        reference = []
+        for position in aperture.pipe_positions:
+            reference.append(np.array(position.transformation, dtype=float))
+            index = indices[position.survey_reference_name]
+            frame = survey.get_frame(index).matrix
+            for profile in position.pipe:
+                placement.append(len(self.names))
+                surveys.append(frame)
+                profiles.append(profile.get_transform())
+                # Most installed profiles sit at or just beside their survey
+                # anchor; repeated end points add no bracketing segment.
+                windows.append(np.clip(np.arange(index - 2, index + 4), 0, len(self.path) - 1))
+            self.names.append(position.name)
+        self.index = {name: index for index, name in enumerate(self.names)}
+        self.reference = np.array(reference).reshape(-1, 4, 4)
+        self._placement = np.array(placement, dtype=int)
+        self._survey = np.array(surveys).reshape(-1, 4, 4)
+        self._profile = np.array(profiles).reshape(-1, 4, 4)
+        self._window = np.array(windows, dtype=int).reshape(-1, 6)
 
-    def has_bracket(points, frame):
-        distance = (points - frame[:3, 3]) @ frame[:3, 2]
-        left, right = distance[:-1], distance[1:]
+    @staticmethod
+    def _crossings(points, frames):
+        distance = ((points - frames[:, None, :3, 3]) * frames[:, None, :3, 2]).sum(axis=-1)
+        left, right = distance[:, :-1], distance[:, 1:]
         crosses = (left <= 1e-10) & (right >= -1e-10) | (right <= 1e-10) & (
             left >= -1e-10
         )
-        return np.any(crosses & (np.abs(right - left) > 1e-12))
+        return crosses & (np.abs(right - left) > 1e-12)
 
-    for position in aperture.pipe_positions:
-        _frame(Frame(position.transformation))
-        index = indices[position.survey_reference_name]
-        # Most installed profiles sit at or just beside their survey anchor.
-        # Retain a full search for long pipes, offsets and wrapped placements.
-        nearby = path[max(0, index - 2) : index + 4]
-        base = survey.get_frame(index).matrix @ position.transformation
-        for profile in position.pipe:
-            frame = base @ profile.get_transform()
-            if not has_bracket(nearby, frame) and not has_bracket(path, frame):
+    def check(self, transforms, placements=None):
+        """Check placement transforms (in names order), optionally a subset."""
+        from .model import _check_rigid_transforms
+
+        _check_rigid_transforms(transforms if placements is None else transforms[placements])
+        rows = (np.arange(len(self._placement)) if placements is None
+                else np.flatnonzero(np.isin(self._placement, placements)))
+        frames = self._survey[rows] @ transforms[self._placement[rows]] @ self._profile[rows]
+        nearby = np.any(self._crossings(self.path[self._window[rows]], frames), axis=1)
+        # The window only orders the search: a plane passes if any reference
+        # path segment brackets it. Keep the last bracketing segment's window.
+        for row in np.flatnonzero(~nearby):
+            crossings = self._crossings(self.path[None], frames[row:row + 1])[0]
+            if not np.any(crossings):
                 raise ValueError(
-                    f'{position.name}: profile plane has no bracketed survey '
-                    'intersection; pipe motion outside the reference path '
-                    'cannot be extrapolated'
+                    f'{self.names[self._placement[rows[row]]]}: profile plane has no '
+                    'bracketed survey intersection; pipe motion outside the '
+                    'reference path cannot be extrapolated'
                 )
+            segment = int(np.argmax(crossings))
+            self._window[rows[row]] = np.clip(
+                np.arange(segment - 2, segment + 4), 0, len(self.path) - 1)
+
+
+def _limit_normals(points):
+    """Unit edge normals of (limits, vertices, 2) arrays, as LimitPolygon sets them."""
+    x = np.concatenate((points[..., 0], points[:, :1, 0]), axis=1)
+    y = np.concatenate((points[..., 1], points[:, :1, 1]), axis=1)
+    normal_x, normal_y = -np.diff(y, axis=1), np.diff(x, axis=1)
+    area = -0.5 * np.sum((y[:, 1:] + y[:, :-1]) * (x[:, 1:] - x[:, :-1]), axis=1)
+    normal_x[area < 0] = -normal_x[area < 0]
+    normal_y[area < 0] = -normal_y[area < 0]
+    norm = np.sqrt(normal_x**2 + normal_y**2)
+    return normal_x / norm, normal_y / norm
 
 
 class _FrozenPipeAperture(LineAperture):
@@ -108,37 +149,104 @@ class _FrozenPipeAperture(LineAperture):
     def _aperture_environment(self):
         return self._geometry_env.aperture
 
-    def get_limit_elements_at_s(self, s_positions):
+    def _limit_polygons_at_s(self, s_positions):
+        """Checked open cut polygons (positions, vertices, 2) and placement names."""
         if np.iscomplexobj(s_positions):
             raise ValueError('Aperture check positions must be real')
         positions = np.asarray(s_positions, dtype=float)
         if positions.ndim != 1 or not np.all(np.isfinite(positions)):
             raise ValueError('Use finite one-dimensional aperture check positions')
         if not len(positions):
-            return {}
+            return positions, np.zeros((0, 0, 2)), []
         candidates = list(self._pipe_candidates_at_s(positions))
         for s, pipes in zip(positions, candidates):
             if not pipes:
                 raise ValueError(f'No installed pipe covers aperture check s={s:g} m')
         sections = self.get_cross_sections_at_s(positions)
+        points = np.stack(sections.cross_section)[:, :-1]
+        edges = np.roll(points, -1, axis=1) - points
+        centred = points - points[:, :1]
+        area = np.sum(centred[..., 0] * edges[..., 1] - centred[..., 1] * edges[..., 0], axis=1)
+        bad = (
+            ~np.all(np.isfinite(points), axis=(1, 2))
+            | ~np.isfinite(area)
+            | (area == 0.0)
+            # LimitPolygon requires nonzero rounded edge lengths, as do its normals.
+            | np.any(np.sqrt(np.sum(edges**2, axis=2)) == 0.0, axis=1)
+        )
+        if points.shape[1] < 3 or np.any(bad):
+            s = positions[np.argmax(bad)] if np.any(bad) else positions[0]
+            raise ValueError(f'Nonfinite or degenerate aperture check at s={s:g} m')
+        return positions, points, [self._installed_pipe_name(pipes) for pipes in candidates]
+
+    def get_limit_elements_at_s(self, s_positions):
+        positions, points, names = self._limit_polygons_at_s(s_positions)
         limits = {}
-        for s, row, pipes in zip(positions, sections.rows, candidates):
-            points = np.asarray(row.cross_section)[:-1]
-            if len(points) < 3 or not np.all(np.isfinite(points)):
-                raise ValueError(f'Nonfinite or degenerate aperture check at s={s:g} m')
-            edges = np.roll(points, -1, axis=0) - points
-            centred = points - points[0]
-            area = np.sum(centred[:, 0] * edges[:, 1] - centred[:, 1] * edges[:, 0])
-            if (
-                not np.isfinite(area)
-                or area == 0.0
-                or np.any(np.all(edges == 0.0, axis=1))
-            ):
-                raise ValueError(f'Nonfinite or degenerate aperture check at s={s:g} m')
-            limit = LimitPolygon(x_vertices=points[:, 0], y_vertices=points[:, 1])
-            limit.installed_pipe_name = self._installed_pipe_name(pipes)
+        for s, vertices, name in zip(positions, points, names):
+            limit = LimitPolygon(x_vertices=vertices[:, 0], y_vertices=vertices[:, 1])
+            limit.installed_pipe_name = name
             limits[s] = limit
         return limits
+
+
+class ApertureLimits:
+    """Tracking limits at fixed s positions [m], rewritten in place per freeze.
+
+    Insert elements (a mapping from s to LimitPolygon) into a tracking line
+    once. Each freeze_at(..., aperture_limits=limits) recomputes the fixed
+    survey cuts for that frozen pose and overwrites the vertices and normals
+    of the same elements; aperture is the matching view, also updated in
+    place. They start at the installed reference geometry (time_s None).
+    """
+
+    def __init__(self, bindings, s_positions):
+        self._bindings = bindings
+        self._failed = False
+        transforms = bindings.reference_transforms
+        self.aperture = bindings._new_aperture(transforms)
+        positions, points, names = self.aperture._limit_polygons_at_s(s_positions)
+        if len(np.unique(positions)) != len(positions):
+            raise ValueError('Use distinct aperture check positions')
+        self.s = positions
+        self.s.flags.writeable = False
+        elements = {}
+        for s, vertices, name in zip(positions, points, names):
+            limit = LimitPolygon(x_vertices=vertices[:, 0], y_vertices=vertices[:, 1])
+            limit.installed_pipe_name = name
+            elements[s] = limit
+        self.elements = MappingProxyType(elements)
+        order = [bindings.coverage.index[name] for name in self.aperture._model.pipe_position_names]
+        self._model_index = np.empty(len(order), dtype=int)
+        self._model_index[order] = np.arange(len(order))
+        self.time_s = self.pose_time_s = None
+
+    def _update(self, time_s, pose_time_s, deformations, query_kind):
+        if self._failed:
+            raise ValueError('A previous aperture update failed; create new aperture limits')
+        bindings = self._bindings
+        transforms, moving = bindings._transforms(deformations)
+        bindings.coverage.check(transforms, moving)
+        self._failed = True
+        positions = self.aperture._model.pipe_positions
+        context = self.aperture.context
+        for index in moving:
+            positions[int(self._model_index[index])].transformation.to_nplike()[:] = context.nparray_to_context_array(
+                transforms[index])
+        # Rebuild bounds from the packed placements, keeping model and survey.
+        self.aperture.build_model()
+        _, points, names = self.aperture._limit_polygons_at_s(self.s)
+        normal_x, normal_y = _limit_normals(points)
+        for limit, vertices, nx, ny, name in zip(
+            self.elements.values(), points, normal_x, normal_y, names
+        ):
+            for field, values in (('x_vertices', vertices[:, 0]), ('y_vertices', vertices[:, 1]),
+                                  ('x_normal', nx), ('y_normal', ny)):
+                getattr(limit, field)[:] = limit._buffer.context.nparray_to_context_array(values)
+            limit.installed_pipe_name = name
+        self.aperture.mechanics_time_s = self.time_s = float(time_s)
+        self.aperture.mechanics_pose_time_s = self.pose_time_s = float(pose_time_s)
+        self.aperture.mechanics_query_kind = query_kind
+        self._failed = False
 
 
 class PipeBindings:
@@ -157,7 +265,8 @@ class PipeBindings:
             raise ValueError(
                 'Aperture survey is stale; discard/rebuild it before attaching pipes'
             )
-        _check_profile_coverage(aperture, survey)
+        self.coverage = _ProfileCoverage(aperture, survey)
+        self.coverage.check(self.coverage.reference)
         # Packed placements can have been edited since the last bounds build.
         # Capture a coherent reference, including fresh derived geometry.
         aperture.build_model()
@@ -191,6 +300,9 @@ class PipeBindings:
             transform = aperture.pipe_positions[name].transformation.copy()
             world = view.reference_frame @ survey @ Frame(transform)
             self.references[name] = (transform, world.matrix)
+        self.reference_transforms = np.array(
+            [self.references[name][0] for name in self.coverage.names]).reshape(-1, 4, 4)
+        self.reference_transforms.flags.writeable = False
 
     def validate(self, *, complete=True):
         if (
@@ -357,18 +469,32 @@ class PipeBindings:
             'prescribed_pose' if applied_history is None else 'applied_history',
         )
 
-    def build_aperture(self, time_s, pose_time_s, poses, query_kind):
+    def _transforms(self, deformations):
+        """Placement transforms in coverage order and indices of body-owned ones."""
+        transforms = self.reference_transforms.copy()
+        moving = np.array(sorted(self.coverage.index[name] for name, body in self.owners.items()
+                                 if body is not None), dtype=int)
+        for index in moving:
+            transforms[index] = self._pose(self.coverage.names[index], deformations)[0]
+        return transforms, moving
+
+    def _new_aperture(self, transforms):
         data = deepcopy(self.line_data)
         data['halo_params'] = dict(self.aperture.halo_params)
         for item in data['pipe_positions']:
             # PipePosition stores a complete transform, not a sum of angles.
-            item['transformation'] = self._pose(item['name'], poses)[0]
+            item['transformation'] = transforms[self.coverage.index[item['name']]]
         aperture = _FrozenPipeAperture(
             self.view.line, context=self.aperture.context, definitions=self._frozen_definitions,
         )
         aperture.from_dict(data)
-        _check_profile_coverage(aperture, self.aperture.survey)
         aperture.build_model()
+        return aperture
+
+    def build_aperture(self, time_s, pose_time_s, poses, query_kind):
+        transforms, moving = self._transforms(poses)
+        self.coverage.check(transforms, moving)
+        aperture = self._new_aperture(transforms)
         aperture.mechanics_time_s = float(time_s)
         aperture.mechanics_pose_time_s = float(pose_time_s)
         aperture.mechanics_query_kind = query_kind

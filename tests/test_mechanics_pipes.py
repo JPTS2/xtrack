@@ -542,3 +542,53 @@ def test_matched_freeze_history_replays_the_whole_line_at_the_held_time():
     with pytest.raises(ValueError, match='static/reference case'):
         view.freeze_at(time_s=.375, applied_history=history)
     assert line['q'].shift_y == pytest.approx(.002)
+
+
+def test_persistent_aperture_limits_match_fresh_freezes_and_track_in_place():
+    env, line, girder = pipe_case()
+    line.mechanics.attach_pipe('installed', body=girder)
+    env.mechanics.add_source('sway', xt.mechanics.Harmonic(.004, 1.),
+                             targets='g', component='x')
+    env.mechanics.add_source('tilt', xt.mechanics.Harmonic(.02, .5, unit='rad'),
+                             targets='g', component='yaw')
+    view = line.mechanics
+    check_s = [.4, 1., 1.6]
+    limits = view.new_aperture_limits(check_s)
+    reference = line.aperture.get_limit_elements_at_s(check_s)
+    for s, limit in limits.elements.items():
+        np.testing.assert_array_equal(limit.x_vertices, reference[s].x_vertices)
+    probe = xt.Line(elements=[limits.elements[1.6]])
+    probe.particle_ref = line.particle_ref.copy()
+    probe.build_tracker()
+    elements = dict(limits.elements)
+    for time_s in (.1, .25, .3):
+        persistent = view.freeze_at(time_s=time_s, aperture_limits=limits)
+        fresh = view.freeze_at(time_s=time_s, aperture_at_s=check_s)
+        assert all(persistent.limits[s] is elements[s] for s in check_s)
+        assert limits.time_s == limits.aperture.mechanics_time_s == time_s
+        for s in check_s:
+            for field in ('x_vertices', 'y_vertices', 'x_normal', 'y_normal'):
+                # In-place rewrite follows the same rule as a new LimitPolygon.
+                np.testing.assert_array_equal(getattr(limits.elements[s], field),
+                                              getattr(fresh.limits[s], field))
+            assert limits.elements[s].installed_pipe_name == fresh.limits[s].installed_pipe_name
+        # The tracker built before the freezes reads the rewritten element.
+        centre = np.mean([min(fresh.limits[1.6].x_vertices), max(fresh.limits[1.6].x_vertices)])
+        particles = probe.build_particles(x=[centre, centre + .0105, centre - .0105])
+        probe.track(particles)
+        order = np.argsort(particles.particle_id)
+        np.testing.assert_array_equal(particles.state[order] > 0, [True, False, False])
+
+
+def test_persistent_aperture_limits_reject_mixed_or_foreign_use():
+    env, line, girder = pipe_case()
+    line.mechanics.attach_pipe('installed', body=girder)
+    limits = line.mechanics.new_aperture_limits([1.])
+    with pytest.raises(ValueError, match='not both'):
+        line.mechanics.freeze_at(time_s=0., aperture_at_s=[1.], aperture_limits=limits)
+    _, other, other_girder = pipe_case()
+    other.mechanics.attach_pipe('installed', body=other_girder)
+    with pytest.raises(ValueError, match='other pipe ownership'):
+        other.mechanics.freeze_at(time_s=0., aperture_limits=limits)
+    with pytest.raises(ValueError, match='distinct'):
+        line.mechanics.new_aperture_limits([1., 1.])
