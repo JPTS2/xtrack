@@ -6,12 +6,14 @@
 ################################################################################
 # Required packages
 ################################################################################
+import xtrack as xt
+
+import numpy as np
+
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Polygon
 from matplotlib.ticker import MaxNLocator
-import numpy as np
-import xtrack as xt
 
 ################################################################################
 # User parameters
@@ -20,23 +22,23 @@ import xtrack as xt
 ########################################
 # Illustrative physical assembly
 ########################################
-QUAD_LENGTH_M    = .5
-GAP_M            = .5
-MAGNET_HEIGHT_M  = .4
-MAGNET_WIDTH_M   = .28
-GIRDER_HEIGHT_M  = .25
-GIRDER_WIDTH_M   = .36
-STAND_HEIGHT_M   = .5
-STAND_WIDTH_M    = .25
-MOUNT_HEIGHT_M   = .08
+QUAD_LENGTH_M   = .5
+GAP_M           = .5
+MAGNET_HEIGHT_M = .4
+MAGNET_WIDTH_M  = .28
+GIRDER_HEIGHT_M = .25
+GIRDER_WIDTH_M  = .36
+STAND_HEIGHT_M  = .5
+STAND_WIDTH_M   = .25
+MOUNT_HEIGHT_M  = .08
 
 ########################################
 # Frozen translations and rotations
 ########################################
-SHIFT_M          = 50e-9
-PITCH_RAD        = 200e-9
-YAW_RAD          = 300e-9
-ROLL_RAD         = 400e-9
+SHIFT_M   = 50e-9
+PITCH_RAD = 200e-9
+YAW_RAD   = 300e-9
+ROLL_RAD  = 400e-9
 
 ########################################
 # Display magnification (not used in tracking)
@@ -58,8 +60,8 @@ env.new('q2', xt.Quadrupole, length = QUAD_LENGTH_M, k1 = -.2)
 env.new('observation_drift', xt.Drift, length = 10.)
 
 line = env.new_line(
-    name        = 'line',
-    components  = ['q1', 'gap', 'q2', 'observation_drift'],
+    name       = 'line',
+    components = ['q1', 'gap', 'q2', 'observation_drift'],
 )
 line.set_particle_ref('proton', p0c = 7e12)
 line.build_tracker()
@@ -67,11 +69,11 @@ line.build_tracker()
 ########################################
 # Survey the nominal mechanical placement
 ########################################
-design     = line.survey(include_element_frames = True).rows['q.*']
-centres_s  = .5 * (design.Z_elem_start + design.Z_elem_end)
-length_m   = design.Z_elem_end[-1] - design.Z_elem_start[0]
-support_s  = .5 * (design.Z_elem_start[0] + design.Z_elem_end[-1])
-height_m   = STAND_HEIGHT_M + GIRDER_HEIGHT_M + MOUNT_HEIGHT_M + MAGNET_HEIGHT_M / 2
+design    = line.survey(include_element_frames = True).rows['q.*']
+centres_s = .5 * (design.Z_elem_start + design.Z_elem_end)
+length_m  = design.Z_elem_end[-1] - design.Z_elem_start[0]
+support_s = .5 * (design.Z_elem_start[0] + design.Z_elem_end[-1])
+height_m  = STAND_HEIGHT_M + GIRDER_HEIGHT_M + MOUNT_HEIGHT_M + MAGNET_HEIGHT_M / 2
 
 ########################################
 # Define the support base and the two magnet mounting frames
@@ -93,18 +95,18 @@ support = line_mech.new_girder(
 # Both methods establish a complete nominal mounting frame.
 magnets = line_mech.new_bodies(
     {
-        'magnet.q1': dict(
-            elements = ['q1'],
-            parent   = support,
-            at       = 'q1@center',
-            offset   = (0., -MAGNET_HEIGHT_M / 2, 0.),
-        ),
-        'magnet.q2': dict(
-            elements = ['q2'],
-            parent   = support,
-            at       = 'parent',
-            offset   = (0., height_m, (GAP_M + QUAD_LENGTH_M) / 2),
-        ),
+        'magnet.q1': {
+            'elements': ['q1'],
+            'parent':   support,
+            'at':       'q1@center',
+            'offset':   (0., -MAGNET_HEIGHT_M / 2, 0.),
+        },
+        'magnet.q2': {
+            'elements': ['q2'],
+            'parent':   support,
+            'at':       'parent',
+            'offset':   (0., height_m, (GAP_M + QUAD_LENGTH_M) / 2),
+        },
     },
     kind = 'magnet',
 )
@@ -123,14 +125,14 @@ mech.get_table(time_s = 0.).cols['name parent nominal_X nominal_Y nominal_Z'].sh
 ########################################
 # First move the entire support; then rotate each magnet relative to it.
 cases = {
-    'Horizontal shift':    (support, 'shift_x', SHIFT_M),
-    'Vertical shift':      (support, 'shift_y', SHIFT_M),
-    'Longitudinal shift':  (support, 'shift_s', SHIFT_M),
-    'Pitch':               (support, 'rot_x_rad', PITCH_RAD),
-    'Yaw':                 (support, 'rot_y_rad', YAW_RAD),
-    'Roll at base':        (support, 'rot_s_rad', ROLL_RAD),
-    'q1 roll at mount':    (magnet1, 'rot_s_rad', ROLL_RAD),
-    'q2 roll at axis':     (magnet2, 'rot_s_rad', ROLL_RAD),
+    'Horizontal shift':   (support, 'shift_x', SHIFT_M),
+    'Vertical shift':     (support, 'shift_y', SHIFT_M),
+    'Longitudinal shift': (support, 'shift_s', SHIFT_M),
+    'Pitch':              (support, 'rot_x_rad', PITCH_RAD),
+    'Yaw':                (support, 'rot_y_rad', YAW_RAD),
+    'Roll at base':       (support, 'rot_s_rad', ROLL_RAD),
+    'q1 roll at mount':   (magnet1, 'rot_s_rad', ROLL_RAD),
+    'q2 roll at axis':    (magnet2, 'rot_s_rad', ROLL_RAD),
 }
 
 ########################################
@@ -169,17 +171,17 @@ mech.apply()
 ########################################
 # Compare magnetic-axis centres for all six rigid coordinates
 ########################################
-names  = np.array(list(cases))
-shifts = np.array([axis_shifts[label] for label in names]) * 1e9
+names      = np.array(list(cases))
+shifts     = np.array([axis_shifts[label] for label in names]) * 1e9
 axis_table = xt.Table(
     data = {
-        'name':   names,
-        'q1 dX':  shifts[:, 0, 0],
-        'q1 dY':  shifts[:, 0, 1],
-        'q1 dZ':  shifts[:, 0, 2],
-        'q2 dX':  shifts[:, 1, 0],
-        'q2 dY':  shifts[:, 1, 1],
-        'q2 dZ':  shifts[:, 1, 2],
+        'name':  names,
+        'q1 dX': shifts[:, 0, 0],
+        'q1 dY': shifts[:, 0, 1],
+        'q1 dZ': shifts[:, 0, 2],
+        'q2 dX': shifts[:, 1, 0],
+        'q2 dY': shifts[:, 1, 1],
+        'q2 dZ': shifts[:, 1, 2],
     },
 )
 print('\nMagnetic-axis centre displacements [nm]\n'
@@ -189,7 +191,7 @@ axis_table.show(maxwidth = 'full')
 ########################################
 # Compare the measured beam coordinates at the line exit
 ########################################
-changes = np.array([beam_changes[label] for label in names]) * 1e9
+changes    = np.array([beam_changes[label] for label in names]) * 1e9
 beam_table = xt.Table(
     data = {
         'name': names,
@@ -350,10 +352,10 @@ for ax, (label, plane, end_magnet, title) in panels:
     pivot = cases[label][0].nominal_frame
     ax.plot(*pivot.XYZ[list(plane)], 'D', mfc = 'none', mec = 'k', ms = 7, zorder = 5)
     ax.set(
-        title   = title,
-        xlabel  = ('X', 'Y', 'Z')[horizontal] + ' [m]',
-        ylabel  = ('X', 'Y', 'Z')[vertical] + ' [m]',
-        aspect  = 'equal',
+        title  = title,
+        xlabel = ('X', 'Y', 'Z')[horizontal] + ' [m]',
+        ylabel = ('X', 'Y', 'Z')[vertical] + ' [m]',
+        aspect = 'equal',
     )
     ax.autoscale_view()
     ax.margins(.12)
@@ -365,7 +367,7 @@ for ax, (label, plane, end_magnet, title) in panels:
 ########################################
 for ax, (label, plane, name, title) in zip(anchor_axes, anchor_views):
     index = 0 if name == 'q1' else 1
-    dx = axis_shifts[label][index, 0] * 1e9
+    dx    = axis_shifts[label][index, 0] * 1e9
     ax.set_title(f'{title} ({name})\nAxis dX = {dx:+.1f} nm')
 
 legend = [

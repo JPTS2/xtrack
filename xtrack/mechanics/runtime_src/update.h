@@ -117,15 +117,15 @@ GPUFUN void mechanics_rotation_increment(const double phi, const double theta,
 GPUFUN double mechanics_source_phase(double frequency, double time_s,
                                      double time_s_error, double delay,
                                      double phase) {
-    const double local = time_s - delay;
-    const double part = local - time_s;
-    const double error = (time_s - (local - part)) + (-delay - part);
-    const double cycles = frequency * local;
+    const double local_time = time_s - delay;
+    const double part = local_time - time_s;
+    const double error = (time_s - (local_time - part)) + (-delay - part);
+    const double cycles = frequency * local_time;
     const double residual = frequency * (error + time_s_error);
     if (fabs(cycles) < 1048576.)
         return (6.283185307179586476925286766559 * frequency)
-            * (local + (error + time_s_error)) + phase;
-    const double fraction = fma(frequency, local, -rint(cycles));
+            * (local_time + (error + time_s_error)) + phase;
+    const double fraction = fma(frequency, local_time, -rint(cycles));
     return 6.283185307179586476925286766559 * ((fraction - rint(fraction)) + (residual - rint(residual))) + phase;
 }
 
@@ -236,6 +236,22 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
     END_VECTORIZE
 }
 
+/* Extract survey pitch, yaw and roll from a finite rotation matrix. */
+GPUFUN void mechanics_angles(const double rotation[9], double result[3]) {
+    double cosine_pitch = hypot(rotation[3], rotation[4]);
+    result[0] = atan2(rotation[5], cosine_pitch);
+    result[2] = atan2(rotation[3], rotation[4]);
+    result[1] = atan2(rotation[2], rotation[8]);
+    if (cosine_pitch < .01) {
+        // Near pitch lock, theta/psi are ill-conditioned separately. Their
+        // observable combination is recovered from the well-scaled x/z
+        // entries, retaining a rotation equivalent to the input matrix.
+        result[1] = atan2(-rotation[6], rotation[0])
+            - atan2(sin(result[0])*sin(result[2]), cos(result[2]));
+        result[1] = atan2(sin(result[1]), cos(result[1]));
+    }
+}
+
 /* geometry = [A(9), lever(3), entry_translation(3), entry_rotation(9)].
  * Offsets address prepared numeric alignment scalar fields in one buffer.
  * A distinct output row is retained for bounded guard/bookkeeping reads.
@@ -291,24 +307,84 @@ GPUFUN double mechanics_source_phase(double frequency, double time_s,
                 rotation[3*i+j] = value;
             }
         }
-        double cosine_pitch = hypot(rotation[3], rotation[4]);
-        result[3] = atan2(rotation[5], cosine_pitch);
-        result[5] = atan2(rotation[3], rotation[4]);
-        result[4] = atan2(rotation[2], rotation[8]);
-        if (cosine_pitch < .01) {
-            // Near pitch lock, theta/psi are ill-conditioned separately. Their
-            // observable combination is recovered from the well-scaled x/z
-            // entries, retaining a rotation equivalent to the input matrix.
-            result[4] = atan2(-rotation[6], rotation[0])
-                - atan2(sin(result[3])*sin(result[5]), cos(result[5]));
-            result[4] = atan2(sin(result[4]), cos(result[4]));
-        }
+        mechanics_angles(rotation, result + 3);
         result[6] = 0.;
     }
     for (int i = 0; i < 7; i++) {
         values[7*attachment+i] = result[i];
         /*gpuglmem*/ double* destination = (/*gpuglmem*/ double*)(buffer + offsets[7*attachment+i]);
         *destination = result[i];
+    }
+    END_VECTORIZE
+}
+
+/* Extra body rows relative to a tracking chart; ordinary lowering is unchanged. */
+/*gpukern*/ void mechanics_relative_bodies(
+        const int64_t n,
+        /*gpuglmem*/ const int64_t* pairs,
+        /*gpuglmem*/ const double* relations,
+        /*gpuglmem*/ double* bodyout,
+        const int64_t first_output) {
+    VECTORIZE_OVER(row, n)
+    const int64_t body = pairs[2*row], chart = pairs[2*row+1];
+    double parent[12], relation[12], inherited[12], difference[12];
+    for (int i = 0; i < 12; i++) {
+        parent[i] = bodyout[12*chart+i];
+        relation[i] = relations[12*row+i];
+    }
+    mechanics_inherit(parent, relation, inherited);
+    for (int i = 0; i < 12; i++)
+        difference[i] = body == chart ? 0. : bodyout[12*body+i] - inherited[i];
+    const int64_t offset = 12*(first_output+row);
+    for (int i = 0; i < 3; i++) {
+        double shift = difference[i];
+        for (int k = 0; k < 3; k++) shift += inherited[3+3*k+i]*difference[k];
+        bodyout[offset+i] = shift;
+        for (int j = 0; j < 3; j++) {
+            double value = difference[3+3*i+j];
+            for (int k = 0; k < 3; k++)
+                value += inherited[3+3*k+i]*difference[3+3*k+j];
+            bodyout[offset+3+3*i+j] = value;
+        }
+    }
+    END_VECTORIZE
+}
+
+/* Two endpoint maps per section, evaluated at the same body freeze. */
+/*gpukern*/ void mechanics_lower_sections(
+        const int64_t n,
+        /*gpuglmem*/ const int64_t* body_indices,
+        /*gpuglmem*/ const double* relations,
+        /*gpuglmem*/ const double* bodyout,
+        /*gpuglmem*/ const int64_t* offsets,
+        /*gpuglmem*/ int8_t* buffer,
+        /*gpuglmem*/ double* values) {
+    VECTORIZE_OVER(section, n)
+    double body[12];
+    for (int j = 0; j < 12; j++) body[j] = bodyout[12*body_indices[section]+j];
+    for (int side = 0; side < 2; side++) {
+        double rel[12], endpoint[12], pose[6], r[9];
+        for (int j = 0; j < 12; j++) rel[j] = relations[24*section+12*side+j];
+        mechanics_inherit(body, rel, endpoint);
+        for (int i = 0; i < 3; i++) {
+            pose[i] = endpoint[i];
+            if (side) {
+                pose[i] = -endpoint[i];
+                for (int k = 0; k < 3; k++)
+                    pose[i] -= endpoint[3+3*k+i]*endpoint[k];
+            }
+            for (int j = 0; j < 3; j++) {
+                r[3*i+j] = (i==j ? 1. : 0.) + (
+                    side ? endpoint[3+3*j+i] : endpoint[3+3*i+j]);
+            }
+        }
+        mechanics_angles(r, pose+3);
+        pose[3] = -pose[3];  // Native Rotation uses right-handed x, not survey pitch.
+        for (int j = 0; j < 6; j++) {
+            const int64_t k = 12*section+6*side+j;
+            values[k] = pose[j];
+            *((/*gpuglmem*/ double*)(buffer+offsets[k])) = pose[j];
+        }
     }
     END_VECTORIZE
 }

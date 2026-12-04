@@ -68,6 +68,25 @@ def test_position_outside_the_line_and_bare_names_are_rejected():
     assert not env.mechanics.bodies
 
 
+@pytest.mark.parametrize('placement', [
+    {'at': 'q@centre'}, {'elements': ['q']}, {'rigid_section': ('q', 'q')},
+])
+def test_failed_body_construction_leaves_reference_unbound(placement):
+    """An invalid definition must not capture the line's survey placement."""
+    env, line = bend_line()
+    names = list(line.element_names)
+    with pytest.raises(ValueError, match='body kind'):
+        line.mechanics.new_body('invalid', kind='', **placement)
+    assert not env.mechanics.bodies
+    assert list(line.element_names) == names
+    reference = xt.Frame.from_survey_angles(Y=.5)
+    line.mechanics.set_reference_frame(reference)
+    body = line.mechanics.new_body('valid', **placement)
+    assert body.nominal_frame.Y == pytest.approx(.5)
+    with pytest.raises(ValueError, match='before placing or attaching'):
+        line.mechanics.set_reference_frame(xt.Frame())
+
+
 def test_parent_placement_is_the_default_for_unattached_children():
     env, line = bend_line()
     girder = line.mechanics.new_girder('g', elements=['b'])

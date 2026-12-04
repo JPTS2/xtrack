@@ -68,7 +68,7 @@ def test_shared_body_two_survey_placements_and_opposite_traversal():
     second = env.new_line(name='second', components=['q2'])
     second.mechanics.set_reference_frame(xt.Frame.from_survey_angles(Z=1, theta=np.pi))
     g = first.mechanics.new_girder('q2', elements=['q1'])
-    with pytest.raises(TypeError, match='elements'):
+    with pytest.raises(ValueError, match='elements'):
         second.mechanics.attach('q2')
     assert len(second.mechanics.get_table()) == 0
     second.mechanics.attach(g, elements=['q2'])
@@ -85,8 +85,9 @@ def test_shared_body_two_survey_placements_and_opposite_traversal():
 
 def test_sources_time_series_replay_and_local_static_changes():
     env, line = make_line()
-    g1 = line.mechanics.new_girder('g1', elements=['q1'])
-    line.mechanics.new_girder('g2', elements=['q2'])
+    supports = {'x': [0.], 'y': [0.], 's': [0.], 'contact_width': .1}
+    g1 = line.mechanics.new_girder('g1', elements=['q1'], supports=supports)
+    line.mechanics.new_girder('g2', elements=['q2'], supports=supports)
     env.mechanics.add_source('wave', PlaneWave(50e-9, 5, (0, 0, 1), 100), targets=['g1', 'g2'])
     times = np.arange(1000)*.001
     series = env.mechanics.compute_time_series(time_s=times)
@@ -141,7 +142,8 @@ def test_measured_values_and_projection_to_rotated_world_frame():
         source.evaluate(np.array([3.]), np.zeros((1, 3)))
     env, line = make_line()
     anchor = xt.Frame.from_survey_angles(psi=.3)
-    line.mechanics.new_girder('g', elements=['q1'], at=anchor)
+    supports = {'x': [0.], 'y': [0.], 's': [0.], 'contact_width': .1}
+    line.mechanics.new_girder('g', elements=['q1'], at=anchor, supports=supports)
     env.mechanics.add_source('world', PlaneWave(1e-6, 0, (1, 0, 0), 100,
                                              polarization=(0, 1, 0), phase_rad=np.pi/2), targets='g')
     position = env.mechanics.get_body_poses()['g'].XYZ
@@ -241,12 +243,17 @@ def test_custom_world_source_and_recorded_motion_can_drive_the_same_model():
                     * amplitude[None, :, None]*np.array([0, 1, 0]))
 
     env, line = make_line()
-    line.mechanics.new_girder('g', elements=['q1'])
+    supports = {'x': [0.], 'y': [0.], 's': [0.], 'contact_width': .1}
+    line.mechanics.new_girder('g', elements=['q1'], supports=supports)
     env.mechanics.add_source('pump', Pump(), targets='g')
-    # The girder tilts with the floor: its entrance lies 0.15 m upstream of the datum.
-    datum = 1e-8 * np.exp(-.015)
+    # The symmetric five-point contact fit gives the mean displacement and the longitudinal slope.
+    z0, h = .15, .05
+    distances = np.array([z0, z0-h, z0+h, np.hypot(z0, h), np.hypot(z0, h)])
+    displacement = 1e-8 * np.exp(-distances / 10.)
+    slope = (displacement[2] - displacement[1]) / (2*h)
+    entrance = displacement.mean() - z0*slope
     env.mechanics.apply(time_s=0.)
-    assert env['q1'].shift_y == pytest.approx(3e-6 + datum * (1 + .015), rel=0, abs=1e-14)
+    assert env['q1'].shift_y == pytest.approx(3e-6 + entrance, rel=0, abs=1e-14)
     with pytest.raises(TypeError, match='custom source serialization'):
         env.to_dict()
 
@@ -369,6 +376,27 @@ def test_shared_girder_placement_and_tracking_lifecycle():
         np.testing.assert_array_equal(cleared[face], design[face])
     np.testing.assert_array_equal(no_vibration_exit, installed_exit)
     np.testing.assert_array_equal(cleared_exit, design_exit)
+
+
+def test_clear_removes_disabled_sources_and_cached_support_plans():
+    """Reusing a source name after clear starts a new enabled configuration."""
+    env, line = make_line()
+    mech = env.mechanics
+    supports = {'x': [0.], 'y': [0.], 's': [0.], 'contact_width': .1}
+    source = PlaneWave(1e-6, 0., (0, 0, 1), 100., phase_rad=np.pi/2)
+    line.mechanics.new_girder('g', elements=['q1'], supports=supports)
+    mech.add_source('ground_motion', source, targets='g')
+    mech.apply()
+    assert env['q1'].shift_y == pytest.approx(4e-6, abs=1e-18)
+    assert mech._support_plans[1]
+    mech.disable('ground_motion')
+    mech.clear()
+    assert not mech._support_plans[1]
+    line.mechanics.new_girder('g', elements=['q1'], supports=supports)
+    mech.add_source('ground_motion', source, targets='g')
+    assert mech.get_source_table()['enabled', 'ground_motion']
+    mech.apply()
+    assert env['q1'].shift_y == pytest.approx(4e-6, abs=1e-18)
 
 
 def test_line_clear_detaches_only_that_line_and_conflicts_do_not_get_erased():

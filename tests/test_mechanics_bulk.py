@@ -454,7 +454,7 @@ def test_same_name_physical_body_and_element_namespaces():
     assert isinstance(env.get('q1'), xt.Quadrupole)
     assert not view._attachments
 
-    with pytest.raises(TypeError, match='elements'):
+    with pytest.raises(ValueError, match='elements'):
         view.attach('q1')
     assert not view._attachments
     view.attach('q1', elements=['q1'])
@@ -497,7 +497,7 @@ def test_coincident_names_do_not_override_explicit_attachments():
         view.attach_bodies(['q2', 'q1'])
     assert list(view.get_table().name) == ['b']
     assert view.get_table()['body', 'b'] == 'q1'
-    with pytest.raises(TypeError, match='elements'):
+    with pytest.raises(ValueError, match='elements'):
         view.attach('q1')
     view.attach('q1', elements=['q1'])
     assert view.get_table()['body', 'q1'] == 'q1'

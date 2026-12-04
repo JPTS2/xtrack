@@ -245,6 +245,10 @@ def _attachment_mount(manager, attachment):
 
     body = manager[attachment['body']]
     nominal = body._nominal
+    if attachment.get('section_member'):
+        mount = attachment['base_element']
+        return (nominal[:3, :3].T @ (mount[:3, 3] - nominal[:3, 3]),
+                nominal[:3, :3].T @ mount[:3, :3])
     translation, rotation = attachment_reference(attachment)
     axes = attachment['ref_start'][:3, :3]
     lever = nominal[:3, :3].T @ (
@@ -264,8 +268,9 @@ def _static_inputs(body):
 def _table_static_case(owner, names):
     manager = owner.manager if hasattr(owner, 'manager') else owner
     case = {}
+    physical = owner._physical_attachments() if hasattr(owner, 'line') else None
     for name in names:
-        name = owner._attachments[name]['body'] if hasattr(owner, 'line') else name
+        name = physical[name]['body'] if physical is not None else name
         while name is not None and name not in case:
             body = manager[name]
             case[name] = _static_inputs(body)
@@ -286,8 +291,9 @@ def _table_live_inputs(owner, names):
         return {}
     inherited = {}
     result = {}
+    physical = owner._physical_attachments() if hasattr(owner, 'line') else None
     for name in names:
-        body_name = owner._attachments[name]['body'] if hasattr(owner, 'line') else name
+        body_name = physical[name]['body'] if physical is not None else name
         pending, current = [], body_name
         while current is not None and current not in inherited:
             pending.append(current)
@@ -329,8 +335,9 @@ def element_table(
         raise ValueError('Supply time_s when requesting a pose table')
     disabled_sources = view.manager._source_mask(disabled_sources)
     view._check()
-    names = list(view._attachments) if names is None else list(names)
-    attachments = [view._attachments[name] for name in names]
+    physical = view._physical_attachments()
+    names = list(physical) if names is None else list(names)
+    attachments = [physical[name] for name in names]
     native = view.line.get_table().rows[names] if names else None
     data = dict(
         name=np.array(names, dtype=str),
@@ -349,6 +356,9 @@ def element_table(
                         else np.empty(0, dtype=object)),
         length=(native.length if native is not None else np.empty(0, dtype=float)),
     )
+    if view._sections:
+        data['binding'] = np.array(['section' if a.get('section_member') else 'element'
+                                    for a in attachments], dtype=str)
     if view._solenoid_axes:
         data['solenoid_axis_body'] = np.array([
             view._solenoid_axes[name]['body'] if name in view._solenoid_axes else ''
@@ -423,6 +433,11 @@ class MechanicsTable(Table):
     applied commands. Inspect query_kind/live_state/live_source_names. Histories
     of such inputs require an explicit applied source recorder snapshot.
     """
+
+    def __init__(self, data, *args, **kwargs):
+        # Element rows already use native line occurrence suffixes.
+        kwargs.setdefault('sep_count', '::::')
+        super().__init__(data, *args, **kwargs)
 
     def _owner(self):
         context = self._data.get('_mechanics_owner')
@@ -502,7 +517,7 @@ class MechanicsTable(Table):
 
     def _check_static_case(self, owner, name):
         manager = owner.manager if hasattr(owner, 'manager') else owner
-        name = owner._attachments[name]['body'] if hasattr(owner, 'line') else name
+        name = owner._physical_attachments()[name]['body'] if hasattr(owner, 'line') else name
         captured = self._data.get('_mechanics_static_case', {})
         while name is not None:
             body = manager[name]
@@ -525,7 +540,7 @@ class MechanicsTable(Table):
         name = self._selected_name(name)
         self._check_static_case(owner, name)
         owner._check()
-        return owner.line.element_dict[name]
+        return owner.line.element_dict[owner._physical_attachments()[name]['element']]
 
     def get_body(self, name=None):
         """Access a live body while the selected row's static case is unchanged."""
@@ -533,7 +548,7 @@ class MechanicsTable(Table):
         name = self._selected_name(name)
         self._check_static_case(owner, name)
         if hasattr(owner, 'line'):
-            return owner.manager[owner._attachments[name]['body']]
+            return owner.manager[owner._physical_attachments()[name]['body']]
         return owner[name]
 
     def get_time_series(
@@ -557,7 +572,7 @@ class MechanicsTable(Table):
         name = self._selected_name(name)
         self._check_static_case(owner, name)
         manager = owner.manager if hasattr(owner, 'manager') else owner
-        body_name = owner._attachments[name]['body'] if hasattr(owner, 'line') else name
+        body_name = owner._physical_attachments()[name]['body'] if hasattr(owner, 'line') else name
         mask = (self._data.get('disabled_sources', ()) if disabled_sources is None
                 else manager._source_mask(disabled_sources))
         if applied_history is not None:
@@ -622,7 +637,7 @@ class MechanicsTable(Table):
                 **first,
             )
             manager = owner.manager
-            attachment = owner._attachments[name]
+            attachment = owner._physical_attachments()[name]
             body = manager[attachment['body']]
             mount = body.nominal_frame.inverse().matrix @ attachment['base_element']
         else:

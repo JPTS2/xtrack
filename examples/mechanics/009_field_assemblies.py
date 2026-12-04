@@ -11,262 +11,525 @@ import xtrack as xt
 import numpy as np
 
 import matplotlib.pyplot as plt
+from matplotlib.patches import Polygon
 
 ################################################################################
 # User parameters
 ################################################################################
 
 ########################################
-# Three consecutive field segments
+# Wiggler field and mechanical motion
 ########################################
-SEGMENT_LENGTH_M = .5
-KS_PER_M         = .12
-K1L_PER_M        = .08       # Normal quadrupole integral in the middle segment
-P0C_EV           = 45.6e9
+N_POLES               = 7
+SEGMENTS_PER_POLE     = 4
+POLE_LENGTH_M         = .4
+FIELD_FREE_LENGTH_M   = .1
+FIELD_PEAK_T          = 1.2
+GRADIENT_PEAK_T_PER_M = 2.
+FIELD_OFFSET_X_M      = 20e-6
+P0C_EV                = 4.5e9
+
+WIGGLER_INSTALL_X_M = 50e-6
+WIGGLER_SWAY_M      = 100e-6
+WIGGLER_SWAY_HZ     = 5.
+WIGGLER_YAW_RAD     = 80e-6
+WIGGLER_YAW_HZ      = 8.
 
 ########################################
-# Deliberate, installed and dynamic positions
+# Independent axis of a solenoid
 ########################################
-CHART_DESIGN_X_M     = -5e-6
-SOLENOID_DESIGN_X0_M = 25e-6  # Measured relative to the multipole chart
-CHART_INSTALL_X_M    = 10e-6
-AXIS_INSTALL_X_M     = -8e-6
-CHART_VIBRATION_M    = 20e-6
-CHART_VIBRATION_HZ   = 6.
-AXIS_VIBRATION_M     = 6e-6
-AXIS_VIBRATION_HZ    = 27.
-INSPECT_TIME_S       = .05
+SOL_SEGMENT_LENGTH_M = .5
+KS_PER_M             = .12
+K1L_PER_M            = .08
+
+CHART_DESIGN_X_M = -5e-6
+AXIS_DESIGN_X_M  = 25e-6
+AXIS_DESIGN_Y_M  = -10e-6
+CHART_INSTALL_M  = 10e-6
+AXIS_INSTALL_M   = -8e-6
+CHART_SWAY_M     = 20e-6
+CHART_SWAY_HZ    = 6.
+AXIS_SWAY_X_M    = 6e-6
+AXIS_SWAY_Y_M    = 4e-6
+AXIS_SWAY_HZ     = 27.
+
+########################################
+# Inspection and visualisation
+########################################
+INSPECT_TIME_S  = .05
+DISPLAY_GAIN    = 1000.
+WIGGLER_WIDTH_M = .3
+
+wiggler_times  = np.linspace(0., .6, 121)
+solenoid_times = np.linspace(0., .6, 601)
 
 ################################################################################
-# Setup
+# A. Move the complete field map of a wiggler
 ################################################################################
 
 ########################################
-# One solenoid profile, with multipoles in its central interval
+# Build a continuous alternating field
 ########################################
-env = xt.Environment()
+wiggler_env = xt.Environment()
 
-names    = ['sol.entrance', 'sol.overlap', 'sol.exit']
-profiles = [(0., KS_PER_M), (KS_PER_M, KS_PER_M), (KS_PER_M, 0.)]
-for name, profile in zip(names, profiles):
-    env.new(
+# A smooth quartic pole profile, with zero field and slope at each pole edge.
+u     = np.linspace(0., 1., SEGMENTS_PER_POLE + 1)
+shape = 16 * u**2 * (1 - u)**2
+slope = 32 * u * (1 - u) * (1 - 2*u) / POLE_LENGTH_M
+area  = 16 * (u**3/3 - u**4/2 + u**5/5)
+mean  = np.diff(area) / np.diff(u)
+
+segment_length = POLE_LENGTH_M / SEGMENTS_PER_POLE
+segments       = []
+
+for pole in range(N_POLES):
+
+    # Half-strength end poles approximately close the reference excursion.
+    strength = (-1)**pole * FIELD_PEAK_T
+    if pole in (0, N_POLES - 1):
+        strength *= .5
+
+    for index in range(SEGMENTS_PER_POLE):
+        name = f'wiggler.p{pole + 1}.s{index + 1}'
+
+        coefficients = np.array([
+            shape[index],     slope[index],
+            shape[index + 1], slope[index + 1],
+            mean[index],
+        ])
+
+        # A small gradient makes the orbit sensitive to transverse displacement.
+        wiggler_env.elements[name] = xt.SplineBoris(
+            length  = segment_length,
+            n_steps = 8,
+            shift_x = FIELD_OFFSET_X_M,
+            by      = (
+                xt.Spline4(*(strength * coefficients)),
+                xt.Spline4(*(GRADIENT_PEAK_T_PER_M * coefficients)),
+            ),
+        )
+        segments.append(name)
+
+# Place the chart changes in field-free regions, outside the field map.
+for name in ('wiggler.entrance', 'wiggler.exit'):
+    wiggler_env.new(name, xt.Drift, length = FIELD_FREE_LENGTH_M, model = 'exact')
+
+wiggler_env.new('observation', xt.Drift, length = .5, model = 'exact')
+assembly_elements = ['wiggler.entrance', *segments, 'wiggler.exit']
+wiggler           = wiggler_env.new_line(
+    name       = 'wiggler_line',
+    components = assembly_elements + ['observation'],
+)
+wiggler.set_particle_ref('positron', p0c = P0C_EV)
+
+########################################
+# Survey and track the design field
+########################################
+design_survey = wiggler.survey(include_element_frames = True)
+launch        = wiggler.build_particles(x = 0., y = 0.)
+particles     = launch.copy()
+
+wiggler.track(particles, turn_by_turn_monitor = 'ONE_TURN_EBE')
+monitor = wiggler.record_last_track
+
+design_trajectory = (
+    design_survey.XYZ
+    + monitor.x[0, :, None] * design_survey.ex
+    + monitor.y[0, :, None] * design_survey.ey
+)
+design_exit_x = particles.x[0]
+
+########################################
+# Assign one mechanical body to the complete field map
+########################################
+wiggler_mech = wiggler_env.mechanics
+
+# SplineBoris has internal field offsets, not general mechanical alignment.
+assembly = wiggler.mechanics.new_body(
+    'wiggler',
+    rigid_section = ('wiggler.entrance', 'wiggler.exit'),
+)
+
+assembly.installation.shift_x = WIGGLER_INSTALL_X_M
+
+sway = xt.mechanics.Harmonic(
+    amplitude    = WIGGLER_SWAY_M,
+    frequency_hz = WIGGLER_SWAY_HZ,
+)
+yaw = xt.mechanics.Harmonic(
+    amplitude    = WIGGLER_YAW_RAD,
+    frequency_hz = WIGGLER_YAW_HZ,
+    unit         = 'rad',
+)
+
+wiggler_mech.add_source('sway', sway, targets = assembly.name, component = 'x')
+wiggler_mech.add_source('yaw', yaw, targets = assembly.name, component = 'yaw')
+
+########################################
+# Apply a pose and track through the moved field
+########################################
+wiggler_mech.apply(time_s = INSPECT_TIME_S)
+
+moving_survey = wiggler.survey(
+    include_element_frames = True,
+    include_mechanics      = True,
+)
+
+particles = launch.copy()
+wiggler.track(particles, turn_by_turn_monitor = 'ONE_TURN_EBE')
+monitor = wiggler.record_last_track
+
+moving_trajectory = (
+    moving_survey.XYZ
+    + monitor.x[0, :, None] * moving_survey.ex
+    + monitor.y[0, :, None] * moving_survey.ey
+)
+
+# Compare corresponding element entrances in world coordinates.
+# The entrance planes inside the moved chart are themselves displaced.
+same_elements = np.isin(moving_survey.name, design_survey.name)
+orbit_change  = moving_trajectory[same_elements, 0] - design_trajectory[:, 0]
+
+print('A. Rigid wiggler field assembly\n------------------------------')
+print('Tracking sequence (first and last field segments shown)\n'
+      '-------------------------------------------------------')
+table = wiggler.get_table()
+table.rows[
+    ['wiggler..entry_translation', 'wiggler..entry_rotation',
+     'wiggler.entrance', segments[0], segments[-1], 'wiggler.exit',
+     'wiggler..exit_translation', 'wiggler..exit_rotation', 'observation'],
+].cols['name element_type s'].show(maxwidth = 'full')
+
+print(f'\nApplied tracking chart at t = {INSPECT_TIME_S:.3f} s\n'
+      '--------------------------------------')
+moving_survey.rows[[segments[0], segments[-1]]].cols[
+    'name mechanical_body X Z'
+].show()
+
+print('\nIntrinsic field offsets remain unchanged [m]\n'
+      '--------------------------------------------')
+wiggler.get_table(attr = True).rows[[segments[0], segments[-1]]].cols[
+    'name shift_x'
+].show()
+
+########################################
+# Track independent injections through successive frozen poses
+########################################
+exit_x = np.zeros(len(wiggler_times))
+
+for index, time_s in enumerate(wiggler_times):
+    wiggler_mech.apply(time_s = time_s)
+    particles = launch.copy()
+    wiggler.track(particles)
+    exit_x[index] = particles.x[0]
+
+########################################
+# Read the field profile and both assembly reference axes
+########################################
+profile_s = []
+profile_b = []
+
+for index, name in enumerate(segments):
+    local_s = np.linspace(0., segment_length, 20)
+    profile_s.extend(FIELD_FREE_LENGTH_M + index * segment_length + local_s)
+    profile_b.extend(wiggler[name].get_field(FIELD_OFFSET_X_M, 0., local_s)[1])
+
+faces = [(name, 'elem_start') for name in assembly_elements]
+faces.append(('wiggler.exit', 'elem_end'))
+
+design_axis = np.array([design_survey.get_frame(n, which=w).XYZ for n, w in faces])
+moving_axis = np.array([moving_survey.get_frame(n, which=w).XYZ for n, w in faces])
+
+########################################
+# Restore the original tracking sequence
+########################################
+wiggler_mech.clear()
+
+print('\nRestored tracking sequence\n--------------------------')
+print(f'{len(segments)} field segments and three drifts; '
+      f'{len(wiggler.element_names)} elements in total.')
+
+################################################################################
+# B. Move a solenoid axis relative to its multipole chart
+################################################################################
+
+########################################
+# Build an overlapping solenoid and quadrupole field
+########################################
+solenoid_env = xt.Environment()
+
+solenoid_names = ['sol.entrance', 'sol.overlap', 'sol.exit']
+profiles       = [(0., KS_PER_M), (KS_PER_M, KS_PER_M), (KS_PER_M, 0.)]
+
+for name, profile in zip(solenoid_names, profiles):
+    solenoid_env.new(
         name, xt.VariableSolenoid,
-        length     = SEGMENT_LENGTH_M,
+        length     = SOL_SEGMENT_LENGTH_M,
         ks_profile = profile,
         knl        = [0., K1L_PER_M if name == 'sol.overlap' else 0.],
         shift_x    = CHART_DESIGN_X_M,
-        x0         = SOLENOID_DESIGN_X0_M,
+        x0         = AXIS_DESIGN_X_M,
+        y0         = AXIS_DESIGN_Y_M,
     )
-line = env.new_line(name = 'line', components = names)
-line.set_particle_ref('positron', p0c = P0C_EV)
-line.build_tracker()
+
+solenoid = solenoid_env.new_line(name = 'solenoid_line', components = solenoid_names)
+solenoid.set_particle_ref('positron', p0c = P0C_EV)
+
+solenoid_launch = solenoid.build_particles(x = 20e-6, y = 10e-6)
+particles       = solenoid_launch.copy()
+solenoid.track(particles)
+solenoid_design_exit = np.array([particles.x[0], particles.y[0]])
 
 ########################################
-# Inspect and track the design field
+# Adopt the existing alignment of both fields
 ########################################
-design_chart = line['sol.overlap'].shift_x
-design_x0    = line['sol.overlap'].x0
+solenoid_mech = solenoid_env.mechanics
+solenoid.mechanics.adopt_reference()
 
-launch = line.build_particles(x = 2e-5, y = 1e-5)
-particles = launch.copy()
-line.track(particles)
-design_exit = np.array([particles.x[0], particles.px[0],
-                        particles.y[0], particles.py[0]])
+chart = solenoid.mechanics.new_body('multipole_chart', elements = solenoid_names)
 
-################################################################################
-# Assign physical owners to the field
-################################################################################
+# The local x0/y0 fields describe an independent axis in the common chart.
+axis = solenoid.mechanics.new_solenoid_axis('solenoid_axis', elements = solenoid_names)
+
+chart.installation.shift_x = CHART_INSTALL_M
+axis.installation.shift_x  = AXIS_INSTALL_M
 
 ########################################
-# Adopt the existing chart alignment and relative solenoid centres
+# Add common sway and independent transverse motion
 ########################################
-mech      = env.mechanics
-line_mech = line.mechanics
-line_mech.adopt_reference()
-
-# The chart carries the multipoles and the entire tracking coordinate system.
-chart = line_mech.new_girder('multipole_chart', elements = names)
-
-# One axis for all three segments, relative to the common chart.
-# Existing x0/y0 are automatically adopted: no alignment is entered again.
-axis = line_mech.new_solenoid_axis('solenoid_axis', elements = names)
-
-########################################
-# Set static installation errors of the two owners
-########################################
-chart.installation.shift_x = CHART_INSTALL_X_M
-axis.installation.shift_x  = AXIS_INSTALL_X_M
-
-########################################
-# Add motion common to both fields, and motion relative to the chart
-########################################
-chart_motion = xt.mechanics.Harmonic(
-    amplitude    = CHART_VIBRATION_M,
-    frequency_hz = CHART_VIBRATION_HZ,
-)
-axis_motion = xt.mechanics.Harmonic(
-    amplitude    = AXIS_VIBRATION_M,
-    frequency_hz = AXIS_VIBRATION_HZ,
+chart_sway = xt.mechanics.Harmonic(
+    amplitude    = CHART_SWAY_M,
+    frequency_hz = CHART_SWAY_HZ,
 )
 
-mech.add_source('support_sway', chart_motion, targets = chart.name, component = 'x')
-mech.add_source('axis_motion', axis_motion, targets = axis.name, component = 'x')
+axis_sway_x = xt.mechanics.Harmonic(
+    amplitude    = AXIS_SWAY_X_M,
+    frequency_hz = AXIS_SWAY_HZ,
+)
 
-# The relative axis accepts transverse x/y only. For a common finite rigid
-# rotation or longitudinal shift, move the chart body. Independent tilt or
-# longitudinal deformation of the field profile is not represented by x0/y0.
+axis_sway_y = xt.mechanics.Harmonic(
+    amplitude    = AXIS_SWAY_Y_M,
+    frequency_hz = AXIS_SWAY_HZ,
+    phase_rad    = np.pi / 2,
+)
 
-################################################################################
-# Inspect the installed and moving field axes
-################################################################################
-
-########################################
-# Apply installation only
-########################################
-mech.apply(disabled_sources = tuple(mech.sources))
-installed_chart = line['sol.overlap'].shift_x
-installed_x0    = line['sol.overlap'].x0
-
-particles = launch.copy()
-line.track(particles)
-installed_exit = np.array([particles.x[0], particles.px[0],
-                           particles.y[0], particles.py[0]])
+solenoid_mech.add_source('chart_sway', chart_sway, targets = chart.name, component = 'x')
+solenoid_mech.add_source('axis_x', axis_sway_x, targets = axis.name, component = 'x')
+solenoid_mech.add_source('axis_y', axis_sway_y, targets = axis.name, component = 'y')
 
 ########################################
-# Freeze chart vibration with the relative axis held at its installed offset
+# Inspect the common chart and independent local axis
 ########################################
-mech.apply(time_s = INSPECT_TIME_S, disabled_sources = 'axis_motion')
-chart_only_shift = line['sol.overlap'].shift_x
-chart_only_x0    = line['sol.overlap'].x0
+solenoid_mech.apply(time_s = INSPECT_TIME_S)
 
-particles = launch.copy()
-line.track(particles)
-chart_only_exit = np.array([particles.x[0], particles.px[0],
-                           particles.y[0], particles.py[0]])
+print('\nB. Independent solenoid axis\n----------------------------')
+print(f'Local x0/y0 at t = {INSPECT_TIME_S:.3f} s [m]\n'
+      '------------------------------')
+solenoid.mechanics.get_solenoid_axis_table().show(maxwidth = 'full')
 
-########################################
-# Freeze both fields at a chosen physical time
-########################################
-mech.apply(time_s = INSPECT_TIME_S)
-moving_chart = line['sol.overlap'].shift_x
-moving_x0    = line['sol.overlap'].x0
+print('\nCommon chart alignment [m]\n--------------------------')
+solenoid.get_table(attr = True).rows[solenoid_names].cols['name shift_x shift_y'].show()
 
-particles = launch.copy()
-line.track(particles)
-moving_exit = np.array([particles.x[0], particles.px[0],
-                        particles.y[0], particles.py[0]])
+particles = solenoid_launch.copy()
+solenoid.track(particles)
+solenoid_exit_change = (np.array([particles.x[0], particles.y[0]])
+                        - solenoid_design_exit)
+print(f'\nBeam exit change from design: '
+      f'x = {solenoid_exit_change[0]*1e6:+.3f} µm, '
+      f'y = {solenoid_exit_change[1]*1e6:+.3f} µm')
 
 ########################################
-# The usual tables expose both physical owners
+# Read physical axes and their time histories
 ########################################
-print('Field assembly hierarchy\n------------------------')
-print('Each tracking segment appears under its chart and its independent field-axis binding.')
-line_mech.get_hierarchy_table().cols['name parent binding depth'].show(maxwidth = 'full')
+chart_history = solenoid.mechanics.get_table().rows['sol.overlap'].get_time_series(
+    time_s = solenoid_times,
+)
+axis_history = solenoid_mech.get_table().rows[axis.name].get_time_series(
+    time_s = solenoid_times,
+)
 
-print(f'\nLocal solenoid-axis offsets at t = {INSPECT_TIME_S:.3f} s [m]')
-line_mech.get_solenoid_axis_table().show(maxwidth = 'full')
-print('The independent solenoid axis can translate in x and y; rigid rotations belong to the chart.')
+chart_design = np.array([CHART_DESIGN_X_M, 0.])
+axis_design  = chart_design + np.array([AXIS_DESIGN_X_M, AXIS_DESIGN_Y_M])
 
-########################################
-# Compare the design, installed and moving field-centre positions
-########################################
-states = ['Design', 'Installed', 'Chart vibration only', 'Chart and axis vibration']
-chart_x = np.array([design_chart, installed_chart, chart_only_shift, moving_chart])
-axis_x0 = np.array([design_x0, installed_x0, chart_only_x0, moving_x0])
+chart_applied = np.array([solenoid['sol.overlap'].shift_x, solenoid['sol.overlap'].shift_y])
+axis_local    = np.array([solenoid['sol.overlap'].x0, solenoid['sol.overlap'].y0])
+axis_applied  = chart_applied + axis_local
 
-positions = xt.Table(data = {
-    'name':         np.array(states),
-    'Chart [µm]':   chart_x * 1e6,
-    'Solenoid [µm]': (chart_x + axis_x0) * 1e6,
-    'Local x0 [µm]': axis_x0 * 1e6,
-})
-print('\nHorizontal field-centre positions in survey coordinates')
-positions.show(maxwidth = 'full', digits = 3, fixed = 'f')
+# Read the actual solenoid profile and the interval containing the quadrupole.
+solenoid_table = solenoid.get_table().rows[solenoid_names]
+solenoid_s     = np.r_[solenoid_table.s, solenoid.get_length()]
+solenoid_ks    = np.r_[[solenoid[name].ks_profile[0] for name in solenoid_names],
+                       solenoid[solenoid_names[-1]].ks_profile[-1]]
+quad_start, quad_end = solenoid_s[1:3]
 
-########################################
-# Compare the tracked beam exits
-########################################
-exits = np.array([design_exit, installed_exit, chart_only_exit, moving_exit])
-delta = (exits - design_exit) * 1e6
-
-exit_table = xt.Table(data = {
-    'name':      np.array(states),
-    'x [µm]':    delta[:, 0],
-    'px [µrad]': delta[:, 1],
-    'y [µm]':    delta[:, 2],
-    'py [µrad]': delta[:, 3],
-})
-print('\nChanges in beam exit relative to design')
-exit_table.show(maxwidth = 'full', digits = 4, fixed = 'f')
-
-########################################
-# Read the native field profile and complete pose histories
-########################################
-times         = np.linspace(0., .4, 241)
-chart_history = line_mech.get_table().rows['sol.overlap'].get_time_series(time_s = times)
-axis_history  = mech.get_table().rows[axis.name].get_time_series(time_s = times)
-
-boundaries = np.append(line.get_table().rows[names].s, line.get_length())
-field_ks   = np.array([
-    line[name].ks_profile[0] for name in names
-] + [line[names[-1]].ks_profile[-1]])
+# Relative pitch, yaw or longitudinal displacement is not represented by x0/y0.
 
 ################################################################################
 # Plotting
 ################################################################################
 
 ########################################
-# Field profile and frozen geometry
+# A. Wiggler field, assembly and tracked beam
 ########################################
-midpoint = .5 * (boundaries[1] + boundaries[2])
-figure = plt.figure(figsize = (11, 6.2), layout = 'constrained')
-grid = figure.add_gridspec(2, 2, height_ratios = [1., 1.5])
-ax_profile = figure.add_subplot(grid[0, :])
-ax_positions = figure.add_subplot(grid[1, 0])
-ax_history = figure.add_subplot(grid[1, 1])
+fig        = plt.figure(figsize = (11.5, 8.2), layout = 'constrained')
+grid       = fig.add_gridspec(2, 2, height_ratios = [1., 1.4])
+orbit_grid = grid[1, 0].subgridspec(2, 1, height_ratios = [1., .8])
 
-chart_color = '#255c99'
-axis_color = '#bd601b'
-overlap_color = '#dbe8f4'
+ax_field    = fig.add_subplot(grid[0, 0])
+ax_geometry = fig.add_subplot(grid[0, 1])
+ax_orbit    = fig.add_subplot(orbit_grid[0])
+ax_delta    = fig.add_subplot(orbit_grid[1], sharex = ax_orbit)
+ax_exit     = fig.add_subplot(grid[1, 1])
+fig.suptitle('A. One physical wiggler, many field-map segments', fontweight = 'bold')
 
-ax_profile.axvspan(boundaries[1], boundaries[2], color = overlap_color)
-ax_profile.plot(boundaries, field_ks,
-                color = axis_color, lw = 2.5, label = 'Longitudinal solenoid field')
-ax_profile.text(midpoint, .3*KS_PER_M, 'Quadrupole field in this chart interval',
-                ha = 'center', color = chart_color)
-for boundary in boundaries[1:-1]:
-    ax_profile.axvline(boundary, color = '.55', ls = ':')
-ax_profile.set(xlabel = 'Reference longitudinal position s [m]',
-               ylabel = r'$k_s$ [m$^{-1}$]', xlim = (0., boundaries[-1]),
-               ylim = (0., KS_PER_M*1.24), title = 'One field profile, three tracking segments')
-ax_profile.legend(loc = 'upper left', frameon = False)
+ax = ax_field
+ax.plot(profile_s, profile_b, color = '#396b9c', lw = 2.)
+ax.axhline(0., color = '.45', lw = .8)
+for s in FIELD_FREE_LENGTH_M + np.arange(N_POLES + 1) * POLE_LENGTH_M:
+    ax.axvline(s, color = '.75', lw = .7, ls = ':')
+ax.set(xlabel = 's [m]', ylabel = r'$B_y$ [T]', title = 'Alternating vertical field')
+ax.set_xlim(0., 2 * FIELD_FREE_LENGTH_M + N_POLES * POLE_LENGTH_M)
 
-ax_positions.axvspan(boundaries[1], boundaries[2], color = overlap_color)
-ax_positions.axhline(design_chart * 1e6, color = chart_color, ls = ':', alpha = .8)
-ax_positions.axhline((design_chart + design_x0) * 1e6,
-                     color = axis_color, ls = ':', alpha = .8)
-ax_positions.plot(boundaries, np.full(4, moving_chart*1e6),
-                  color = chart_color, lw = 2.5, label = 'Multipole chart')
-ax_positions.plot(boundaries, np.full(4, (moving_chart+moving_x0)*1e6),
-                  color = axis_color, lw = 2.5, label = 'Solenoid field axis')
-ax_positions.annotate('', xy = (midpoint, (moving_chart+moving_x0)*1e6),
-                      xytext = (midpoint, moving_chart*1e6),
-                      arrowprops = {'arrowstyle': '<->', 'color': '.25'})
-ax_positions.text(midpoint+.08*SEGMENT_LENGTH_M, (moving_chart+.5*moving_x0)*1e6, r'$x_0$',
-                  va = 'center', color = '.25')
-ax_positions.set(xlim = (0., boundaries[-1]),
-                 xlabel = 's [m]', ylabel = 'Horizontal position [µm]',
-                 title = f'Frozen geometry at {INSPECT_TIME_S:.3f} s\nDotted lines: deliberate design')
-ax_positions.legend(loc = 'center right', bbox_to_anchor = (1., .25),
-                    frameon = False)
+ax           = ax_geometry
+display_axis = design_axis + DISPLAY_GAIN * (moving_axis - design_axis)
+for axis_points, color, style, label in [
+    (design_axis, '.45', '--', 'Nominal'),
+    (display_axis, '#396b9c', '-', 'Applied'),
+]:
+    ends       = axis_points[[0, -1]][:, [2, 0]]
+    direction  = ends[1] - ends[0]
+    normal     = np.array([-direction[1], direction[0]]) / np.linalg.norm(direction)
+    half_width = WIGGLER_WIDTH_M / 2 * normal
+    corners    = np.array([ends[0]-half_width, ends[1]-half_width,
+                        ends[1]+half_width, ends[0]+half_width])
+    ax.add_patch(Polygon(
+        corners, closed = True, facecolor = color if style == '-' else 'none',
+        edgecolor = color, alpha = .24 if style == '-' else .8, ls = style, lw = 1.5,
+    ))
+    ax.plot(axis_points[:, 2], axis_points[:, 0], color = color, ls = style, label = label)
 
-ax_history.plot(times, chart_history.total_X*1e6, color = chart_color,
-                lw = 2., label = 'Multipole chart')
-ax_history.plot(times, axis_history.total_X*1e6, color = axis_color,
-                lw = 2., label = 'Solenoid field axis')
-ax_history.axvline(INSPECT_TIME_S, ls = ':', color = '.3')
-ax_history.set(xlabel = 'Physical time [s]', ylabel = 'Horizontal position [µm]',
-               title = 'Common sway and additional relative axis motion')
-ax_history.grid(alpha = .2)
+# Pole divisions show that the whole segmented field moves together.
+for index in range(1, len(display_axis) - 1, SEGMENTS_PER_POLE):
+    point = display_axis[index, [2, 0]]
+    ax.plot([point[0]-half_width[0], point[0]+half_width[0]],
+            [point[1]-half_width[1], point[1]+half_width[1]],
+            color = '#396b9c', alpha = .5, lw = .9)
+
+ax.autoscale()
+ax.margins(y = .25)
+ax.set(xlabel = 'Z [m]', ylabel = 'X [m]',
+       title = f'Assembly pose at {INSPECT_TIME_S:.2f} s (motion ×{DISPLAY_GAIN:.0f})')
+ax.legend(frameon = False, loc = 'upper left')
+
+ax = ax_orbit
+ax.plot(design_trajectory[:, 2], design_trajectory[:, 0] * 1e3,
+        color = '.45', lw = 1.8)
+ax.axvline(2 * FIELD_FREE_LENGTH_M + N_POLES * POLE_LENGTH_M, color = '.5', ls = ':')
+ax.set(ylabel = 'Beam X [mm]', title = 'Design beam trajectory')
+ax.tick_params(labelbottom = False)
+
+ax = ax_delta
+ax.plot(design_survey.s, orbit_change * 1e6, color = '#396b9c', lw = 1.7)
+ax.plot(design_survey.s[-1], orbit_change[-1] * 1e6,
+        'o', color = '#396b9c', ms = 5)
+ax.axhline(0., color = '.5', lw = .8)
+ax.axvline(2 * FIELD_FREE_LENGTH_M + N_POLES * POLE_LENGTH_M, color = '.5', ls = ':')
+ax.set(xlabel = 'Corresponding design s [m]', ylabel = 'Change in X [µm]',
+       title = f'Beam displacement at {INSPECT_TIME_S:.2f} s')
+
+ax = ax_exit
+ax.plot(wiggler_times, (exit_x - design_exit_x) * 1e6, color = '#396b9c', lw = 2.)
+ax.axvline(INSPECT_TIME_S, color = '.5', ls = ':')
+ax.plot(INSPECT_TIME_S, orbit_change[-1] * 1e6, 'o', color = '#396b9c', ms = 5)
+ax.annotate(f'{orbit_change[-1]*1e6:.1f} µm',
+            xy = (INSPECT_TIME_S, orbit_change[-1]*1e6),
+            xytext = (12, 8), textcoords = 'offset points', color = '#396b9c')
+ax.set(xlabel = 'Physical time [s]', ylabel = 'Beam exit change [µm]',
+       title = 'Response to assembly vibration')
+
+for ax in (ax_field, ax_geometry, ax_orbit, ax_delta, ax_exit):
+    ax.grid(alpha = .15)
+
+########################################
+# B. Independent solenoid x0/y0 and common motion
+########################################
+fig, axes = plt.subplots(2, 2, figsize = (11.5, 6.6), layout = 'constrained')
+ax_profile, ax_world, ax_cross, ax_local = axes.ravel()
+fig.suptitle('B. Independent transverse solenoid axis', fontweight = 'bold')
+
+chart_color = '#396b9c'
+axis_color  = '#b76d32'
+
+########################################
+# Locate the two overlapping fields
+########################################
+ax_profile.axvspan(quad_start, quad_end, color = chart_color, alpha = .16)
+ax_profile.plot(solenoid_s, solenoid_ks, color = axis_color, lw = 2.)
+ax_profile.text((quad_start + quad_end)/2, .5*KS_PER_M,
+                'Embedded quadrupole', ha = 'center', color = chart_color)
+ax_profile.set(xlabel = 's [m]', ylabel = r'$k_s$ [m$^{-1}$]',
+               title = 'One solenoid profile, embedded multipole')
+ax_profile.set_ylim(0., 1.15*KS_PER_M)
+ax_profile.grid(alpha = .15)
+
+########################################
+# Inspect local offsets in the displaced chart
+########################################
+for design, applied, color in [
+    (chart_design, chart_applied, chart_color),
+    (axis_design, axis_applied, axis_color),
+]:
+    ax_cross.plot(*(design * 1e6), marker = 'o', mfc = 'none', mec = color,
+                  ms = 7, ls = 'none', alpha = .6)
+    ax_cross.plot(*(applied * 1e6), marker = 'o', color = color,
+                  ms = 9, ls = 'none')
+
+start  = chart_applied * 1e6
+stop   = axis_applied * 1e6
+corner = np.array([stop[0], start[1]])
+
+ax_cross.annotate('', xy = corner, xytext = start,
+                  arrowprops = {'arrowstyle': '<->', 'color': '.3'})
+ax_cross.annotate('', xy = stop, xytext = corner,
+                  arrowprops = {'arrowstyle': '<->', 'color': '.3'})
+ax_cross.text((start[0] + stop[0])/2, start[1] + 1.7,
+              fr'$x_0$ = {axis_local[0]*1e6:.1f} µm', ha = 'center')
+ax_cross.text(stop[0] - 1.8, (start[1] + stop[1])/2,
+              fr'$y_0$ = {axis_local[1]*1e6:.1f} µm',
+              ha = 'right', va = 'center')
+ax_cross.text(start[0] - 2., start[1] + 3.5, 'Multipole axis',
+              ha = 'right', color = chart_color)
+ax_cross.text(stop[0], stop[1] - 4., 'Solenoid axis',
+              ha = 'center', color = axis_color)
+ax_cross.set(xlabel = 'World X [µm]', ylabel = 'World Y [µm]',
+             title = f'Transverse section at {INSPECT_TIME_S:.2f} s\nOpen markers: design')
+ax_cross.set_aspect('equal', adjustable = 'box')
+ax_cross.set_xlim(-12., 62.)
+ax_cross.set_ylim(-23., 12.)
+ax_cross.grid(alpha = .15)
+
+########################################
+# Separate absolute and relative motion
+########################################
+ax_world.plot(solenoid_times, chart_history.total_X * 1e6,
+              color = chart_color, label = 'Multipole chart')
+ax_world.plot(solenoid_times, axis_history.total_X * 1e6,
+              color = axis_color, label = 'Solenoid axis')
+ax_world.axvline(INSPECT_TIME_S, color = '.5', ls = ':')
+ax_world.set(xlabel = 'Physical time [s]', ylabel = 'World X [µm]',
+             title = 'Common sway with additional axis motion')
+ax_world.legend(frameon = False, ncol = 2, loc = 'upper center')
+ax_world.set_ylim(top = 61.)
+ax_world.grid(alpha = .15)
+
+ax_local.plot(solenoid_times, (axis_history.total_X - chart_history.total_X)*1e6,
+              color = axis_color, label = r'$x_0$')
+ax_local.plot(solenoid_times, (axis_history.total_Y - chart_history.total_Y)*1e6,
+              color = '#578c79', label = r'$y_0$')
+ax_local.axvline(INSPECT_TIME_S, color = '.5', ls = ':')
+ax_local.set(xlabel = 'Physical time [s]', ylabel = 'Local offset [µm]',
+             title = 'Relative vibration in the moving chart')
+ax_local.grid(alpha = .15)
+ax_local.legend(frameon = False, ncol = 2, loc = 'center right')
 
 plt.show()

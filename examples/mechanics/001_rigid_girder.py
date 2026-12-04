@@ -6,9 +6,11 @@
 ################################################################################
 # Required packages
 ################################################################################
-import matplotlib.pyplot as plt
-import numpy as np
 import xtrack as xt
+
+import numpy as np
+
+import matplotlib.pyplot as plt
 
 ################################################################################
 # User parameters
@@ -181,8 +183,8 @@ ax.set(
     xticks      = index,
     xticklabels = ['Design', 'Design +\ninstallation', 'Design + installation\n+ vibration',
                    'Vibration\nremoved', 'Mechanics\ncleared'],
-    ylabel      = 'Vertical magnet placement [µm]',
-    title       = 'Design, installation and vibration',
+    ylabel = 'Vertical magnet placement [µm]',
+    title  = 'Design, installation and vibration',
 )
 ax.margins(y = .2)
 ax.legend()

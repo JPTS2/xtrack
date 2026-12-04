@@ -263,7 +263,7 @@ def _values(element, fields=_FIELDS):
 
 
 def _attachment_fields(attachment):
-    return _SOLENOID_AXIS_FIELDS if 'projection' in attachment else _FIELDS
+    return attachment.get('fields', _SOLENOID_AXIS_FIELDS if 'projection' in attachment else _FIELDS)
 
 
 def _check_transverse_values(body, values):
@@ -742,6 +742,7 @@ class MechanicsManager:
         name,
         *,
         elements=None,
+        rigid_section=None,
         line=None,
         at=None,
         offset=None,
@@ -762,6 +763,14 @@ class MechanicsManager:
         - at=s (float): the reference-path frame of the line at s [m].
         - at=xt.Frame: a nominal world placement.
 
+        rigid_section=(first, last) attaches a contiguous interval of native
+        tracking occurrences instead of individual alignment fields. Both
+        ends are inclusive. The interval moves as one chart; generated
+        native boundary maps remain in the line until clear(). With no at,
+        use the interval midpoint. Choose field-free boundaries. Ordinary
+        alignment-capable members can be attached separately after the section
+        is created; their physical ownership then differs from the chart.
+
         offset is a local (x, y, s) translation [m] or an xt.Frame relative
         to the frame at resolved to. at never attaches anything; elements,
         when supplied, are attached and keep their surveyed positions
@@ -776,6 +785,32 @@ class MechanicsManager:
         """
         if not isinstance(name, str) or not name:
             raise ValueError('Use a new nonempty body name')
+        if rigid_section is not None:
+            if name in self._bodies:
+                raise ValueError('Use a new nonempty body name')
+            if elements is not None:
+                raise ValueError('Select elements or rigid_section, not both')
+            from .sections import prepare_sections, install_sections
+
+            view = self._line(line)
+            parts, midpoint, survey = prepare_sections(view, rigid_section)
+            spec = _placement_spec(name, midpoint if at is None else at, (), parent)
+            if spec[0] == 'parent':
+                parent_name = parent.name if isinstance(parent, RigidBody) else parent
+                nominal = self[parent_name].nominal_frame
+            elif spec[0] == 'frame':
+                nominal = spec[1]
+            else:
+                nominal = view._resolve_at([spec], survey=survey)[spec]
+            if offset is not None:
+                nominal = nominal @ _frame(offset)
+            body = self._body_definition(
+                name, nominal=nominal, parent=parent, kind=kind,
+                supports=None if supports is None else _support_input(supports),
+            )
+            install_sections(view, name, parts)
+            self._bodies[name] = body
+            return body
         return self.new_bodies({
             name: dict(elements=elements, at=at, offset=offset, parent=parent,
                        supports=supports),
@@ -786,6 +821,7 @@ class MechanicsManager:
         name,
         *,
         elements=None,
+        rigid_section=None,
         line=None,
         at=None,
         offset=None,
@@ -796,6 +832,7 @@ class MechanicsManager:
         return self.new_body(
             name,
             elements=elements,
+            rigid_section=rigid_section,
             line=line,
             at=at,
             offset=offset,
@@ -883,7 +920,7 @@ class MechanicsManager:
         def survey():
             # Validate attachments before surveying; survey at most once.
             if not surveys:
-                surveys.append(view.line.survey(include_element_frames=True, reverse=False))
+                surveys.append(view._nominal_survey(include_element_frames=True, reverse=False))
             return surveys[0]
 
         candidates = view._candidates(all_elements, survey=survey) if all_elements else []
@@ -917,6 +954,8 @@ class MechanicsManager:
                 candidate['body'] = body.name
         if candidates:
             view._install_candidates(candidates)
+        elif survey_references:
+            view._capture_sequence()
         for body, _ in prepared:
             self._bodies[body.name] = body
         self._revision += 1
@@ -1684,7 +1723,7 @@ class MechanicsManager:
         disabled_sources = self._source_mask(disabled_sources)
         self._check_aliases()
         views = [view for view in self._line_views.values()
-                 if view._attachments or view._pipes is not None]
+                 if view._has_attachments or view._pipes is not None]
         for view in views:
             if view._applied_source_recorder is not None:
                 view._applied_source_recorder.check_case()
@@ -1755,7 +1794,9 @@ class MechanicsManager:
         needed = []
         for view in self._line_views.values():
             elements = view.line.element_dict
-            needed.extend((name, elements[name]) for name in view._attachments)
+            needed.extend((a['element'], elements[a['element']])
+                          for a in view._numeric_attachments()
+                          if 'projection' not in a)
         if not needed:
             return
         counts = self._alias_counts(element for _, element in needed)
@@ -1842,7 +1883,7 @@ class MechanicsManager:
         views = list(self._line_views.values())
         updates = [item for view in views for item in view._removal_updates()]
         for view in views:
-            if view._attachments and view.line.aperture.is_built:
+            if view._has_attachments and view.line.aperture.is_built:
                 view.line.aperture.discard_model()
         for attachment, element, values in updates:
             for field, value in zip(_attachment_fields(attachment), values):
@@ -1851,6 +1892,8 @@ class MechanicsManager:
             view._clear_bindings()
         self._sources.clear()
         self._bodies.clear()
+        self._disabled = ()
+        self._support_plans = (None, {})
         self._revision += 1
         return self
 
@@ -1961,9 +2004,11 @@ class MechanicsManager:
         environment. Conflicting local edits or changed reference geometry
         must be resolved before saving, just as before application.
         """
+        from .sections import serialize_sections
+
         self._check_aliases()
         for view in self._line_views.values():
-            if view._attachments or view._pipes is not None:
+            if view._has_attachments or view._pipes is not None:
                 # A built aperture is valid frozen snapshot data. Applying a
                 # different pose still requires the normal aperture guard.
                 view._check(allow_built_aperture=True)
@@ -2025,6 +2070,7 @@ class MechanicsManager:
                         for name, values in view._reference_inputs.items()
                     },
                     attachments=attachments,
+                    sections=serialize_sections(view),
                     solenoid_axes=[
                         dict(element=a['element'], body=a['body'],
                              baseline=a['baseline'].tolist())
@@ -2089,6 +2135,7 @@ class MechanicsManager:
             view._reference_is_explicit = loaded._reference_is_explicit
             view._reference_inputs = loaded._reference_inputs
             view._attachments = loaded._attachments
+            view._sections = loaded._sections
             view._solenoid_axes = loaded._solenoid_axes
             view._element_names = loaded._element_names
             view._line_geometry = loaded._line_geometry
@@ -2140,6 +2187,9 @@ class MechanicsManager:
         for item in data['lines']:
             view = self.for_line(item['line'])
             view.set_reference_frame(Frame(item['reference_frame']))
+            from .sections import load_sections
+
+            load_sections(view, item.get('sections', ()))
             stored_attachments = item['attachments']
             candidates = (
                 view._candidates([a['element'] for a in stored_attachments])
@@ -2200,6 +2250,7 @@ class LineMechanics:
         self._reference = Frame()
         self._reference_is_explicit = False
         self._attachments = {}
+        self._sections = {}
         self._solenoid_axes = {}
         self._pipes = None
         self._element_names = None
@@ -2231,7 +2282,7 @@ class LineMechanics:
     @property
     def _has_configuration(self):
         return bool(
-            self._attachments or self._reference_inputs or self._reference_is_explicit
+            self._has_attachments or self._reference_inputs or self._reference_is_explicit
             or self._pipes is not None
         )
 
@@ -2243,7 +2294,7 @@ class LineMechanics:
         without this call; explicit adoption freezes/checks that classification.
         Installation draws and dynamic sources remain separate body layers.
         """
-        if self._attachments:
+        if self._has_attachments:
             raise ValueError(
                 'Adopt the reference before creating mechanics attachments'
             )
@@ -2288,8 +2339,29 @@ class LineMechanics:
     def last_applied_time_s(self):
         return self._last_applied_time_s
 
+    @property
+    def _has_attachments(self):
+        return bool(self._attachments or self._sections)
+
+    def _physical_attachments(self):
+        if not self._sections:
+            return self._attachments
+        return {**{name: member for section in self._sections.values()
+                   for name, member in section['members'].items()},
+                **self._attachments}
+
+    def _section_boundary_names(self):
+        return {name for section in self._sections.values()
+                for name in section['boundary_names']}
+
+    def _nominal_survey(self, **kwargs):
+        from .sections import nominal_survey
+
+        return nominal_survey(self, **kwargs)
+
     def _consumed_bodies(self):
         bodies = {attachment['body'] for attachment in self._attachments.values()}
+        bodies.update(section['body'] for section in self._sections.values())
         bodies.update(axis['body'] for axis in self._solenoid_axes.values())
         if self._pipes is not None:
             bodies.update(self._pipes.bodies)
@@ -2298,6 +2370,8 @@ class LineMechanics:
     def _numeric_attachments(self):
         yield from self._attachments.values()
         yield from self._solenoid_axes.values()
+        for section in self._sections.values():
+            yield from section['numeric']
 
     def _protected_geometry_objects(self):
         """Active reference objects, including hidden named slice parents.
@@ -2499,8 +2573,8 @@ class LineMechanics:
         self, *, time_series, time_origin_s, sampling, backend, disturbances,
         disabled_sources,
     ):
-        attached = [v for v in self.manager._line_views.values() if v._attachments]
-        if not self._attachments or (len(attached) != 1 and time_origin_s is None):
+        attached = [v for v in self.manager._line_views.values() if v._has_attachments]
+        if not self._has_attachments or (len(attached) != 1 and time_origin_s is None):
             raise NotImplementedError(
                 'Automatic multi-line sampling needs an explicit common time_origin_s per line'
             )
@@ -2513,6 +2587,8 @@ class LineMechanics:
             raise ValueError('Use turn or passage sampling')
         if backend not in ('auto', 'compiled', 'reference'):
             raise ValueError('Use auto, compiled or reference backend')
+        if self._sections and sampling != 'turn':
+            raise ValueError('Rigid sections require one common pose per turn')
         if backend == 'compiled' and sampling != 'turn':
             raise ValueError('Compiled mechanics currently freezes at turn boundaries')
         mask = (self._tracking_source_mask if disabled_sources is None
@@ -2825,6 +2901,8 @@ class LineMechanics:
             )
             updates = self._updates(poses, check=False)
         elif sampling == 'passage':
+            if self._sections:
+                raise ValueError('Rigid sections require one common pose per turn')
             from scipy.constants import c
 
             if self.line.particle_ref is None and _passage_speed is None:
@@ -3003,6 +3081,8 @@ class LineMechanics:
         """
         from .pipes import PipeBindings
 
+        if self._sections:
+            raise ValueError('Rigid sections with installed pipes require a separate frozen chart model')
         if not hasattr(assignments, 'items') or not assignments:
             raise ValueError('Use a nonempty mapping from pipe placements to owners')
         self._check(allow_built_aperture=True)
@@ -3082,22 +3162,22 @@ class LineMechanics:
         )
 
     def new_body(
-        self, name, *, elements=None, at=None, offset=None, parent=None,
+        self, name, *, elements=None, rigid_section=None, at=None, offset=None, parent=None,
         supports=None, kind='body',
     ):
         """Create an environment body located on this line; see mech.new_body."""
         return self.manager.new_body(
-            name, line=self.line, elements=elements, at=at, offset=offset,
+            name, line=self.line, elements=elements, rigid_section=rigid_section, at=at, offset=offset,
             parent=parent, supports=supports, kind=kind,
         )
 
     def new_girder(
-        self, name, *, elements=None, at=None, offset=None, parent=None,
+        self, name, *, elements=None, rigid_section=None, at=None, offset=None, parent=None,
         supports=None,
     ):
         """Create a physical support located on this line; see mech.new_body."""
         return self.new_body(
-            name, elements=elements, at=at, offset=offset, parent=parent,
+            name, elements=elements, rigid_section=rigid_section, at=at, offset=offset, parent=parent,
             supports=supports, kind='girder',
         )
 
@@ -3111,14 +3191,22 @@ class LineMechanics:
             assignments, line=self.line, kind=kind, at=at, offset=offset,
         )
 
-    def attach(self, body, *, elements):
-        """Explicitly attach selected elements to an existing physical body."""
+    def attach(self, body, *, elements=None, rigid_section=None):
+        """Attach individual elements or a contiguous rigid tracking section."""
         name = body.name if isinstance(body, RigidBody) else body
         if name not in self.manager.bodies or (
             isinstance(body, RigidBody) and self.manager[name] is not body
         ):
             raise ValueError('Body must belong to this environment')
-        self.attach_bodies({name: elements})
+        if (elements is None) == (rigid_section is None):
+            raise ValueError('Select either elements or rigid_section')
+        if rigid_section is not None:
+            from .sections import prepare_sections, install_sections
+
+            parts, _, _ = prepare_sections(self, rigid_section)
+            install_sections(self, name, parts)
+        else:
+            self.attach_bodies({name: elements})
 
     def attach_bodies(self, assignments):
         """Attach existing physical bodies to this line with one full survey.
@@ -3223,6 +3311,9 @@ class LineMechanics:
         self.manager._check_aliases()
         self._check(allow_built_aperture=True)
         names = (elements,) if isinstance(elements, str) else tuple(elements)
+        if any(name in section['members'] for section in self._sections.values()
+               for name in names):
+            raise ValueError('Independent solenoid-axis motion inside a rigid section is not supported')
         if not names or len(set(names)) != len(names):
             raise ValueError('Select nonempty unique VariableSolenoid segments')
         for name in names:
@@ -3274,7 +3365,7 @@ class LineMechanics:
         env.mechanics.clear() to remove the whole mechanical configuration.
         """
         updates = self._removal_updates()
-        if self._attachments and self.line.aperture.is_built:
+        if self._has_attachments and self.line.aperture.is_built:
             self.line.aperture.discard_model()
         for attachment, element, values in updates:
             for field, value in zip(_attachment_fields(attachment), values):
@@ -3286,6 +3377,11 @@ class LineMechanics:
     def _removal_updates(self):
         if self._runtime is not None:
             self._runtime.finish()
+        if self._sections:
+            self.manager._check_aliases()
+            for name in self._section_boundary_names():
+                if self.line.element_names.count(name) != 1:
+                    raise ValueError('Rigid-section generated boundary sequence changed')
         updates = []
         alignment_refs = set()
         for attachment in self._numeric_attachments():
@@ -3316,6 +3412,14 @@ class LineMechanics:
     def _clear_bindings(self):
         if self._applied_source_recorder is not None:
             self._applied_source_recorder.stop()
+        if self._sections:
+            names = self._section_boundary_names()
+            self.line.discard_tracker()
+            self.line.element_names = [name for name in self.line.element_names
+                                       if name not in names]
+            for name in names:
+                del self.line.env.elements[name]
+            self._sections.clear()
         self._attachments.clear()
         self._solenoid_axes.clear()
         self._pipes = None
@@ -3434,7 +3538,6 @@ class LineMechanics:
             poses = data.resample([s for _, s in ordered]).pose.to_nplike()
             for (at, _), matrix in zip(ordered, poses):
                 frames[at] = self._reference @ Frame(matrix)
-        self._capture_sequence()
         return frames
 
     def _candidates(self, elements, *, survey=None):
@@ -3458,10 +3561,10 @@ class LineMechanics:
                     'Mechanics reference geometry does not support custom slices'
                 )
         if (
-            not self._attachments
+            not self._has_attachments
             and not self._reference_is_explicit
             and any(
-                v is not self and (v._attachments or v._pipes is not None)
+                v is not self and (v._has_attachments or v._pipes is not None)
                 for v in self.manager._line_views.values()
             )
         ):
@@ -3476,6 +3579,9 @@ class LineMechanics:
         elements_by_id = self.manager._alias_counts(
             line.element_dict[name] for name in names if name in order
         )
+        charts = {name: section['body'] for section in self._sections.values()
+                  for name in section['members']}
+        generated = self._section_boundary_names()
         alignment_refs = set()
         for name in names:
             if counts.get(name, 0) != 1 or name in self._attachments:
@@ -3483,6 +3589,8 @@ class LineMechanics:
                     f'{name}: unknown, repeated or already attached occurrence'
                 )
             element = line.element_dict[name]
+            if name in generated:
+                raise ValueError('Generated rigid-section boundary maps cannot be attached')
             if self._pipes is not None and getattr(element, 'installed_pipe_name', None):
                 raise ValueError(
                     'Pipe-derived limits are frozen sections; generate fresh '
@@ -3517,7 +3625,7 @@ class LineMechanics:
                     )
         _check_alignment_consumers(line.env.ref_manager, alignment_refs)
         if survey is None:
-            survey = line.survey(include_element_frames=True, reverse=False)
+            survey = self._nominal_survey(include_element_frames=True, reverse=False)
         elif callable(survey):
             survey = survey()
         output = []
@@ -3547,6 +3655,9 @@ class LineMechanics:
                     object_id=id(element),
                 )
             )
+        for candidate in output:
+            if candidate['element'] in charts:
+                candidate['chart_body'] = charts[candidate['element']]
         return output
 
     def _install_candidates(self, candidates):
@@ -3560,8 +3671,10 @@ class LineMechanics:
     def _capture_sequence(self):
         # World frames derived from the survey are valid only for this sequence.
         if self._element_names is None:
-            self._element_names = tuple(self.line.element_names)
-            self._line_geometry = self._geometry_signature()
+            names = tuple(self.line.element_names)
+            geometry = self._geometry_signature()
+            self._element_names = names
+            self._line_geometry = geometry
 
     def _restore_sequence(self, names):
         # A saved ring may be loaded cycled; anything else fails the usual check.
@@ -3595,7 +3708,12 @@ class LineMechanics:
         if (new != old[shift:] + old[:shift]
                 or geometry != self._line_geometry[shift:] + self._line_geometry[:shift]):
             return False
-        survey = self.line.survey(include_element_frames=True, reverse=False)
+        for section in self._sections.values():
+            boundaries = section['boundary_names']
+            indices = [new.index(name) for name in boundaries]
+            if indices != sorted(indices):
+                return False
+        survey = self._nominal_survey(include_element_frames=True, reverse=False)
         if not _survey_is_closed(survey):
             return False
         self._reference = self._reference @ survey.get_frame(first, which='ref_start').inverse()
@@ -3608,11 +3726,15 @@ class LineMechanics:
     def _geometry_signature(self):
         elements = self.line.element_dict
         geometry = []
+        generated = self._section_boundary_names()
         for name in self.line.element_names:
             element = elements[name]
             if isinstance(element, Replica):
                 raise ValueError('Line reference geometry changed: replica introduced')
-            signature = _reference_geometry(element)
+            if name in generated:
+                signature = ('mechanics_boundary', type(element), getattr(element, 'seq', None))
+            else:
+                signature = _reference_geometry(element)
             if isinstance(element, _SliceBase):
                 signature += (_slice_reference_geometry(element, elements),)
             geometry.append((id(element), signature))
@@ -3636,10 +3758,12 @@ class LineMechanics:
         # rather than mistaking the prepared kernel's own writes for user edits.
         if self._runtime is not None:
             self._runtime.finish()
+        if self._sections and not self.line.aperture.empty:
+            raise ValueError('Rigid sections with installed pipe geometry require a separate frozen chart model')
         if self._pipes is not None:
             self._pipes.validate(complete=not allow_built_aperture)
         if (
-            self._attachments
+            self._has_attachments
             and self.line.aperture.is_built
             and not allow_built_aperture
             and self._pipes is None
@@ -3654,7 +3778,7 @@ class LineMechanics:
         ):
             raise ValueError(
                 'Line sequence changed after mechanics used its survey; '
-                'only a cycle of a closed ring is followed'
+                'only a cycle of a closed ring outside rigid sections is followed'
             )
         if (
             self._line_geometry is not None
@@ -3696,11 +3820,30 @@ class LineMechanics:
             a = self._attachments[name]
             element = self.line.element_dict[name]
             body = self.manager[a['body']]
-            values = lower(a, body._nominal, poses._deformations[body.name])
+            deformation = poses._deformations[body.name]
+            if 'chart_body' in a:
+                from .local_deformations import relative_deformation
+
+                chart = self.manager[a['chart_body']]
+                if chart is body:
+                    deformation = (np.zeros(3), np.zeros((3, 3)))
+                else:
+                    deformation = relative_deformation(
+                        deformation, body._nominal,
+                        poses._deformations[chart.name], chart._nominal)
+            values = lower(a, body._nominal, deformation)
             updates.append((a, element, values))
             if name in self._solenoid_axes:
                 axis = self._solenoid_axes[name]
                 updates.append((axis, element, self._axis_values(axis, poses)))
+        if names is None and self._sections:
+            from .sections import boundary_values
+
+            for section in self._sections.values():
+                body = self.manager[section['body']]
+                for a, values in zip(section['numeric'], boundary_values(
+                        body, section, poses._deformations[body.name])):
+                    updates.append((a, self.line.element_dict[a['element']], values))
         return updates
 
     @staticmethod
@@ -3718,7 +3861,7 @@ class LineMechanics:
             time_s=time_s,
             time_series=time_series,
             disabled_sources=disabled_sources,
-            bodies=tuple(dict.fromkeys(a['body'] for a in self._attachments.values())),
+            bodies=tuple(dict.fromkeys(a['body'] for a in self._physical_attachments().values())),
         )
         return self._element_poses_from_bodies(poses)
 
@@ -3727,7 +3870,7 @@ class LineMechanics:
             name: poses[a['body']]
             @ self.manager[a['body']].nominal_frame.inverse()
             @ Frame(a['base_element'])
-            for name, a in self._attachments.items()
+            for name, a in self._physical_attachments().items()
         }
 
     def read_bpm(
@@ -3815,7 +3958,8 @@ class LineMechanics:
         """
         self._check()
         survey = self.line.survey(include_element_frames=True)
-        names = list(self._attachments)
+        physical = self._physical_attachments()
+        names = list(physical)
         poses = np.array([
             (self._reference @ survey.get_frame(name, which='elem_start')).matrix
             for name in names
@@ -3826,13 +3970,13 @@ class LineMechanics:
             times += survey['s', names] / self._last_applied_passage_speed
         data = dict(
             name=np.array(names, dtype=str),
-            body=np.array([self._attachments[name]['body'] for name in names], dtype=str),
+            body=np.array([physical[name]['body'] for name in names], dtype=str),
             X=poses[:, 0, 3], Y=poses[:, 1, 3], Z=poses[:, 2, 3], pose=poses,
             pose_time_s=times,
         )
         return Table(dict(data, last_applied_time_s=self.last_applied_time_s,
                           disabled_sources=self._last_applied_source_mask),
-                     col_names=list(data))
+                     col_names=list(data), sep_count='::::')
 
     def get_alignment_table(self):
         """Original element-local versus current effective alignment fields.
