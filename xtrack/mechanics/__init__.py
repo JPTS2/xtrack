@@ -9,6 +9,7 @@ from .sources import (
     Spectrum,
     PSD,
     CrossSpectralDensity,
+    ATLGroundMotion,
 
     Harmonic,
     LiveValue,

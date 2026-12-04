@@ -19,7 +19,7 @@ from ..composer.positions import CompensatedFloat
 
 from .local_deformations import attachment_reference, rotation_increment, static_local
 from .motion import RigidMotion, sample_at
-from .sources import prepare_spectral_receivers, requires_time_series
+from .sources import ATLGroundMotion, prepare_spectral_receivers, requires_time_series
 from .context_arrays import to_context, upload_into
 from .kernels import compile_kernels
 
@@ -201,6 +201,8 @@ class PreparedMechanics:
             self.sources.append(_ConsumedSource(
                 name, binding, indices, selected, self.manager._receivers(binding),
             ))
+        self._atl_sources = tuple(item.binding.source for item in self.sources
+                                  if type(item.binding.source) is ATLGroundMotion)
         self._dispatch_key = None
         self._dispatch_record = object()
         self._dispatch_values = None
@@ -445,6 +447,8 @@ class PreparedMechanics:
         self._check_state()
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
             raise ValueError('time_s must be a finite scalar in seconds')
+        for source in self._atl_sources:
+            source._check_time(time_s, time_s_error)
         self._prepare_dispatch(time_series)
         if self._bounded_native:
             time_series._check_time(time_s)
