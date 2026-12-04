@@ -605,8 +605,8 @@ class PlaneWave(_PropagatedMotion):
         elif amplitude is not None or frequency_hz is not None or phase_rad != 0.:
             raise ValueError('Specify source or harmonic parameters, not both')
         speed = checked_scalar(speed_m_s, 'speed_m_s')
-        if isinstance(waveform, LiveValue):
-            raise ValueError('LiveValue is a body-local input, not a spatial waveform')
+        if isinstance(waveform, (LiveValue, CrossSpectralDensity)):
+            raise ValueError(f'{type(waveform).__name__} is a body-local input, not a spatial waveform')
         if (speed <= 0 or getattr(waveform, 'frame', None) != 'body_local'
                 or getattr(waveform, 'unit', 'm') != 'm'):
             raise ValueError('Use a scalar displacement waveform and positive propagation speed')
@@ -684,8 +684,8 @@ class PointSource(_PropagatedMotion):
         self.__post_init__()
 
     def __post_init__(self):
-        if isinstance(self.waveform, LiveValue):
-            raise ValueError('LiveValue is a body-local input, not a spatial waveform')
+        if isinstance(self.waveform, (LiveValue, CrossSpectralDensity)):
+            raise ValueError(f'{type(self.waveform).__name__} is a body-local input, not a spatial waveform')
         for name in ('decay_length_m', 'speed_m_s'):
             object.__setattr__(self, name, checked_scalar(getattr(self, name), name))
         if any(
@@ -999,6 +999,135 @@ class _JointCSDReceivers:
 
 
 @dataclass(frozen=True)
+class CrossSpectralDensity:
+    """Continuous joint scalar displacement spectrum of ordered body receivers.
+
+    frequency_hz [Hz], density [m²/Hz or rad²/Hz] of shape (frequencies,
+    bodies), and complex coherency of shape (frequencies, bodies, bodies)
+    define S = D C D, where D = diag(sqrt(density)). A one-dimensional
+    density is shared by all bodies; a one-dimensional coherency specifies
+    C[0, 1] for two bodies. C must be Hermitian positive semidefinite with
+    unit diagonal (floating-point roundoff is canonicalized before the
+    eigenvalue check, not a projection of invalid matrices). The receiver
+    basis is the order of the binding targets,
+    independent of their positions. Specify one local component per binding.
+
+    Density interpolation follows PSD; coherency is interpolated linearly
+    in complex space. Rotating phase can reduce its magnitude between knots,
+    so use sufficiently dense knots. Measured magnitude-squared coherence K
+    corresponds to coherency sqrt(K)*exp(i*phase), with phase supplied or
+    explicitly assumed. C[i,j] uses c_i*conj(c_j) under exp(+i omega t);
+    positive phase means i leads j. Power is zero outside the band.
+
+    Random continuous modes approximate the target spectrum in expectation.
+    This is body motion, not a spatial floor field or structural response.
+    """
+
+    frequency_hz: tuple
+    density: object
+    coherency: object
+    seed: int
+    interpolation: str = 'linear'
+    unit: str = 'm'
+    n_modes: int = 2048
+    frame = 'body_local'
+
+    def __post_init__(self):
+        coherency = np.asarray(self.coherency, dtype=complex)
+        if coherency.ndim == 1:
+            pair = np.zeros((len(coherency), 2, 2), complex)
+            pair[:, 0, 0] = pair[:, 1, 1] = 1.
+            pair[:, 0, 1] = coherency
+            pair[:, 1, 0] = coherency.conj()
+            coherency = pair
+        tolerance = 8 * np.finfo(float).eps
+        if (coherency.ndim != 3 or coherency.shape[1] != coherency.shape[2]
+                or coherency.shape[1] == 0 or not np.all(np.isfinite(coherency))
+                or np.any(np.abs(np.diagonal(coherency, axis1=-2, axis2=-1)-1.) > tolerance)):
+            raise ValueError('Use finite coherency matrices with unit diagonal')
+        adjoint = np.swapaxes(coherency.conj(), -1, -2)
+        if np.any(np.abs(coherency-adjoint) > tolerance):
+            raise ValueError('Coherency must be Hermitian')
+        if np.any(np.abs(coherency) > 1.+tolerance):
+            raise ValueError('Coherency magnitude must not exceed one')
+
+        # Canonicalize only validated floating-point roundoff (e.g. outer
+        # products of unit complex phasors); do not project indefinite input.
+        coherency = .5*(coherency+adjoint)
+        ii = np.arange(coherency.shape[-1])
+        coherency[:, ii, ii] = 1.
+        coherency /= np.maximum(1., np.abs(coherency))
+        # Complex division can round a unit phasor just outside the disk.
+        # Move only these entries one ulp inward so canonicalization is stable.
+        coherency[np.abs(coherency) > 1.] *= np.nextafter(1., 0.)
+        eigenvalues = np.linalg.eigvalsh(coherency)
+        tolerance = (coherency.shape[-1] * np.finfo(float).eps
+                     * np.max(np.abs(eigenvalues), axis=-1, keepdims=True))
+        if np.any(eigenvalues < -tolerance):
+            raise ValueError('Coherency must be positive semidefinite')
+        if np.iscomplexobj(self.density):
+            raise ValueError('Auto-PSD density must be real')
+        density = np.asarray(self.density, dtype=float)
+        if density.ndim == 1:
+            density = np.broadcast_to(density[:, None], coherency.shape[:2])
+        if density.shape != coherency.shape[:2]:
+            raise ValueError('Density must match (frequencies, bodies)')
+        for col in density.T:
+            specification = PSD(self.frequency_hz, col, self.seed,
+                                interpolation=self.interpolation, unit=self.unit)
+        for name in ('frequency_hz', 'seed'):
+            object.__setattr__(self, name, getattr(specification, name))
+        density = np.frombuffer(density.tobytes(), dtype=float).reshape(density.shape)
+        coherency = np.frombuffer(coherency.tobytes(), dtype=complex).reshape(coherency.shape)
+        object.__setattr__(self, 'density', density)
+        object.__setattr__(self, 'coherency', coherency)
+
+        # Draw from a piecewise-linear proposal covering every nonzero marginal.
+        scales = density.max(axis=0)
+        proposal = np.sum(np.divide(density, scales, out=np.zeros_like(density),
+                                    where=scales > 0), axis=1)
+        rng = np.random.default_rng(self.seed)
+        frequencies, variance = _sample_mode_frequencies(
+            self.frequency_hz, proposal, 'linear', self.n_modes, rng,
+        )
+        knots = np.asarray(self.frequency_hz)
+        weight = np.interp(frequencies, knots, proposal)
+        marginal = np.column_stack([
+            _interpolate_density(frequencies, knots, col, self.interpolation)
+            for col in density.T
+        ])
+        flat = coherency.reshape(len(knots), -1)
+        correlation = np.column_stack([
+            np.interp(frequencies, knots, col) for col in flat.T
+        ]).reshape(len(frequencies), self.n_receivers, self.n_receivers)
+        noise = rng.standard_normal(marginal.shape) + 1j*rng.standard_normal(marginal.shape)
+        coefficients = np.einsum('fij,fj->fi', _csd_factor(correlation), noise)
+        coefficients *= np.sqrt(marginal * (variance/(self.n_modes*weight))[:, None])
+        for name, value in (('_frequencies', frequencies), ('_coefficients', coefficients)):
+            value.flags.writeable = False
+            object.__setattr__(self, name, value)
+
+    @property
+    def n_receivers(self):
+        return self.coherency.shape[1]
+
+    def _check_receivers(self, count):
+        if count != self.n_receivers:
+            raise ValueError('CrossSpectralDensity receiver count must match binding targets')
+
+    def evaluate(self, time_s, positions_m):
+        self._check_receivers(len(positions_m))
+        phase = np.exp(2j*np.pi*np.asarray(time_s)[:, None]*self._frequencies)
+        return (phase @ self._coefficients).imag
+
+    def to_dict(self):
+        return dict(frequency_hz=self.frequency_hz, density=self.density.tolist(),
+                    coherency=self.coherency.real.tolist(),
+                    coherency_imag=self.coherency.imag.tolist(), seed=self.seed,
+                    interpolation=self.interpolation, unit=self.unit, n_modes=self.n_modes)
+
+
+@dataclass(frozen=True)
 class RayleighWaveField:
     """Isotropic continuous Rayleigh-wave displacement field in world XYZ.
 
@@ -1133,8 +1262,9 @@ class VectorGroundMotion:
 
     def __post_init__(self):
         components = tuple(self.components)
-        if any(isinstance(c, LiveValue) for c in components):
-            raise ValueError('LiveValue is a body-local input, not a spatial waveform')
+        for component in components:
+            if isinstance(component, (LiveValue, CrossSpectralDensity)):
+                raise ValueError(f'{type(component).__name__} is a body-local input, not a spatial waveform')
         if np.iscomplexobj(self.mixing):
             raise ValueError('World mixing matrix must be real')
         mixing = np.asarray(self.mixing, dtype=float)
@@ -1197,6 +1327,7 @@ SOURCE_CLASSES = {
         PointSource,
         VectorGroundMotion,
         RayleighWaveField,
+        CrossSpectralDensity,
     )
 }
 
@@ -1350,6 +1481,9 @@ def sinusoid_terms(source, positions_m):
     if type(source) is _ScalarModeField:
         phase = positions @ source._wavevectors.T + source._phases
         return source._frequencies, source._amplitude * np.exp(1j*phase.T)
+    if type(source) is CrossSpectralDensity:
+        source._check_receivers(len(positions))
+        return source._frequencies, source._coefficients
     if type(source) is RayleighWaveField:
         prepared = source._prepare_receivers(positions)
         return prepared.frequencies, prepared.coefficients
@@ -1410,7 +1544,7 @@ def prepare_source_replay(source, times, positions):
             return all(supported(child) for child in children)
         return type(node) in (
             Harmonic, Spectrum, TimeSeries, _ScalarModeField, PSD,
-            RigidMotion, ModalMotion, RayleighWaveField,
+            RigidMotion, ModalMotion, RayleighWaveField, CrossSpectralDensity,
         )
 
     def prepare(node, receivers):
@@ -1448,6 +1582,9 @@ def decode_source(stored):
     elif cls is PSD and 'density_imag' in parameters:
         parameters['density'] = (np.asarray(parameters['density'])
                                  + 1j*np.asarray(parameters.pop('density_imag')))
+    elif cls is CrossSpectralDensity and 'coherency_imag' in parameters:
+        parameters['coherency'] = (np.asarray(parameters['coherency'])
+                                   + 1j*np.asarray(parameters.pop('coherency_imag')))
     elif cls is VectorGroundMotion:
         parameters['components'] = tuple(
             decode_source(c) if c is not None else None

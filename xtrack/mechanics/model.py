@@ -1111,7 +1111,10 @@ class MechanicsManager:
                 raise ValueError(
                     'World-field shortcut drives roots. Resolve a relative response at the mounted port'
                 )
-        from .sources import validate_source_bindings
+        from .sources import CrossSpectralDensity, validate_source_bindings
+
+        if isinstance(source, CrossSpectralDensity):
+            source._check_receivers(len(targets))
 
         validate_source_bindings(source, (b for key, b in self.sources.items() if key != name))
         transverse_indices = tuple(
@@ -1214,16 +1217,21 @@ class MechanicsManager:
         (M, bodies, 6) with coordinate(t) = Im sum_m c_m exp(2 pi i f_m (t - delay)):
         the source's own lines through the same linear map as evaluation.
         """
-        from .sources import PlaneWave, PointSource, sinusoid_terms
+        from .sources import CrossSpectralDensity, PlaneWave, PointSource, sinusoid_terms
 
         source, targets = binding.source, [binding.targets[i] for i in selected]
         frame = getattr(source, 'frame', 'body_local')
         delays = np.zeros(len(targets))
         if frame != 'world':
-            terms = sinusoid_terms(source, [self._bodies[name]._nominal[:3, 3] for name in targets])
+            # Joint body spectra use the full binding basis, not spatial coordinates.
+            joint = type(source) is CrossSpectralDensity
+            receivers = binding.targets if joint else targets
+            terms = sinusoid_terms(source, [self._bodies[name]._nominal[:3, 3] for name in receivers])
             if terms is None:
                 return None
             frequencies, coefficients = terms
+            if joint:
+                coefficients = coefficients[:, selected]
             if frame != 'body_local_rigid':
                 scalar = coefficients
                 coefficients = np.zeros(scalar.shape + (6,), complex)
