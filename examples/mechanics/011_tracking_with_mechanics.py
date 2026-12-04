@@ -81,8 +81,8 @@ line = env.new_line(name = 'ring', components = components)
 line.set_particle_ref('positron', p0c = P0C_EV)
 line.build_tracker()
 
-length_m = line.get_length()
-period_s = length_m / (float(line.particle_ref.beta0[0]) * c)
+length_m       = line.get_length()
+period_s       = length_m / (float(line.particle_ref.beta0[0]) * c)
 damping_time_s = -period_s / (N_BPMS * np.log1p(-DAMPING_PER_ARC))
 
 ################################################################################
@@ -252,9 +252,9 @@ bpms_on  = [mechanical_table.rows[name].get_time_series(applied_history = histor
 bpms_off = [mechanical_table.rows[name].get_time_series(applied_history = history_off)
             for name in bpm_names]
 
-times     = np.concatenate((first_times, quad_on.time_s, quad_off.time_s))
-magnet_y  = np.concatenate((first_quad.dynamic_Y, quad_on.dynamic_Y, quad_off.dynamic_Y))
-mover_y   = np.concatenate((np.zeros(BLOCK_TURNS),
+times    = np.concatenate((first_times, quad_on.time_s, quad_off.time_s))
+magnet_y = np.concatenate((first_quad.dynamic_Y, quad_on.dynamic_Y, quad_off.dynamic_Y))
+mover_y  = np.concatenate((np.zeros(BLOCK_TURNS),
                             history_on.values['mover'][:, 0, 1],
                             history_off.values['mover'][:, 0, 1]))
 pickup_y  = np.column_stack([
@@ -297,9 +297,9 @@ residual_nm = np.max(np.abs(bpm_y[valid] - expected[valid])) * 1e9
 
 print('\nVibration-only peak amplitude and final mover-only position [µm]')
 centroid_summary = xt.Table(data = {
-    'name':             np.array(bpm_names),
-    'Vibration: beam':  np.nanmax(np.abs(fixed_y[:BLOCK_TURNS]), axis = 0) * 1e6,
-    'Vibration: BPM':   np.nanmax(np.abs(bpm_y[:BLOCK_TURNS]), axis = 0) * 1e6,
+    'name':            np.array(bpm_names),
+    'Vibration: beam': np.nanmax(np.abs(fixed_y[:BLOCK_TURNS]), axis = 0) * 1e6,
+    'Vibration: BPM':  np.nanmax(np.abs(bpm_y[:BLOCK_TURNS]), axis = 0) * 1e6,
     'Final beam':      fixed_y[-1] * 1e6,
     'Final BPM':       bpm_y[-1] * 1e6,
 })

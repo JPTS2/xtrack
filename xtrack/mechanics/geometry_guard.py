@@ -55,7 +55,6 @@ class GeometryGuard:
         elements = view.line.element_dict
         self.objects = {name: elements[name] for name in self.names}
         self.attachments = tuple(view._numeric_attachments())
-        self.has_solenoid_axes = bool(view._solenoid_axes)
         from .model import (
             _attachment_fields, _reference_geometry, _resolved_slice_parent,
             _storage_identity,
@@ -256,11 +255,8 @@ class GeometryGuard:
                 'Line reference geometry changed after attachment; rebuild survey bindings'
             )
         alignment_rows = [a['last_written'] for a in self.attachments]
-        expected_alignment = (
-            np.concatenate(alignment_rows) if self.has_solenoid_axes
-            else np.array(alignment_rows, dtype=np.float64)
-        )
-        self.expected[self.n_geometry :] = expected_alignment.ravel().view(np.uint64)
+        expected_alignment = np.concatenate(alignment_rows) if alignment_rows else np.empty(0)
+        self.expected[self.n_geometry :] = expected_alignment.view(np.uint64)
         if not np.array_equal(
             current[self.n_geometry :], self.expected[self.n_geometry :]
         ):

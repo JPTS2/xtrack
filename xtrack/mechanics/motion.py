@@ -599,4 +599,3 @@ class WorldPlan:
         return np.stack([operator.residual(values[:, index], coordinates[:, i])
                          for i, (operator, index) in enumerate(
                              zip(self.operators, self.indices))], axis=1)
-

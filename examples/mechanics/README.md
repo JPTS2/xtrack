@@ -20,7 +20,7 @@ and leaves the Xsuite objects available for inspection after `%run`.
 | [006_support_geometry.py](006_support_geometry.py) | Compare the rigid response of stands, pillars and tables to a ground field using their contact geometry |
 | [007_mechanical_responses.py](007_mechanical_responses.py) | Apply loaded transfer functions to an effective floor input, and bind differential magnet and pickup motion |
 | [008_cantilever_motion.py](008_cantilever_motion.py) | Prescribe bending and torsion of a cantilever carrying two rigid magnets |
-| [009_field_assemblies.py](009_field_assemblies.py) | Field assemblies (provisional lesson: common chart and parallel solenoid axis; general rigid sections pending) |
+| [009_field_assemblies.py](009_field_assemblies.py) | Move a complete SplineBoris wiggler with a rigid tracking section and an independent VariableSolenoid axis through x0/y0 |
 | [010_moving_apertures.py](010_moving_apertures.py) | Compare fixed, girder-owned and magnet-owned installed chambers at a frozen time |
 | [011_tracking_with_mechanics.py](011_tracking_with_mechanics.py) | Track with vibration, measure fixed and moving centroids, operate a live mover, remove vibration and replay the applied motion on one physical clock |
 | [012_demo_ring.py](012_demo_ring.py) | Assemble the shared demonstration ring with repeated girders, final-focus cantilevers, installation errors, correlated ground motion and turn-by-turn BPM tracking |
@@ -55,9 +55,10 @@ only the diagrams. First use may compile kernels in a source installation.
   centre lies on the reference path, including on curved elements. On a
   closed ring, the attached span wraps across the origin if necessary;
   ambiguous spans require an explicit `at`. Once a line has placed or
-  attached anything, `line.cycle()` of a closed ring keeps every world frame
-  and moves only the turn boundary; any other sequence or geometry change
-  requires reconstruction. As for
+  attached anything, cycling a closed ring can preserve world frames while
+  moving the turn boundary. Rigid sections with repeated occurrences are
+  not yet qualified for cycling; avoid this combination. Other sequence or
+  geometry changes require reconstruction. As for
   aperture pipes, `at` never attaches anything. Only an explicit `elements`
   list or `line.mechanics.attach()` / `attach_bodies()` binds tracking maps.
   World and parent placements can be constructed in bulk before a line even
@@ -154,14 +155,33 @@ only the diagrams. First use may compile kernels in a source installation.
 
 The numeric alignment backend supports independent, unsliced alignment-capable
 occurrences and rejects conflicting alignment expressions, aliases and stale
-reference geometry. The proposed `rigid_section` attachment for a contiguous
-tracking chart is not yet implemented. It is distinct from the supported
-parallel transverse `VariableSolenoid` axis demonstrated provisionally in 009. Lesson 009 must be extended to general rigid sections before the mechanics PR. Independently moving
-contributions already summed in a field map cannot be inferred from that map.
+reference geometry. Use `rigid_section=(first, last)` for a complete contiguous
+tracking interval, with inclusive occurrence names (lesson 009). This inserts
+native Translation and Rotation elements at its endpoints. They remain visible
+in the line table: disabling vibrations retains installation and controls,
+`mech.restore()` makes the maps identity, and `mech.clear()` removes them.
+Changing topology requires rebuilding the tracker, but pose updates do not.
+
+Section interfaces must be field-free (consistent with the native ray maps);
+a VariableSolenoid profile cannot be cut at a nonzero end field. The user is
+responsible for this condition for general field maps. A section may span the
+turn boundary of a closed ring if it can return to the external chart there.
+Sections cannot overlap. Ordinary alignment-capable elements within a section
+may be attached separately after the section is defined; their alignment is
+then relative to that chart. The existing `new_solenoid_axis` API provides the
+parallel transverse `VariableSolenoid` special case outside rigid sections.
+Independently moving contributions already summed in a field map cannot be
+inferred from that map.
+
+Use `line.survey(include_mechanics=True, include_element_frames=True)` to
+inspect the applied chart, including owner and nominal reference columns.
+The survey does not advance or evaluate the mechanics clock. Use
+`line.mechanics.get_table(time_s=...)` for read-only requested world poses.
 
 Installed pipe ownership supports frozen geometry and generated tracking cuts,
-not automatic moving-pipe loss checks. Explicit backtracking through frozen
-geometry and general section-aware loss refinement are not yet qualified.
+not automatic moving-pipe loss checks. Frozen rigid-section backtracking is
+tested for field-free section interfaces; general section-aware loss refinement
+and backtracking through arbitrary installed aperture geometry are not yet qualified.
 Packed bunch phases, long-duration streaming and actual GPU acceptance remain
 separate work. CPU and OpenMP numerical tests do not establish GPU throughput.
 

@@ -6,10 +6,12 @@
 ################################################################################
 # Required packages
 ################################################################################
+import xtrack as xt
+
+import numpy as np
+
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-import numpy as np
-import xtrack as xt
 
 ################################################################################
 # User parameters
@@ -36,15 +38,15 @@ DISPLAY_GAIN    = 40_000.               # Magnify offsets, not dimensions
 # The girder origins are at their centres; the magnet origins are at the
 # mechanical centres, not necessarily at the magnetic axes.
 # X, Y, Z in survey metres; phi, theta, psi in survey radians.
-SUPPLIED_SURVEY = dict(
-    name  = np.array(['g1', 'g2', 'm.q1', 'm.q2', 'm.q3', 'm.q4']),
-    X     = np.array([0., 0., 0., 0., 0., 0.]),
-    Y     = np.array([-.314998, -.315002, 2.3e-6, 1.6e-6, -1.5e-6, -2.2e-6]),
-    Z     = np.array([.75, 3.75, .25, 1.25, 3.25, 4.25]),
-    phi   = np.array([0., 0., 0., 0., 0., 0.]),
-    theta = np.array([0., 0., 0., 0., 0., 0.]),
-    psi   = np.array([0., 0., 10e-6, -15e-6, 20e-6, -5e-6]),
-)
+SUPPLIED_SURVEY = {
+    'name':  np.array(['g1', 'g2', 'm.q1', 'm.q2', 'm.q3', 'm.q4']),
+    'X':     np.array([0., 0., 0., 0., 0., 0.]),
+    'Y':     np.array([-.314998, -.315002, 2.3e-6, 1.6e-6, -1.5e-6, -2.2e-6]),
+    'Z':     np.array([.75, 3.75, .25, 1.25, 3.25, 4.25]),
+    'phi':   np.array([0., 0., 0., 0., 0., 0.]),
+    'theta': np.array([0., 0., 0., 0., 0., 0.]),
+    'psi':   np.array([0., 0., 10e-6, -15e-6, 20e-6, -5e-6]),
+}
 ########################################
 # Random installation tolerances
 ########################################
@@ -61,15 +63,15 @@ TRUNCATE_SIGMA   = 3.                   # Truncate the Gaussian at three sigma
 ########################################
 # Build the design line
 ########################################
-env = xt.Environment()
+env        = xt.Environment()
 quad_names = ['q1', 'q2', 'q3', 'q4']
 for index, name in enumerate(quad_names):
     env.new(name, xt.Quadrupole, length = QUAD_LENGTH_M, k1 = (-1)**index * .2)
 
 line = env.new_line(
-    name        = 'line',
-    refer       = 'start',
-    components  = [env.place(name, at = start)
+    name       = 'line',
+    refer      = 'start',
+    components = [env.place(name, at = start)
                    for name, start in zip(quad_names, QUAD_STARTS_M)],
 )
 line['q1'].shift_y = DESIGN_Y_M
@@ -85,7 +87,7 @@ line_mech = line.mechanics
 line_mech.adopt_reference()
 
 # Place each girder below its two magnets, leaving room for their mounts.
-girder_y = -(MAGNET_HEIGHT_M / 2 + MOUNT_HEIGHT_M + GIRDER_HEIGHT_M / 2)
+girder_y      = -(MAGNET_HEIGHT_M / 2 + MOUNT_HEIGHT_M + GIRDER_HEIGHT_M / 2)
 girder_groups = {'g1': ['q1', 'q2'], 'g2': ['q3', 'q4']}
 for name, members in girder_groups.items():
     centre_s = (design['s', members[0]] + design['s', members[-1]]

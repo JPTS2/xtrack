@@ -6,11 +6,13 @@
 ################################################################################
 # Required packages
 ################################################################################
+import xtrack as xt
+
+import numpy as np
+
 import matplotlib.pyplot as plt
 from matplotlib.colors import Normalize
 from matplotlib.patches import Rectangle
-import numpy as np
-import xtrack as xt
 
 ################################################################################
 # User parameters
@@ -19,26 +21,26 @@ import xtrack as xt
 ########################################
 # Support positions and record grid
 ########################################
-STATIONS_M          = np.arange(8) * 4.
-QUAD_LENGTH_M       = .4
-N_SAMPLES           = 8192
-SAMPLE_STEP_S       = 1 / 256
-INSPECT_TIME_S      = .125
-NEAR_SUPPORT_INDEX  = 2
+STATIONS_M         = np.arange(8) * 4.
+QUAD_LENGTH_M      = .4
+N_SAMPLES          = 8192
+SAMPLE_STEP_S      = 1 / 256
+INSPECT_TIME_S     = .125
+NEAR_SUPPORT_INDEX = 2
 
 ########################################
 # Prescribed motion and travelling wave
 ########################################
-AMPLITUDE_M         = 50e-9
-FREQUENCY_HZ        = 5.
-SECOND_FREQ_HZ      = 12.
-SECOND_AMPLITUDE_M  = 10e-9
-WAVE_SPEED_M_S      = 80.
-WAVE_SNAPSHOT_S     = .05
-WAVE_DIRECTION_XYZ  = (.6, 0., .8)
-FREEZE_STEP_S       = .037
-SAMPLED_TIME_S      = [0., .1, .2, .3, (N_SAMPLES - 1) * SAMPLE_STEP_S]
-SAMPLED_Y_M         = [0., 30e-9, -15e-9, 0., 0.]
+AMPLITUDE_M        = 50e-9
+FREQUENCY_HZ       = 5.
+SECOND_FREQ_HZ     = 12.
+SECOND_AMPLITUDE_M = 10e-9
+WAVE_SPEED_M_S     = 80.
+WAVE_SNAPSHOT_S    = .05
+WAVE_DIRECTION_XYZ = (.6, 0., .8)
+FREEZE_STEP_S      = .037
+SAMPLED_TIME_S     = [0., .1, .2, .3, (N_SAMPLES - 1) * SAMPLE_STEP_S]
+SAMPLED_Y_M        = [0., 30e-9, -15e-9, 0., 0.]
 
 ########################################
 # Ground spectrum and regional excess
@@ -59,13 +61,13 @@ JOINT_PSD_PEAK      = 1e-16
 ########################################
 # Local pump displacement source
 ########################################
-PUMP_AMPLITUDE_M    = 80e-9
-PUMP_FREQUENCY_HZ   = 12.
-PUMP_OFFSET_M       = .3
-PUMP_DECAY_M        = 6.
-SUPPORT_WIDTH_M     = 1.2
-SUPPORT_LENGTH_M    = .8
-CONTACT_WIDTH_M     = .2                # Floor contact of each support stand
+PUMP_AMPLITUDE_M  = 80e-9
+PUMP_FREQUENCY_HZ = 12.
+PUMP_OFFSET_M     = .3
+PUMP_DECAY_M      = 6.
+SUPPORT_WIDTH_M   = 1.2
+SUPPORT_LENGTH_M  = .8
+CONTACT_WIDTH_M   = .2                # Floor contact of each support stand
 
 ################################################################################
 # Setup
@@ -74,7 +76,7 @@ CONTACT_WIDTH_M     = .2                # Floor contact of each support stand
 ########################################
 # Build the design line
 ########################################
-env = xt.Environment()
+env        = xt.Environment()
 quad_names = [f'q{i+1}' for i in range(len(STATIONS_M))]
 for name in quad_names:
     env.new(name, xt.Quadrupole, length = QUAD_LENGTH_M, k1 = .1)
@@ -93,8 +95,8 @@ line_mech = line.mechanics
 girders   = line_mech.new_girders({f'g.{name}': [name] for name in quad_names})
 targets   = tuple(girders)
 # Each girder stands on one floor contact at its datum.
-mech.set_supports(targets, dict(x = [0.], y = [0.], s = [0.],
-                                contact_width = CONTACT_WIDTH_M))
+mech.set_supports(targets, {'x': [0.], 'y': [0.], 's': [0.],
+                                'contact_width': CONTACT_WIDTH_M})
 positions = np.array([girder.nominal_frame.XYZ for girder in girders.values()])
 near      = NEAR_SUPPORT_INDEX
 adjacent  = near + 1
@@ -167,7 +169,7 @@ region_response = xt.mechanics.BaseExcitedOscillator(
 )
 region_gain = np.abs(region_response.evaluate(PSD_F_HZ))
 excess_psd  = REGION_PSD_FACTOR * PSD_M2_HZ * region_gain**2
-regional = xt.mechanics.PSD(
+regional    = xt.mechanics.PSD(
     frequency_hz         = PSD_F_HZ,
     density              = excess_psd,
     seed                 = SEED + 1,
@@ -270,7 +272,7 @@ mech.apply(time_s = INSPECT_TIME_S, time_series = motion)
 # Compare the requested pose with the native survey of the installed fields.
 requested = line_mech.get_table(time_s = INSPECT_TIME_S, time_series = motion)
 applied   = line_mech.get_applied_table()
-readback = xt.Table(
+readback  = xt.Table(
     data = {
         'name':             applied.name,
         'body':             applied.body,
@@ -289,10 +291,10 @@ readback.rows[[quad_names[near], quad_names[adjacent], quad_names[-1]]].show(max
 ########################################
 # Compare the background, regional excess and pump
 ########################################
-values       = motion.values
-background_y = values['ground'][:, :, 1]
-ground_y     = background_y + values['regional_excess'][:, :, 1]
-pump_y       = values['pump'][:, :, 1]
+values         = motion.values
+background_y   = values['ground'][:, :, 1]
+ground_y       = background_y + values['regional_excess'][:, :, 1]
+pump_y         = values['pump'][:, :, 1]
 background_rms = np.std(background_y, axis = 0) * 1e9
 ground_rms     = np.std(ground_y, axis = 0) * 1e9
 
@@ -392,7 +394,7 @@ ax.set(
 ########################################
 # Compare the spatial correlation and RMS of the realized motion
 ########################################
-ax = axes[1, 0]
+ax           = axes[1, 0]
 distances    = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis = 2)
 correlations = np.corrcoef(background_y, rowvar = False)
 row, col     = np.triu_indices(len(targets), k = 1)
@@ -408,7 +410,7 @@ ax.set(
 )
 ax.legend(fontsize = 9)
 
-ax = axes[1, 1]
+ax       = axes[1, 1]
 centre_z = positions[near, 2]
 ax.axvspan(centre_z - REGION_WIDTH_M, centre_z + REGION_WIDTH_M,
            color = 'tab:orange', alpha = .12)
@@ -432,7 +434,7 @@ fig.tight_layout()
 ########################################
 fig, axes = plt.subplots(1, 2, figsize = (9.5, 4.),
                          gridspec_kw = {'width_ratios': [2.1, 1.]})
-xy = values['joint'][:, 0, :2] * 1e9
+xy   = values['joint'][:, 0, :2] * 1e9
 mask = times <= .5
 axes[0].plot(times[mask], xy[mask, 0], label = 'X')
 axes[0].plot(times[mask], xy[mask, 1], label = 'Y')
@@ -458,8 +460,8 @@ fig.tight_layout()
 ########################################
 # Evaluate the spatial field at two physical times
 ########################################
-z    = np.linspace(positions[0, 2] - 1., positions[-1, 2] + 1., 400)
-x    = np.linspace(-4., 4., 160)
+z = np.linspace(positions[0, 2] - 1., positions[-1, 2] + 1., 400)
+x = np.linspace(-4., 4., 160)
 Z, X = np.meshgrid(z, x)
 surface_positions = np.column_stack((X.ravel(), np.zeros(X.size), Z.ravel()))
 wave_times        = np.array([0., WAVE_SNAPSHOT_S])
@@ -485,8 +487,8 @@ cmap       = plt.get_cmap('RdBu_r')
 norm       = Normalize(vmin = -peak_nm, vmax = peak_nm)
 box_aspect = (x[-1] - x[0]) / (z[-1] - z[0])
 for index, time in enumerate(wave_times):
-    ax = fig.add_subplot(grid[index, 0])
-    wave_y = wave_field[index, :, 1].reshape(Z.shape) * 1e9
+    ax       = fig.add_subplot(grid[index, 0])
+    wave_y   = wave_field[index, :, 1].reshape(Z.shape) * 1e9
     contours = ax.pcolormesh(Z, X, wave_y, shading = 'auto', cmap = cmap, norm = norm)
     for (X_body, _, Z_body), height in zip(positions, support_y[index]):
         corner = (Z_body - SUPPORT_LENGTH_M / 2, X_body - SUPPORT_WIDTH_M / 2)
@@ -504,7 +506,7 @@ for index, time in enumerate(wave_times):
         arrow_start = np.array([positions[-3, 2], -3.])
         arrow_delta = WAVE_SPEED_M_S * WAVE_SNAPSHOT_S * np.array(plane_wave.direction)[[2, 0]]
         ax.annotate('', xy = arrow_start + arrow_delta, xytext = arrow_start,
-                    arrowprops = dict(arrowstyle = '->', color = 'white', lw = 2.5))
+                    arrowprops = {'arrowstyle': '->', 'color': 'white', 'lw': 2.5})
         ax.text(*arrow_start, 'Propagation', ha = 'right', va = 'top',
                 color = 'white', fontsize = 8, weight = 'bold')
         ax.set_xlabel('World Z [m]')
@@ -517,7 +519,7 @@ for index, time in enumerate(wave_times):
         ax.add_patch(Rectangle(
             (station - SUPPORT_LENGTH_M/2, height - 5.), SUPPORT_LENGTH_M, 10.,
             facecolor = cmap(norm(height)), edgecolor = '.15', lw = 1.2,
-            zorder = 3,
+            zorder    = 3,
         ))
     ax.set(ylabel = 'Y displacement [nm]', title = f'Elevation — t = {time:g} s',
            xlim = (z[0], z[-1]), ylim = (-1.3*peak_nm, 1.3*peak_nm))
@@ -536,12 +538,12 @@ fig.tight_layout()
 ########################################
 # Show the pump position, attenuation and propagation delay
 ########################################
-fig  = plt.figure(figsize = (10.5, 6.))
-grid = fig.add_gridspec(2, 2, height_ratios = [1.4, 1.], width_ratios = [1., .035])
-ax   = fig.add_subplot(grid[0, 0])
+fig           = plt.figure(figsize = (10.5, 6.))
+grid          = fig.add_gridspec(2, 2, height_ratios = [1.4, 1.], width_ratios = [1., .035])
+ax            = fig.add_subplot(grid[0, 0])
 pump_position = pump.nominal_frame.XYZ
 pump_distance = np.linalg.norm(positions - pump_position, axis = 1)
-distance_map = np.sqrt((Z - pump_position[2])**2 + (X - pump_position[0])**2
+distance_map  = np.sqrt((Z - pump_position[2])**2 + (X - pump_position[0])**2
                        + pump_position[1]**2)
 gain_map  = np.exp(-distance_map / PUMP_DECAY_M)
 delay_map = distance_map / WAVE_SPEED_M_S * 1e3
@@ -563,7 +565,7 @@ ax.annotate(
     'Pump',
     xy         = (pump_position[2], pump_position[0]),
     xytext     = (pump_position[2] - 1.6, pump_position[0] + 2.1),
-    arrowprops = dict(arrowstyle = '->', color = '.15'),
+    arrowprops = {'arrowstyle': '->', 'color': '.15'},
     ha         = 'center',
 )
 ax.set(
@@ -580,7 +582,7 @@ fig.colorbar(contours, cax = cax, label = 'Displacement gain [m/m]')
 ########################################
 # Compare the propagated waveform at two actual supports
 ########################################
-ax = fig.add_subplot(grid[1, 0])
+ax        = fig.add_subplot(grid[1, 0])
 pump_mask = times <= 2 / PUMP_FREQUENCY_HZ
 input_y   = pump_waveform.evaluate(time_s = times[pump_mask], positions_m = pump_position[None, :])
 ax.plot(times[pump_mask] * 1e3, input_y[:, 0] * 1e9, '--', color = '.5', label = 'At pump')

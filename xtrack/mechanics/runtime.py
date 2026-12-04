@@ -41,6 +41,8 @@ def _compile(context):
         for name in (
             'mechanics_body_update',
             'mechanics_lower',
+            'mechanics_lower_sections',
+            'mechanics_relative_bodies',
             'mechanics_lower_solenoid_axis',
             'mechanics_sources',
             'mechanics_source_phasors',
@@ -60,6 +62,13 @@ def _compile(context):
     lower += [arg(xo.Float64, n) for n in ('geometry', 'baseline')]
     lower += [arg(xo.Int64, 'offsets'), arg(xo.Float64, 'bodyout')]
     lower += [arg(xo.Int8, 'buffer'), arg(xo.Float64, 'values')]
+    section_lower = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'body_indices')]
+    section_lower += [arg(xo.Float64, name) for name in ('relations', 'bodyout')]
+    section_lower += [arg(xo.Int64, 'offsets'), arg(xo.Int8, 'buffer'),
+                      arg(xo.Float64, 'values')]
+    relative = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'pairs'),
+                arg(xo.Float64, 'relations'), arg(xo.Float64, 'bodyout'),
+                xo.Arg(xo.Int64, name='first_output')]
     axis_lower = [xo.Arg(xo.Int64, name='n'), arg(xo.Int64, 'body_indices')]
     axis_lower += [arg(xo.Float64, n) for n in ('projection', 'baseline')]
     axis_lower += [arg(xo.Int64, 'offsets')]
@@ -70,6 +79,8 @@ def _compile(context):
         kernels={
             'mechanics_body_update': xo.Kernel(args=body, n_threads='n'),
             'mechanics_lower': xo.Kernel(args=lower, n_threads='n'),
+            'mechanics_lower_sections': xo.Kernel(args=section_lower, n_threads='n'),
+            'mechanics_relative_bodies': xo.Kernel(args=relative, n_threads='n'),
             'mechanics_lower_solenoid_axis': xo.Kernel(args=axis_lower, n_threads='n'),
             'mechanics_publish_clock': xo.Kernel(
                 args=[
@@ -200,9 +211,23 @@ class PreparedMechanics:
             np.zeros((a, 7), dtype=np.int64),
         )
         body_indices = []
+        relative_indices = {}
+        relative_pairs, relative_relations = [], []
         for i, attachment in enumerate(self.attachments):
             body = self.manager[attachment['body']]
-            body_indices.append(self.indices[body.name])
+            index = self.indices[body.name]
+            if 'chart_body' in attachment:
+                chart = self.manager[attachment['chart_body']]
+                key = (body.name, chart.name)
+                if key not in relative_indices:
+                    relative_indices[key] = n + len(relative_pairs)
+                    relative_pairs.append((index, self.indices[chart.name]))
+                    relative_relations.extend((chart._nominal[:3, :3].T @
+                                               body._nominal[:3, :3]).ravel())
+                    relative_relations.extend(chart._nominal[:3, :3].T @
+                                              (body._nominal[:3, 3] - chart._nominal[:3, 3]))
+                index = relative_indices[key]
+            body_indices.append(index)
             t0, r0 = attachment_reference(attachment)
             reference = attachment['ref_start']
             axes = reference[:3, :3].T @ body._nominal[:3, :3]
@@ -229,10 +254,11 @@ class PreparedMechanics:
             array(relations.ravel()),
             array(static.ravel()),
         )
-        self.geometry, self.baseline = array(geometry.ravel()), array(baseline.ravel())
+        self.geometry = array(geometry.ravel() if a else np.zeros(1))
+        self.baseline = array(baseline.ravel() if a else np.zeros(1))
         self.offsets, self.body_indices = (
-            array(offsets.ravel()),
-            array(np.array(body_indices, dtype=np.int64)),
+            array(offsets.ravel() if a else np.zeros(1, dtype=np.int64)),
+            array(np.array(body_indices or [0], dtype=np.int64)),
         )
         self.input = np.zeros((n, 12))
         self.dynamic_local = array(self.input.ravel())
@@ -265,10 +291,36 @@ class PreparedMechanics:
         self._dispatch_values = None
         self._spectral_receivers = {}
         self._prepare_dispatch(None)
-        self.bodyout = self.context.zeros(n * 12, dtype=np.float64)
+        self.n_relative = len(relative_pairs)
+        self.bodyout = self.context.zeros((n + self.n_relative) * 12, dtype=np.float64)
+        if self.n_relative:
+            self.relative_pairs = array(np.array(relative_pairs, dtype=np.int64).ravel())
+            self.relative_relations = array(np.array(relative_relations))
         self.values = array(
             np.array([item['last_written'] for item in self.attachments]).ravel()
+            if self.attachments else np.zeros(1)
         )
+        self.sections = list(view._sections.values())
+        if self.sections:
+            indices, relations, offsets, values = [], [], [], []
+            for section in self.sections:
+                body = self.manager[section['body']]
+                indices.append(self.indices[body.name])
+                for frame in section['frames']:
+                    relations.extend((body._nominal[:3, :3].T @ frame[:3, :3]).ravel())
+                    relations.extend(body._nominal[:3, :3].T @
+                                     (frame[:3, 3] - body._nominal[:3, 3]))
+                for binding in section['numeric']:
+                    element = view.line.element_dict[binding['element']]
+                    if element._buffer is not self.buffer:
+                        raise ValueError('Prepared rigid sections require one tracker buffer')
+                    offsets.extend(element._xobject._get_offset(field)
+                                   for field in binding['fields'])
+                    values.extend(binding['last_written'])
+            self.section_indices = array(np.array(indices, dtype=np.int64))
+            self.section_relations = array(np.array(relations))
+            self.section_offsets = array(np.array(offsets, dtype=np.int64))
+            self.section_values = array(np.array(values))
         self.solenoid_axes = list(view._solenoid_axes.values())
         if self.solenoid_axes:
             self.axis_indices = array(np.array(
@@ -581,16 +633,35 @@ class PreparedMechanics:
             dynamic_local=self.dynamic_local,
             out=self.bodyout,
         )
-        self.context.kernels.mechanics_lower(
-            n=len(self.attachments),
-            body_indices=self.body_indices,
-            geometry=self.geometry,
-            baseline=self.baseline,
-            offsets=self.offsets,
-            bodyout=self.bodyout,
-            buffer=self.buffer.buffer,
-            values=self.values,
-        )
+        if self.n_relative:
+            self.context.kernels.mechanics_relative_bodies(
+                n=self.n_relative,
+                pairs=self.relative_pairs,
+                relations=self.relative_relations,
+                bodyout=self.bodyout,
+                first_output=len(self.names),
+            )
+        if self.attachments:
+            self.context.kernels.mechanics_lower(
+                n=len(self.attachments),
+                body_indices=self.body_indices,
+                geometry=self.geometry,
+                baseline=self.baseline,
+                offsets=self.offsets,
+                bodyout=self.bodyout,
+                buffer=self.buffer.buffer,
+                values=self.values,
+            )
+        if self.sections:
+            self.context.kernels.mechanics_lower_sections(
+                n=len(self.sections),
+                body_indices=self.section_indices,
+                relations=self.section_relations,
+                bodyout=self.bodyout,
+                offsets=self.section_offsets,
+                buffer=self.buffer.buffer,
+                values=self.section_values,
+            )
         if self.solenoid_axes:
             self.context.kernels.mechanics_lower_solenoid_axis(
                 n=len(self.solenoid_axes),
@@ -608,9 +679,16 @@ class PreparedMechanics:
     def finish(self):
         """Synchronize conflict-detection values once per call, in one read."""
         if self.applied:
-            values = self.context.nparray_from_context_array(self.values).reshape(-1, 7)
-            for attachment, value in zip(self.attachments, values):
-                attachment['last_written'] = value.copy()
+            if self.attachments:
+                values = self.context.nparray_from_context_array(self.values).reshape(-1, 7)
+                for attachment, value in zip(self.attachments, values):
+                    attachment['last_written'] = value.copy()
+            if self.sections:
+                vals = self.context.nparray_from_context_array(
+                    self.section_values).reshape(-1, 4, 3)
+                for section, rows in zip(self.sections, vals):
+                    for binding, value in zip(section['numeric'], rows):
+                        binding['last_written'] = value.copy()
             if self.solenoid_axes:
                 axis_values = self.context.nparray_from_context_array(self.axis_values).reshape(-1, 2)
                 for attachment, value in zip(self.solenoid_axes, axis_values):

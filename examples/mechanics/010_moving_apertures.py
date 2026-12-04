@@ -22,12 +22,12 @@ from matplotlib.ticker import FuncFormatter
 ########################################
 # Deliberate magnetic geometry and installed mechanical positions
 ########################################
-QUAD_LENGTH_M       = .5
-QUAD_K1_M2          = 1.2
-DELIBERATE_X_M      = .6e-3
-DELIBERATE_Y_M      = 50e-6
-GIRDER_INSTALL_Y_M  = .1e-3
-MAGNET_INSTALL_Y_M  = 20e-6
+QUAD_LENGTH_M      = .5
+QUAD_K1_M2         = 1.2
+DELIBERATE_X_M     = .6e-3
+DELIBERATE_Y_M     = 50e-6
+GIRDER_INSTALL_Y_M = .1e-3
+MAGNET_INSTALL_Y_M = 20e-6
 
 ########################################
 # Stated displacement inputs, enlarged to reveal aperture consequences
@@ -47,9 +47,9 @@ PIPE_X_M      = .2e-3
 ########################################
 # Frozen beam probe
 ########################################
-PROBE_X_M     = np.linspace(-7e-3, 7e-3, 71)
-PROBE_Y_M     = np.linspace(-2.5e-3, 2.5e-3, 61)
-P0C_EV        = 45.6e9
+PROBE_X_M = np.linspace(-7e-3, 7e-3, 71)
+PROBE_Y_M = np.linspace(-2.5e-3, 2.5e-3, 61)
+P0C_EV    = 45.6e9
 
 ########################################
 # Schematic magnet envelopes for the diagram only
@@ -111,7 +111,7 @@ for policy in labels:
         offset = (0., -.6, 0.),
     )
     half_spacing_m = (QUAD_LENGTH_M + .5) / 2
-    magnet = line_mech.new_body(
+    magnet         = line_mech.new_body(
         'magnet1',
         parent   = girder,
         kind     = 'magnet',
@@ -176,15 +176,15 @@ for policy in labels:
         aperture_at_s = [check_s_m],
     )
     pipe_table = frozen.pipe_table
-    aperture = frozen.aperture
+    aperture   = frozen.aperture
 
     ########################################
     # Inspect the same magnet poses and sampled aperture before q2
     ########################################
-    limit = frozen.limits[check_s_m]
+    limit        = frozen.limits[check_s_m]
     magnet_poses = frozen.element_poses
-    magnetic_y = np.array([magnet_poses[name].Y for name in ('q1', 'q2')])
-    magnetic_x = np.array([magnet_poses[name].X for name in ('q1', 'q2')])
+    magnetic_y   = np.array([magnet_poses[name].Y for name in ('q1', 'q2')])
+    magnetic_x   = np.array([magnet_poses[name].X for name in ('q1', 'q2')])
 
     ########################################
     # Track a frozen copy of the upstream transport and this sampled limit
@@ -204,15 +204,15 @@ for policy in labels:
     beam_xy = np.column_stack((particles.x, particles.y))[order]
 
     cases[policy] = {
-        'env':           env,
-        'line':          line,
-        'aperture':      aperture,
-        'ownership':     ownership,
-        'pipe_table':    pipe_table,
-        'magnetic_x':    magnetic_x,
-        'magnetic_y':    magnetic_y,
-        'alive':         alive,
-        'beam_xy':       beam_xy,
+        'env':        env,
+        'line':       line,
+        'aperture':   aperture,
+        'ownership':  ownership,
+        'pipe_table': pipe_table,
+        'magnetic_x': magnetic_x,
+        'magnetic_y': magnetic_y,
+        'alive':      alive,
+        'beam_xy':    beam_xy,
     }
 
 ################################################################################
@@ -245,16 +245,16 @@ print(f'Maximum change in incident probe coordinates [nm]: {max_difference * 1e9
 accepted_intervals = []
 for case in cases.values():
     accepted_y = probe_y[case['alive']] * 1e3
-    interval = (f'[{accepted_y.min():+.3f}, {accepted_y.max():+.3f}]'
+    interval   = (f'[{accepted_y.min():+.3f}, {accepted_y.max():+.3f}]'
                 if len(accepted_y) else 'No surviving probes')
     accepted_intervals.append(interval)
 
 summary = xt.Table(data = {
-    'name':                    np.array(list(cases)),
-    'Chamber Y [mm]':          np.array([case['pipe_table'].total_Y[0] for case in cases.values()]) * 1e3,
-    'q1 axis Y [mm]':          np.array([case['magnetic_y'][0] for case in cases.values()]) * 1e3,
-    'q2 axis Y [mm]':          np.array([case['magnetic_y'][1] for case in cases.values()]) * 1e3,
-    'Surviving probes':        np.array([np.count_nonzero(case['alive']) for case in cases.values()]),
+    'name':                     np.array(list(cases)),
+    'Chamber Y [mm]':           np.array([case['pipe_table'].total_Y[0] for case in cases.values()]) * 1e3,
+    'q1 axis Y [mm]':           np.array([case['magnetic_y'][0] for case in cases.values()]) * 1e3,
+    'q2 axis Y [mm]':           np.array([case['magnetic_y'][1] for case in cases.values()]) * 1e3,
+    'Surviving probes':         np.array([np.count_nonzero(case['alive']) for case in cases.values()]),
     'Accepted incident y [mm]': np.array(accepted_intervals),
 })
 summary.show(maxwidth = 'full', digits = 3, fixed = 'f')
@@ -269,7 +269,7 @@ print('Each check uses a frozen section, not continuous wall interception.')
 ########################################
 # Display the frozen installed pipes with the native 3D viewer
 ########################################
-chamber_y = np.array([case['pipe_table'].total_Y[0] for case in cases.values()])
+chamber_y       = np.array([case['pipe_table'].total_Y[0] for case in cases.values()])
 vertical_limits = (chamber_y.min() - 1.2 * PIPE_HALF_Y_M,
                    chamber_y.max() + 1.2 * PIPE_HALF_Y_M)
 

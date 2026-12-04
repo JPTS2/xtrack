@@ -61,7 +61,7 @@ half_x = FOOT_SPACING_M / 2
 # contact width. The fit does not solve for the forces on a bolted, sliding
 # or resting support.
 foot_y = -SUPPORT_HEIGHT_M
-stand = floor_line.mechanics.new_girder(
+stand  = floor_line.mechanics.new_girder(
     'stand',
     at       = 'support_centre@centre',
     supports = {
@@ -107,7 +107,7 @@ connections.cols['name body to x y s contact_width'].show(
 ########################################
 # Define the coherent vertical ground wave
 ########################################
-times = np.linspace(0., HISTORY_S, 401)
+times    = np.linspace(0., HISTORY_S, 401)
 harmonic = xt.mechanics.Harmonic(
     amplitude    = GROUND_PEAK_M,
     frequency_hz = GROUND_HZ,
@@ -144,14 +144,14 @@ index        = np.argmin(np.abs(times - RIGID_TIME_S))
 rigid_time   = times[index]
 floor_poses  = floor_mech.get_body_poses(time_s = rigid_time)
 pose_table   = xt.Table(data = {
-    'name':             np.array([body.name for body in floor_bodies]),
-    'Supports':         np.array([len(body.supports) for body in floor_bodies]),
-    'X [µm]':           np.array([floor_poses[body.name].X for body in floor_bodies]) * 1e6,
-    'Y [µm]':           np.array([floor_poses[body.name].Y - body.nominal_frame.Y
+    'name':     np.array([body.name for body in floor_bodies]),
+    'Supports': np.array([len(body.supports) for body in floor_bodies]),
+    'X [µm]':   np.array([floor_poses[body.name].X for body in floor_bodies]) * 1e6,
+    'Y [µm]':   np.array([floor_poses[body.name].Y - body.nominal_frame.Y
                                   for body in floor_bodies]) * 1e6,
-    'Pitch [µrad]':     np.array([floor_poses[body.name].phi for body in floor_bodies]) * 1e6,
-    'Roll [µrad]':      np.array([floor_poses[body.name].psi for body in floor_bodies]) * 1e6,
-    'Centre RMS [nm]':   residual[index] * 1e9,
+    'Pitch [µrad]':    np.array([floor_poses[body.name].phi for body in floor_bodies]) * 1e6,
+    'Roll [µrad]':     np.array([floor_poses[body.name].psi for body in floor_bodies]) * 1e6,
+    'Centre RMS [nm]': residual[index] * 1e9,
 })
 print(f'\nMotion of the body reference points at t = {rigid_time * 1e3:g} ms\n'
       '----------------------------------------')
@@ -168,7 +168,7 @@ floor_histories       = {}
 
 for body in floor_bodies:
     contacts = body.supports
-    field = xt.mechanics.sample_field(
+    field    = xt.mechanics.sample_field(
         wave,
         time_s      = times,
         positions_m = np.column_stack((contacts.X, contacts.Y, contacts.Z)),
@@ -210,7 +210,7 @@ for column, (body, label, colour) in enumerate(zip(floor_bodies, labels, colours
     feet_table = floor_contacts[body.name]
     feet       = contact_positions[body.name]
     ground_y   = contact_displacements[body.name]
-    ax = axes[0, column]
+    ax         = axes[0, column]
 
     # Nominal elevation. The front and back table legs overlap in this view.
     ax.add_patch(Rectangle((-1.25, -.07), 2.5, .07,
@@ -260,7 +260,7 @@ for body, label, colour, style in zip(floor_bodies, labels, colours, ('--', '-.'
     history = floor_histories[body.name]
     for ax, coordinate in zip(axes.flat, ('shift_y', 'shift_x', 'rot_s_rad')):
         ax.plot(times * 1e3, history[coordinate] * 1e6,
-                label = label, color = colour, ls = style,
+                label  = label, color = colour, ls = style,
                 zorder = 3 if body is pillars else 2)
 
 for ax in axes.flat[:3]:

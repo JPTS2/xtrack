@@ -6,9 +6,11 @@
 ################################################################################
 # Required packages
 ################################################################################
-import matplotlib.pyplot as plt
-import numpy as np
 import xtrack as xt
+
+import numpy as np
+
+import matplotlib.pyplot as plt
 
 ################################################################################
 # User parameters
@@ -27,9 +29,9 @@ TIME_ORIGIN_S     = 0.                   # Common physical time origin
 ########################################
 # Shared horizontal vibration
 ########################################
-AMPLITUDE_M       = 50e-9
-FREQUENCY_HZ      = 500.
-INSPECT_TIME_S    = .002
+AMPLITUDE_M    = 50e-9
+FREQUENCY_HZ   = 500.
+INSPECT_TIME_S = .002
 
 ################################################################################
 # Setup
@@ -80,11 +82,11 @@ frames      = {name: line.mechanics.get_element_poses()[f'q.{name}']
 
 geometry = xt.Table(
     data = {
-        'name':         np.array(list(lines)),
-        'element':      np.array([attachments[name].name[0] for name in lines]),
-        'body':         np.array([attachments[name].body[0] for name in lines]),
-        'Z start [m]':  np.array([frames[name].XYZ[2] for name in lines]),
-        'Z end [m]':    np.array([frames[name].copy().translate_s(QUAD_LENGTH_M).XYZ[2]
+        'name':        np.array(list(lines)),
+        'element':     np.array([attachments[name].name[0] for name in lines]),
+        'body':        np.array([attachments[name].body[0] for name in lines]),
+        'Z start [m]': np.array([frames[name].XYZ[2] for name in lines]),
+        'Z end [m]':   np.array([frames[name].copy().translate_s(QUAD_LENGTH_M).XYZ[2]
                                   for name in lines]),
         'Local x in X': np.array([frames[name].E_matrix[0, 0] for name in lines]),
     },
@@ -208,7 +210,7 @@ for name, ordinate, station, color in [
         '',
         xy         = (end, ordinate),
         xytext     = (start, ordinate),
-        arrowprops = dict(arrowstyle = '->', color = color, lw = 2),
+        arrowprops = {'arrowstyle': '->', 'color': color, 'lw': 2},
     )
     ax.text(QUAD_LENGTH_M / 2, ordinate + .035, f'{name.capitalize()} +s',
             ha = 'center', color = color)
@@ -217,7 +219,7 @@ for name, ordinate, station, color in [
         '',
         xy         = (station, sign*.065),
         xytext     = (station, -sign*.065),
-        arrowprops = dict(arrowstyle = '->', color = color, lw = 2),
+        arrowprops = {'arrowstyle': '->', 'color': color, 'lw': 2},
     )
     ax.text(station+.025, 0., 'local +x', va = 'center', color = color, fontsize = 9)
 ax.set(xlabel = 'World Z [m]', ylabel = 'World X [m]', title = 'Same surveyed assembly',

@@ -32,13 +32,13 @@ PILOT_Y_M    = 1e-6
 ########################################
 # Illustrative support geometry and installation tolerances
 ########################################
-AXIS_HEIGHT_M      = .6
-CONTACT_WIDTH_M    = .2
-SHORT_SPACING_M    = 1.2
-BEND_SPACING_M     = 3.6
-INSTALLATION_SEED  = 956
-SUPPORT_SIGMA_M    = (2e-7, 2e-7, 0.)
-MAGNET_SIGMA_M     = (5e-8, 5e-8, 0.)
+AXIS_HEIGHT_M     = .6
+CONTACT_WIDTH_M   = .2
+SHORT_SPACING_M   = 1.2
+BEND_SPACING_M    = 3.6
+INSTALLATION_SEED = 956
+SUPPORT_SIGMA_M   = (2e-7, 2e-7, 0.)
+MAGNET_SIGMA_M    = (5e-8, 5e-8, 0.)
 
 ########################################
 # Common correlated ground motion and final-focus deformation
@@ -304,7 +304,7 @@ shapes[0, :2] = np.array(mode_shapes[:2])
 shapes[1, 2:] = np.array(mode_shapes[2:])
 
 tip_motion = TIP_PEAK_M * np.sin(2 * np.pi * BENDING_HZ * times)
-flexure = xt.mechanics.ModalMotion(
+flexure    = xt.mechanics.ModalMotion(
     time_s       = times,
     amplitudes   = np.column_stack((tip_motion, -tip_motion)),
     mode_shapes  = shapes,
@@ -464,7 +464,7 @@ ax.scatter(ip.Z, ip.X, marker = '*', s = 120, color = 'tab:red', label = 'IP', z
 roots = root_poses.rows[cantilevers]
 ax.scatter(roots.nominal_Z, roots.nominal_X, s = 280, facecolors = 'none',
            edgecolors = 'tab:orange', linewidths = 1.5, zorder = 5,
-           label = 'Final-focus cantilevers')
+           label      = 'Final-focus cantilevers')
 ax.set(xlabel = 'Z [m]', ylabel = 'X [m]', title = 'Support families around the ring')
 ax.set_aspect('equal')
 ax.legend(loc = 'center', fontsize = 9, frameon = False)
@@ -496,7 +496,7 @@ for name, start, length in zip(final_quads, ff_starts, ff_lengths):
 ir_ax.axvline(0., color = 'tab:red', ls = '--', label = 'IP')
 ir_ax.set(xlabel = 'Distance from IP [m]', ylabel = 'Vertical position [m]',
           title = 'Final-focus supports (schematic envelopes)',
-          xlim = (min(clamp_s_by_side.values()) - ip_s - .5,
+          xlim  = (min(clamp_s_by_side.values()) - ip_s - .5,
                   max(clamp_s_by_side.values()) - ip_s + .5),
           ylim = (-1., .5))
 ir_ax.set_aspect('equal')

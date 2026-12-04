@@ -208,10 +208,28 @@ class SurveyTable(Table):
                 for ii, coordinate in enumerate('XYZ'):
                     new_cols[f'{coordinate}_{frame_name}'] = XYZ_frame[:, ii]
 
+        if 'mechanical_body' in self._data:
+            for key in ('mechanical_body', 'mechanical_section', 'mechanics_boundary'):
+                new_cols[key] = self._data[key].copy()
+                new_cols[key][:-1] = self._data[key][:-1][::-1]
+            positions = self.XYZ_nominal.copy()
+            orientations = self.E_nominal.copy()
+            positions[:-1] = self.XYZ_nominal[1:][::-1]
+            positions[-1] = self.XYZ_nominal[0]
+            orientations[:-1] = self.E_nominal[1:][::-1]
+            orientations[-1] = self.E_nominal[0]
+            positions[:, (0, 2)] *= -1
+            orientations[:, (0, 2), :] *= -1
+            orientations[:, :, (0, 2)] *= -1
+            new_cols['XYZ_nominal'] = positions
+            new_cols['E_nominal'] = orientations
+
         out = SurveyTable(
             data        = (new_cols | {'element0': self.element0}),
             col_names   = new_cols.keys())
 
+        if 'mechanics_time_s' in self._data:
+            out._data['mechanics_time_s'] = self._data['mechanics_time_s']
         return out
 
     def get_frame(self, at, *, which=None):
@@ -389,7 +407,7 @@ def survey_from_line(
         line,
         X0=0, Y0=0, Z0=0, theta0=0, phi0=0, psi0=0,
         element0=0, values_at_element_exit=False, reverse=False,
-        include_element_frames=False):
+        include_element_frames=False, _elements=None):
     """Compute the positions and orientations along a line.
 
     Parameters
@@ -443,8 +461,9 @@ def survey_from_line(
     if isinstance(element0, str):
         element0 = line.element_names.index(element0)
 
+    elements = line._elements if _elements is None else _elements
     V, E_matrix = get_survey(
-        elements        = line._elements,
+        elements        = elements,
         X0              = X0,
         Y0              = Y0,
         Z0              = Z0,
@@ -465,7 +484,7 @@ def survey_from_line(
         from .misalignment_survey import get_element_frame_columns
 
         out_columns.update(get_element_frame_columns(
-            elements=line._elements,
+            elements=elements,
             XYZ=V,
             E_matrix=E_matrix,
         ))

@@ -1959,14 +1959,6 @@ class Line:
         return self.env.mechanics.for_line(self)
 
     @property
-    def _mechanics_vibrations_enabled(self):
-        manager = self.env.__dict__.get('_mechanics')
-        if manager is None:
-            return False
-        view = manager._line_views.get(self)
-        return view is not None and view.vibrations_enabled
-
-    @property
     def _mechanics_updates_enabled(self):
         manager = self.env.__dict__.get('_mechanics')
         if manager is None:
@@ -3005,7 +2997,8 @@ class Line:
 
     @doc_group("Tracking and Analysis")
     def survey(self,X0=0,Y0=0,Z0=0,theta0=0, phi0=0, psi0=0,
-               element0=0, reverse=None, include_element_frames=False):
+               element0=0, reverse=None, include_element_frames=False,
+               include_mechanics=False):
 
         """
         Compute the geometrical layout, i.e. the coordinates of all beam line
@@ -3034,6 +3027,11 @@ class Line:
         include_element_frames : bool
             If True, include the aligned reference and physical element frames
             at both ends of every element. Default is False.
+        include_mechanics : bool, optional
+            Include mechanical body and section ownership and nominal reference
+            frames for the currently applied state. Does not evaluate or apply
+            motion. The ordinary survey always describes the tracking chart.
+            Default is False.
 
         Returns
         -------
@@ -3106,9 +3104,14 @@ class Line:
         if not self._has_valid_tracker():
             self.build_tracker()
 
-        return survey_from_line(self, X0=X0, Y0=Y0, Z0=Z0, theta0=theta0,
-                                   phi0=phi0, psi0=psi0, element0=element0,
-                                   include_element_frames=include_element_frames)
+        survey = survey_from_line(self, X0=X0, Y0=Y0, Z0=Z0, theta0=theta0,
+                                  phi0=phi0, psi0=psi0, element0=element0,
+                                  include_element_frames=include_element_frames)
+        if include_mechanics:
+            from .mechanics.sections import add_survey_columns
+
+            add_survey_columns(self, survey)
+        return survey
 
     @doc_group("Matching and Corrections")
     def correct_trajectory(self, run=True, n_iter='auto', start=None, end=None,

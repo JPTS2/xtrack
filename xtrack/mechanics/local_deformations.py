@@ -56,6 +56,15 @@ def inherit(deformation, parent_nominal, child_nominal):
     return (change.T @ (translation + increment @ lever), change.T @ increment @ change)
 
 
+def relative_deformation(deformation, nominal, chart_deformation, chart_nominal):
+    """Express a body's motion relative to a moving tracking chart."""
+    translation, increment = deformation
+    chart_translation, chart_increment = inherit(chart_deformation, chart_nominal, nominal)
+    dt = translation - chart_translation
+    de = increment - chart_increment
+    return dt + chart_increment.T @ dt, de + chart_increment.T @ de
+
+
 def static_local(values, installation):
     """Compose the deliberate body adjustment and installation placement."""
     return compose(

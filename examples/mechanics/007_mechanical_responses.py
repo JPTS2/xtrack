@@ -6,10 +6,12 @@
 ################################################################################
 # Required packages
 ################################################################################
+import xtrack as xt
+
+import numpy as np
+
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
-import numpy as np
-import xtrack as xt
 
 ################################################################################
 # User parameters
@@ -29,22 +31,22 @@ FLOOR_Y_M       = -.75
 ########################################
 # Floor displacement and record grid
 ########################################
-FLOOR_PEAK_M    = [50e-9, 20e-9, 10e-9]
-FLOOR_HZ        = [10., 35., 80.]
-N_SAMPLES       = 1000
-DURATION_S      = 2.                    # Integer cycles for periodic replay
-DT_S            = DURATION_S / N_SAMPLES
-INSPECT_TIME_S  = .12
+FLOOR_PEAK_M   = [50e-9, 20e-9, 10e-9]
+FLOOR_HZ       = [10., 35., 80.]
+N_SAMPLES      = 1000
+DURATION_S     = 2.                    # Integer cycles for periodic replay
+DT_S           = DURATION_S / N_SAMPLES
+INSPECT_TIME_S = .12
 
 ########################################
 # Illustrative conditional response parameters
 ########################################
-GIRDER_MASS_KG  = 500.
-MAGNET_MASS_KG  = 150.
-GIRDER_HZ       = 12.                   # Unloaded frequency used to set stiffness
-MAGNET_HZ       = 35.
-BPM_HZ          = 80.
-DAMPING         = .15
+GIRDER_MASS_KG = 500.
+MAGNET_MASS_KG = 150.
+GIRDER_HZ      = 12.                   # Unloaded frequency used to set stiffness
+MAGNET_HZ      = 35.
+BPM_HZ         = 80.
+DAMPING        = .15
 
 ################################################################################
 # Setup
@@ -127,14 +129,14 @@ base = floor.to_rigid_motion(
 omega_g = 2 * np.pi * GIRDER_HZ
 omega_m = 2 * np.pi * MAGNET_HZ
 
-parameters = dict(
-    girder_mass_kg       = GIRDER_MASS_KG,
-    magnet_mass_kg       = MAGNET_MASS_KG,
-    floor_stiffness_n_m  = GIRDER_MASS_KG * omega_g**2,
-    magnet_stiffness_n_m = MAGNET_MASS_KG * omega_m**2,
-    floor_damping_ns_m   = 2 * DAMPING * GIRDER_MASS_KG * omega_g,
-    magnet_damping_ns_m  = 2 * DAMPING * MAGNET_MASS_KG * omega_m,
-)
+parameters = {
+    'girder_mass_kg':       GIRDER_MASS_KG,
+    'magnet_mass_kg':       MAGNET_MASS_KG,
+    'floor_stiffness_n_m':  GIRDER_MASS_KG * omega_g**2,
+    'magnet_stiffness_n_m': MAGNET_MASS_KG * omega_m**2,
+    'floor_damping_ns_m':   2 * DAMPING * GIRDER_MASS_KG * omega_g,
+    'magnet_damping_ns_m':  2 * DAMPING * MAGNET_MASS_KG * omega_m,
+}
 floor_to_girder  = xt.mechanics.LoadedTwoMass(**parameters, stage = 'floor_to_girder')
 girder_to_magnet = xt.mechanics.LoadedTwoMass(**parameters, stage = 'girder_to_magnet')
 
@@ -228,7 +230,7 @@ response_table.show(maxwidth = 'full', digits = 3, fixed = 'f')
 ########################################
 # Read the applied element poses
 ########################################
-applied = line_mech.get_applied_table()
+applied  = line_mech.get_applied_table()
 readback = xt.Table(
     data = {
         'name':            applied.name,
@@ -253,8 +255,8 @@ ax.add_patch(Rectangle((-1.2, FLOOR_Y_M-.07), 2.4, .07,
 
 # The dashed arrow denotes the input to the response, not a specified footing.
 ax.annotate('', xy = (0., GIRDER_Y_M-GIRDER_HEIGHT_M/2),
-            xytext = (0., FLOOR_Y_M), arrowprops = dict(arrowstyle = '->',
-            linestyle = '--', color = '.3'))
+            xytext = (0., FLOOR_Y_M), arrowprops = {'arrowstyle': '->',
+            'linestyle': '--', 'color': '.3'})
 ax.text(.08, (FLOOR_Y_M + GIRDER_Y_M - GIRDER_HEIGHT_M/2)/2,
         'Effective response\n(support geometry unspecified)', va = 'center', fontsize = 9)
 ax.add_patch(Rectangle((-GIRDER_LENGTH_M/2, GIRDER_Y_M-GIRDER_HEIGHT_M/2),
@@ -280,7 +282,7 @@ ax.text(bpm_s+.065, .085, 'BPM', va = 'bottom', color = colours[3])
 ax.text(0., FLOOR_Y_M-.035, 'Floor input', va = 'center', ha = 'center', fontsize = 9)
 ax.set(xlabel = 'Local s [m]', ylabel = 'World Y [m]',
        title = 'Floor → girder → magnet → BPM',
-       xlim = (-1.5, 1.5), ylim = (-.9, .35), aspect = 'equal')
+       xlim  = (-1.5, 1.5), ylim = (-.9, .35), aspect = 'equal')
 fig.tight_layout()
 
 ################################################################################
