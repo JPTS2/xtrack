@@ -47,9 +47,11 @@ def test_uncached_spectral_receivers_use_bounded_blocks_without_changing_field(m
     monkeypatch.setattr(xt.mechanics.sources._ScalarModeField, '_prepare_receivers', capture)
     actual = source.evaluate(times, positions)
     np.testing.assert_array_equal(np.concatenate(prepared), positions)
-    np.testing.assert_allclose(actual, expected, atol=1e-22, rtol=2e-14)
+    # Block size can change the BLAS summation order over modes, not the field.
+    atol = 1e-13 * np.abs(expected).max()
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)
     # Continuous latent phase is tied to receiver position, not chunk size,
     # selection or ordering. A different slice of receivers gives the same field.
     indices = np.arange(2, 103, 3)[::-1]
     np.testing.assert_allclose(source.evaluate(times, positions[indices]),
-                               expected[:, indices], atol=1e-22, rtol=2e-14)
+                               expected[:, indices], atol=atol, rtol=0)

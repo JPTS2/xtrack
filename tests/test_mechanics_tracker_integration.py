@@ -2,6 +2,7 @@
 import numpy as np
 import pytest
 import xobjects as xo
+from xobjects.test_helpers import allow_kernel_compilation
 import xtrack as xt
 
 
@@ -49,6 +50,8 @@ def test_prepared_and_reference_share_both_monitor_buffers():
     dict(num_turns=2, freeze_longitudinal=True),
     dict(num_turns=2, backtrack=True),
 ])
+# freeze_longitudinal is not a prebuilt tracking configuration.
+@allow_kernel_compilation
 def test_unsupported_mechanics_schedules_fail_before_moving_particles(tracking_options):
     line = make_line()
     initial = line.build_particles(x=[1e-5, -2e-5], y=[2e-6, -1e-6], delta=1e-4)
