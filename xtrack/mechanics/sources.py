@@ -784,6 +784,53 @@ class _FourierReplay:
         return ((phase @ coefficients_flat).real * (2. / self.count)).reshape((len(times),) + shape)
 
 
+def _sample_mode_frequencies(frequency_hz, density, interpolation, n_modes, rng):
+    """Draw frequencies from a one-sided scalar PSD and return its variance."""
+    if not isinstance(n_modes, int) or isinstance(n_modes, bool) or n_modes < 16:
+        raise ValueError('Use at least 16 random modes')
+    f, s = np.array(frequency_hz), np.array(density)
+    area = 0.5 * (s[1:] + s[:-1]) * np.diff(f)
+    log_intervals = (f[:-1] > 0) & (s[:-1] > 0) & (s[1:] > 0)
+    if interpolation == 'linear':
+        log_intervals[:] = False
+    exponent = np.zeros_like(area)
+    if np.any(log_intervals):
+        k = log_intervals
+        log_ratio = np.log(f[1:][k] / f[:-1][k])
+        exponent[k] = 1. + np.log(s[1:][k] / s[:-1][k]) / log_ratio
+        p = exponent[k]
+        integral = log_ratio.copy()
+        nonzero = np.abs(p) > 1e-12
+        integral[nonzero] = np.expm1(p[nonzero] * log_ratio[nonzero]) / p[nonzero]
+        area[k] = s[:-1][k] * f[:-1][k] * integral
+    variance = area.sum()
+    if variance <= 0:
+        raise ValueError('Spectral ground motion needs positive integrated PSD')
+    cumulative = np.concatenate(([0.0], np.cumsum(area)))
+    draw = rng.random(n_modes) * variance
+    index = np.minimum(
+        np.searchsorted(cumulative, draw, side='right') - 1, len(area) - 1
+    )
+    slope = (s[index + 1] - s[index]) / (f[index + 1] - f[index])
+    local_area = draw - cumulative[index]
+    root = np.sqrt(np.maximum(0.0, s[index] ** 2 + 2 * slope * local_area))
+    denominator = s[index] + root
+    offset = np.divide(
+        2 * local_area, denominator, out=np.zeros_like(draw), where=denominator > 0
+    )
+    frequencies = f[index] + offset
+    log_draw = log_intervals[index]
+    if np.any(log_draw):
+        idx = index[log_draw]
+        p = exponent[idx]
+        normalized = local_area[log_draw] / (s[idx] * f[idx])
+        log_offset = normalized.copy()
+        nonzero = np.abs(p) > 1e-12
+        log_offset[nonzero] = np.log1p(p[nonzero] * normalized[nonzero]) / p[nonzero]
+        frequencies[log_draw] = f[idx] * np.exp(log_offset)
+    return frequencies, variance
+
+
 @dataclass(frozen=True)
 class _ScalarModeField:
     """Continuous stationary approximate field with bounded random modes.
@@ -813,57 +860,14 @@ class _ScalarModeField:
             self.frequency_hz, self.density, self.seed, self.correlation_length_m,
             interpolation=self.interpolation,
         )
-        if (
-            not isinstance(self.n_modes, int)
-            or isinstance(self.n_modes, bool)
-            or self.n_modes < 16
-        ):
-            raise ValueError('Use at least 16 random modes')
         object.__setattr__(self, 'frequency_hz', specification.frequency_hz)
         object.__setattr__(self, 'density', specification.density)
         object.__setattr__(self, 'seed', specification.seed)
         object.__setattr__(self, 'correlation_length_m', specification.correlation_length_m)
         rng = np.random.default_rng(self.seed)
-        f, s = np.array(self.frequency_hz), np.array(self.density)
-        area = 0.5 * (s[1:] + s[:-1]) * np.diff(f)
-        log_intervals = (f[:-1] > 0) & (s[:-1] > 0) & (s[1:] > 0)
-        if self.interpolation == 'linear':
-            log_intervals[:] = False
-        exponent = np.zeros_like(area)
-        if np.any(log_intervals):
-            k = log_intervals
-            log_ratio = np.log(f[1:][k] / f[:-1][k])
-            exponent[k] = 1. + np.log(s[1:][k] / s[:-1][k]) / log_ratio
-            p = exponent[k]
-            integral = log_ratio.copy()
-            nonzero = np.abs(p) > 1e-12
-            integral[nonzero] = np.expm1(p[nonzero] * log_ratio[nonzero]) / p[nonzero]
-            area[k] = s[:-1][k] * f[:-1][k] * integral
-        variance = area.sum()
-        if variance <= 0:
-            raise ValueError('Spectral ground motion needs positive integrated PSD')
-        cumulative = np.concatenate(([0.0], np.cumsum(area)))
-        draw = rng.random(self.n_modes) * variance
-        index = np.minimum(
-            np.searchsorted(cumulative, draw, side='right') - 1, len(area) - 1
+        frequencies, variance = _sample_mode_frequencies(
+            self.frequency_hz, self.density, self.interpolation, self.n_modes, rng,
         )
-        slope = (s[index + 1] - s[index]) / (f[index + 1] - f[index])
-        local_area = draw - cumulative[index]
-        root = np.sqrt(np.maximum(0.0, s[index] ** 2 + 2 * slope * local_area))
-        denominator = s[index] + root
-        offset = np.divide(
-            2 * local_area, denominator, out=np.zeros_like(draw), where=denominator > 0
-        )
-        frequencies = f[index] + offset
-        log_draw = log_intervals[index]
-        if np.any(log_draw):
-            idx = index[log_draw]
-            p = exponent[idx]
-            normalized = local_area[log_draw] / (s[idx] * f[idx])
-            log_offset = normalized.copy()
-            nonzero = np.abs(p) > 1e-12
-            log_offset[nonzero] = np.log1p(p[nonzero] * normalized[nonzero]) / p[nonzero]
-            frequencies[log_draw] = f[idx] * np.exp(log_offset)
         wavevectors = rng.standard_normal((self.n_modes, 3)) / (
             np.maximum(np.abs(rng.standard_normal(self.n_modes)), np.finfo(float).tiny)[
                 :, None
@@ -995,6 +999,125 @@ class _JointCSDReceivers:
 
 
 @dataclass(frozen=True)
+class RayleighWaveField:
+    """Isotropic continuous Rayleigh-wave displacement field in world XYZ.
+
+    frequency_hz [Hz] and density (one-sided vertical displacement PSD
+    [m²/Hz]) have the same interpolation and band conventions as PSD.
+    speed_m_s is phase velocity [m/s]; ellipticity is the signed radial
+    to vertical displacement amplitude ratio. Both may be scalars or
+    tables at frequency_hz, interpolated linearly. Zero ellipticity
+    gives vertical-only motion.
+
+    For propagation along horizontal unit vector d in world XZ, with
+    Y vertical, phase = 2*pi*f*(t - d.r/v) + phi. Vertical displacement
+    is a*sin(phase), radial displacement a*ellipticity*cos(phase).
+    Positive ellipticity is retrograde (horizontal velocity opposes
+    propagation at the top of the ellipse); negative is prograde.
+
+    In expectation the vertical coherency is J0(2*pi*f*r/v(f)) for
+    horizontal separation r [m]. The total horizontal PSD is
+    ellipticity(f)**2 times the vertical PSD, split evenly between X
+    and Z. No depth attenuation or structural response is inferred.
+    seed and n_modes specify one continuous realization independently
+    of receiver order, subsets and time chunks.
+    """
+
+    frequency_hz: tuple
+    density: tuple
+    seed: int
+    speed_m_s: float | tuple
+    ellipticity: float | tuple = 0.
+    interpolation: str = 'linear'
+    n_modes: int = 2048
+    frame = 'world'
+    unit = 'm'
+
+    def __post_init__(self):
+        if np.ndim(self.density) != 1:
+            raise ValueError('RayleighWaveField requires a scalar vertical PSD')
+        specification = PSD(
+            self.frequency_hz, self.density, self.seed, interpolation=self.interpolation,
+        )
+        for name in ('frequency_hz', 'density', 'seed'):
+            object.__setattr__(self, name, getattr(specification, name))
+        for name in ('speed_m_s', 'ellipticity'):
+            value = getattr(self, name)
+            if np.iscomplexobj(value):
+                raise ValueError(f'{name} must be real')
+            if np.ndim(value) == 0:
+                value = checked_scalar(value, name)
+            else:
+                value = np.asarray(value, dtype=float)
+                if value.shape != (len(self.frequency_hz),) or not np.all(np.isfinite(value)):
+                    raise ValueError(f'{name} must be a finite scalar or table at frequency_hz')
+                value = tuple(value)
+            if name == 'speed_m_s' and np.any(np.asarray(value) <= 0):
+                raise ValueError('speed_m_s must be positive')
+            object.__setattr__(self, name, value)
+
+        rng = np.random.default_rng(self.seed)
+        frequencies, variance = _sample_mode_frequencies(
+            self.frequency_hz, self.density, self.interpolation, self.n_modes, rng,
+        )
+        speed = self._at_frequencies(self.speed_m_s, frequencies)
+        ellipticity = self._at_frequencies(self.ellipticity, frequencies)
+        directions = self._sample_directions(rng, self.n_modes)
+        wavevectors = -(2*np.pi*frequencies/speed)[:, None] * directions
+        phases = rng.uniform(0., 2*np.pi, self.n_modes)
+        polarization = 1j*ellipticity[:, None]*directions
+        polarization[:, 1] = 1.
+        coefficients = (np.sqrt(2*variance/self.n_modes) * np.exp(1j*phases))[:, None]
+        coefficients = coefficients * polarization
+        for name, value in (
+            ('_frequencies', frequencies),
+            ('_wavevectors', wavevectors),
+            ('_coefficients', coefficients),
+        ):
+            value.flags.writeable = False
+            object.__setattr__(self, name, value)
+
+    def _at_frequencies(self, value, frequencies):
+        if np.ndim(value) == 0:
+            return np.full_like(frequencies, value)
+        return np.interp(frequencies, self.frequency_hz, value)
+
+    @staticmethod
+    def _sample_directions(rng, n_modes):
+        azimuth = rng.uniform(0., 2*np.pi, n_modes)
+        return np.column_stack((np.cos(azimuth), np.zeros(n_modes), np.sin(azimuth)))
+
+    def _prepare_receivers(self, positions_m):
+        spatial = np.exp(1j*(np.asarray(positions_m) @ self._wavevectors.T)).T
+        coefficients = spatial[:, :, None] * self._coefficients[:, None, :]
+        coefficients.flags.writeable = False
+        return _RayleighWaveReceivers(self._frequencies, coefficients)
+
+    def evaluate(self, time_s, positions_m):
+        positions = np.asarray(positions_m)
+        # Complex phase plus three complex coefficients per mode and receiver.
+        chunk = max(1, _SPECTRAL_RECEIVER_SCRATCH_BYTES // (64*self.n_modes))
+        values = np.empty((len(time_s), len(positions), 3))
+        for start in range(0, len(positions), chunk):
+            selected = positions[start:start+chunk]
+            values[:, start:start+chunk] = self._prepare_receivers(selected).evaluate(time_s, selected)
+        return values
+
+
+@dataclass(frozen=True)
+class _RayleighWaveReceivers:
+    frequencies: np.ndarray
+    coefficients: np.ndarray
+    frame = 'world'
+    unit = 'm'
+
+    def evaluate(self, time_s, positions_m):
+        phase = np.exp(2j*np.pi*np.asarray(time_s)[:, None]*self.frequencies)
+        values = phase @ self.coefficients.reshape(len(self.frequencies), -1)
+        return values.imag.reshape(len(time_s), len(positions_m), 3)
+
+
+@dataclass(frozen=True)
 class VectorGroundMotion:
     """Independent scalar XYZ latent fields, optionally mixed by a real matrix.
 
@@ -1073,6 +1196,7 @@ SOURCE_CLASSES = {
         PlaneWave,
         PointSource,
         VectorGroundMotion,
+        RayleighWaveField,
     )
 }
 
@@ -1226,6 +1350,9 @@ def sinusoid_terms(source, positions_m):
     if type(source) is _ScalarModeField:
         phase = positions @ source._wavevectors.T + source._phases
         return source._frequencies, source._amplitude * np.exp(1j*phase.T)
+    if type(source) is RayleighWaveField:
+        prepared = source._prepare_receivers(positions)
+        return prepared.frequencies, prepared.coefficients
     if type(source) is _JointCSDModeField:
         spatial = np.exp(1j*(positions @ source.wavevectors.T)).T
         # Re(z exp(i phase)) = Im(i z exp(i phase)).
@@ -1260,6 +1387,8 @@ def prepare_spectral_receivers(source, positions):
             if node.region_center_m is not None:
                 return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
             return prepared
+        if type(continuous) is RayleighWaveField:
+            return continuous._prepare_receivers(receivers)
         if isinstance(continuous, (_JointCSDModeField, _ScalarModeField)):
             prepared = continuous._prepare_receivers(receivers)
             if isinstance(node, PSD) and node.region_center_m is not None:
@@ -1281,7 +1410,7 @@ def prepare_source_replay(source, times, positions):
             return all(supported(child) for child in children)
         return type(node) in (
             Harmonic, Spectrum, TimeSeries, _ScalarModeField, PSD,
-            RigidMotion, ModalMotion,
+            RigidMotion, ModalMotion, RayleighWaveField,
         )
 
     def prepare(node, receivers):

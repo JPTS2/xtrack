@@ -14,6 +14,7 @@ from .sources import (
     PlaneWave,
     PointSource,
     VectorGroundMotion,
+    RayleighWaveField,
 )
 from .motion import RigidMotion, ModalMotion, FieldMotion, sample_field
 from .responses import (
