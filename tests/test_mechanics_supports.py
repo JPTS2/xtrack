@@ -381,7 +381,11 @@ def test_bound_ground_source_equals_the_inspected_support_motion():
     record = mech.compute_time_series(time_s=times, interpolation='previous')
     np.testing.assert_array_equal(record.values['ground'], expected.values)
     poses = mech.get_table(time_s=times[3])
-    assert poses['dynamic_Y', 'g1'] == expected.values[3, 0, 1]
+    # Direct pose sampling uses a different batch size from the time series,
+    # so waveform evaluation and the support fit can differ by roundoff.
+    atol = 8 * np.finfo(float).eps * ground.amplitude
+    np.testing.assert_allclose(poses['dynamic_Y', 'g1'], expected.values[3, 0, 1],
+                               rtol=0., atol=atol)
     assert expected.values[3, 1, 3] != 0.
 
 
