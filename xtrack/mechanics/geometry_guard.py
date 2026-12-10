@@ -194,7 +194,9 @@ class GeometryGuard:
             )
         if view._pipes is not None:
             view._pipes.validate()
-        if line.aperture.is_built and view._pipes is None:
+        if view._sections and not line.aperture.empty:
+            raise ValueError('Rigid sections with installed pipe geometry require a separate frozen chart model')
+        if view._has_attachments and line.aperture.is_built and view._pipes is None:
             raise ValueError(
                 'Discard/rebuild the aperture survey model when applying mechanics; pipe-body coupling is not implemented yet'
             )

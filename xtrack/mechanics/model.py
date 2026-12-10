@@ -1385,8 +1385,6 @@ class MechanicsManager:
         if disabled != self._disabled:
             # Selection is not a model change: records and support operators stay valid.
             self._disabled = disabled
-            for view in self._line_views.values():
-                view._runtime = None
 
     def _world_plan(self, targets):
         """Shared receivers and support operators of root bodies, cached per revision."""
@@ -2327,6 +2325,7 @@ class LineMechanics:
         self._time_origin_s = 0.0
         self._sampling = 'turn'
         self._runtime = None
+        self._geometry_guard = None
         self._backend = 'auto'
         self._prepared_empty_log = None
 
@@ -2672,14 +2671,16 @@ class LineMechanics:
             raise ValueError(
                 'Call compute_time_series first and supply time_series for PSD tracking'
             )
-        self.manager._check_aliases()
-        self._check()
+        if backend == 'reference' or sampling != 'turn':
+            self.manager._check_aliases()
+            self._check()
+        else:
+            self._check_prepared_geometry()
         self._time_series = time_series
         self._time_origin_s = 0.0 if time_origin_s is None else float(time_origin_s)
         self._sampling = sampling
         self._backend = backend
         self._tracking_source_mask = mask
-        self._runtime = None
         self._vibrations_enabled = disturbances
         self._controls_enabled = True
         self._source_mode_configured = True
@@ -2748,7 +2749,6 @@ class LineMechanics:
         ):
             self._time_series = None
         self._source_mode_configured = True
-        self._runtime = None
 
     def freeze_updates(self):
         """Stop automatic updates while retaining the currently applied element pose."""
@@ -2756,7 +2756,8 @@ class LineMechanics:
         self._vibrations_enabled = False
         self._controls_enabled = False
         self._source_mode_configured = True
-        self._runtime = None
+        # A subsequent window can reuse the geometry and lowering buffers.
+        # Source selection is refreshed at the next tracking entry.
 
     def _prepare_for_tracking(self, *, log=None):
         """Validate once at call entry; geometry freezes until the call ends."""
@@ -2795,16 +2796,15 @@ class LineMechanics:
         if use_compiled:
             from .runtime import PreparedMechanics
 
+            guard = self._check_prepared_geometry()
             if (
                 self._runtime is None
                 or self._runtime.revision != self.manager._revision
                 or self._runtime.buffer is not self.line.tracker._buffer
                 or tuple(self.line.element_names) != self._element_names
             ):
-                self.manager._check_aliases()
-                self._check()
                 try:
-                    self._runtime = PreparedMechanics(self)
+                    self._runtime = PreparedMechanics(self, guard=guard)
                 except NotImplementedError as error:
                     if self._backend == 'compiled':
                         raise
@@ -2814,7 +2814,7 @@ class LineMechanics:
                         warnings.warn(f'{error}; using reference mechanics updates')
                     self._runtime = None
             else:
-                self._runtime.guard.check()
+                self._runtime.refresh_sources()
                 self._runtime.refresh_static()
         else:
             self.manager._check_aliases()
@@ -3064,8 +3064,7 @@ class LineMechanics:
             raise ValueError('Freeze automatic updates before applying a matched state')
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
             raise ValueError('time_s must be a finite real scalar in seconds')
-        self.manager._check_aliases()
-        self._check()
+        self._check_prepared_geometry()
         if self._pipes is None and np.asarray(aperture_at_s).size:
             raise ValueError('Declare installed pipe ownership before requesting limits')
         if aperture_limits is not None:
@@ -3545,6 +3544,7 @@ class LineMechanics:
         self._last_control_values.clear()
         self._time_series = None
         self._runtime = None
+        self._geometry_guard = None
         self._reference = Frame()
         self._reference_is_explicit = False
         self._reference_inputs.clear()
@@ -3869,6 +3869,32 @@ class LineMechanics:
         self.manager._check_aliases()
         self._check()
         return self
+
+    def _check_prepared_geometry(self):
+        """Reuse the validation plan, not the result of a previous check."""
+        from .geometry_guard import GeometryGuard
+
+        if self._runtime is not None:
+            self._runtime.finish()
+        guard = self._geometry_guard
+        tracker_valid = self.line._has_valid_tracker()
+        if (guard is not None and tracker_valid
+                and guard.revision == self.manager._revision
+                and guard.buffer is self.line.tracker._buffer
+                and guard.names == tuple(self.line.element_names)):
+            guard.check()
+            return guard
+        self._geometry_guard = None
+        self.manager._check_aliases()
+        self._check()
+        if tracker_valid and self._element_names is not None:
+            try:
+                self._geometry_guard = GeometryGuard(self)
+            except NotImplementedError:
+                # Some custom geometry cannot be traced into scalar storage.
+                # Keep full validation for that line.
+                pass
+        return self._geometry_guard
 
     def _check(self, *, allow_built_aperture=False):
         # Explicit inspection inside a callback synchronizes one packed output,

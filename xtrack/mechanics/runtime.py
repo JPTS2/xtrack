@@ -58,7 +58,7 @@ def has_fixed_reference(tracker):
 class PreparedMechanics:
     """One current-pose buffer, never an implicit entire-run cache."""
 
-    def __init__(self, view):
+    def __init__(self, view, *, guard=None):
         from .model import _check_transverse_values
 
         self.view = view
@@ -67,7 +67,6 @@ class PreparedMechanics:
         self.buffer = view.line.tracker._buffer
         self.context = self.buffer.context
         self._clocks = WeakKeyDictionary()
-        self._source_modes = self._current_source_modes()
         self.fixed_reference = has_fixed_reference(view.line.tracker)
         compile_kernels(self.context)
         needed = self.manager._body_closure(view._consumed_bodies())
@@ -177,37 +176,7 @@ class PreparedMechanics:
         )
         self.input = np.zeros((n, 12))
         self.dynamic_local = array(self.input.ravel())
-        self.disabled_sources = view._disabled_tracking_sources()
-        self.sources = []
-        for name, binding in self.manager.sources.items():
-            if not view._source_enabled(binding):
-                continue
-            selected = np.array(
-                [
-                    index
-                    for index, target in enumerate(binding.targets)
-                    if target in self.indices
-                ],
-                dtype=np.int64,
-            )
-            if not len(selected):
-                continue
-            indices = np.array(
-                [self.indices[binding.targets[index]] for index in selected],
-                dtype=np.int64,
-            )
-            # Keep the original receiver set for every relevant binding.
-            # Custom stochastic realizations may depend on its length/order.
-            self.sources.append(_ConsumedSource(
-                name, binding, indices, selected, self.manager._receivers(binding),
-            ))
-        self._atl_sources = tuple(item.binding.source for item in self.sources
-                                  if type(item.binding.source) is ATLGroundMotion)
-        self._dispatch_key = None
-        self._dispatch_record = object()
-        self._dispatch_values = None
-        self._spectral_receivers = {}
-        self._prepare_dispatch(None)
+        self._configure_sources()
         self.n_relative = len(relative_pairs)
         self.bodyout = self.context.zeros((n + self.n_relative) * 12, dtype=np.float64)
         if self.n_relative:
@@ -260,7 +229,47 @@ class PreparedMechanics:
         self.applied = False
         from .geometry_guard import GeometryGuard
 
-        self.guard = GeometryGuard(view)
+        self.guard = GeometryGuard(view) if guard is None else guard
+
+    def _configure_sources(self):
+        """Refresh source selection independently of the geometry and lowering plan."""
+        source_modes = self._current_source_modes()
+        self.disabled_sources = self.view._disabled_tracking_sources()
+        self.sources = []
+        for name, binding in self.manager.sources.items():
+            if not self.view._source_enabled(binding):
+                continue
+            selected = np.array(
+                [
+                    index
+                    for index, target in enumerate(binding.targets)
+                    if target in self.indices
+                ],
+                dtype=np.int64,
+            )
+            if not len(selected):
+                continue
+            indices = np.array(
+                [self.indices[binding.targets[index]] for index in selected],
+                dtype=np.int64,
+            )
+            # Keep the original receiver set for every relevant binding.
+            # Custom stochastic realizations may depend on its length/order.
+            self.sources.append(_ConsumedSource(
+                name, binding, indices, selected, self.manager._receivers(binding),
+            ))
+        self._atl_sources = tuple(item.binding.source for item in self.sources
+                                  if type(item.binding.source) is ATLGroundMotion)
+        self._dispatch_key = None
+        self._dispatch_record = object()
+        self._dispatch_values = None
+        self._spectral_receivers = {}
+        self._prepare_dispatch(None)
+        self._source_modes = source_modes
+
+    def refresh_sources(self):
+        if self._current_source_modes() != self._source_modes:
+            self._configure_sources()
 
     def _prepare_dispatch(self, time_series):
         """Bind native and uploaded rows once for a particular record layout."""

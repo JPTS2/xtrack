@@ -362,6 +362,59 @@ def test_cached_runtime_refreshes_installation_and_allows_explicit_inspection():
                                    atol=3e-17, rtol=2e-14)
 
 
+def test_prepared_runtime_survives_frozen_tracking_windows(monkeypatch):
+    line = xt.Line(elements={'q': xt.Quadrupole(length=.5, k1=.1)})
+    line.set_particle_ref('proton', p0c=7e12)
+    view = line.mechanics
+    view.new_girder('g', elements=['q'])
+    manager = view.manager
+    manager.add_source('motion', Harmonic(2e-6, 1.), targets='g')
+    line.build_tracker()
+    for index, time in enumerate((.1, .3)):
+        record = manager.compute_time_series(time_s=[time, time + .1])
+        view.freeze_at(time_s=time, time_series=record)
+        view.enable_vibrations(time_series=record, backend='compiled')
+        particles = line.build_particles()
+        particles.time_s = time
+        line.track(particles)
+        if index == 0:
+            runtime = view._runtime
+            guard = view._geometry_guard
+            def unexpected_signature():
+                pytest.fail('Repeated full geometry evaluation')
+            monkeypatch.setattr(view, '_geometry_signature', unexpected_signature)
+        else:
+            assert view._runtime is runtime
+            assert view._geometry_guard is guard
+        assert line['q'].shift_y == pytest.approx(2e-6 * np.sin(2*np.pi*time), abs=1e-18)
+        view.freeze_updates()
+    view.enable_vibrations(disabled_sources=('motion',), backend='compiled')
+    line.track(line.build_particles())
+    assert line['q'].shift_y == 0.
+    assert view._runtime is runtime
+    assert view._geometry_guard is guard
+    view.freeze_updates()
+    manager.disable('motion')
+    view.enable_vibrations(disabled_sources=(), backend='compiled')
+    line.track(line.build_particles())
+    assert line['q'].shift_y == 0.
+    assert view._runtime is runtime
+    view.freeze_updates()
+    manager.enable('motion')
+    record = manager.compute_time_series(time_s=[.4, .6], interpolation='linear')
+    view.enable_vibrations(time_series=record, backend='compiled')
+    particles = line.build_particles()
+    particles.time_s = .45
+    line.track(particles)
+    expected = 2e-6 * (.75 * np.sin(2*np.pi*.4) + .25 * np.sin(2*np.pi*.6))
+    assert line['q'].shift_y == pytest.approx(expected, abs=1e-18)
+    assert view._runtime is runtime
+    view.freeze_updates()
+    line['q'].length += .1
+    with pytest.raises(ValueError, match='reference geometry changed'):
+        view.freeze_at(time_s=.5)
+
+
 @for_all_test_contexts
 def test_fixed_reference_clock_and_monitor_match_reference_scheduler(test_context):
     _, line = make_case(test_context)
