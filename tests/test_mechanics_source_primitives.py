@@ -183,11 +183,9 @@ def test_prepared_spectrum_phase_preserves_large_time_and_local_residual():
 
 
 def test_native_compensated_clock_can_switch_between_mechanics_and_plain_tracking():
-    """When the native clock PR is present, retain its residual across schedulers."""
+    """Retain the native clock residual across schedulers."""
     from xtrack.composer.positions import CompensatedFloat
 
-    if not hasattr(xt.Particles(p0c=1e9), '_time_s_error'):
-        pytest.skip('Native compensated clock PR not present in this checkout')
     line = xt.Line(elements={'q': xt.Quadrupole(length=1.23456789)})
     line.set_particle_ref('proton', p0c=7e12)
     line.build_tracker()
@@ -195,15 +193,20 @@ def test_native_compensated_clock_can_switch_between_mechanics_and_plain_trackin
     line.env.mechanics.add_source('tone', xt.mechanics.Harmonic(1e-9, 5.), targets='g')
     p = line.build_particles()
     p.time_s = 86400.
+    p.time_s_error = 1e-12
+    expected = CompensatedFloat(p.time_s, p.time_s_error)
     line.mechanics.enable_vibrations()
     line.track(p, num_turns=3)
-    line.mechanics.freeze_updates()
-    line.track(p, num_turns=4)
-    expected = CompensatedFloat(86400.)
-    for _ in range(7):
+    for _ in range(3):
         expected += float(p.t_sim)
     assert p.time_s == expected.hi
-    assert p._time_s_error == pytest.approx(expected.lo, abs=1e-24)
+    assert p.time_s_error == pytest.approx(expected.lo, abs=1e-24)
+    line.mechanics.freeze_updates()
+    line.track(p, num_turns=4)
+    for _ in range(4):
+        expected += float(p.t_sim)
+    assert p.time_s == expected.hi
+    assert p.time_s_error == pytest.approx(expected.lo, abs=1e-24)
 
 
 def test_diagonal_joint_psd_continuous_modes_keep_receiver_identity():

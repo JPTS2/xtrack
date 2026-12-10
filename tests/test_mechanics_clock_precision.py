@@ -86,12 +86,8 @@ def test_prepared_clock_period_change_keeps_published_physical_origin():
     particle = line.build_particles()
     line.track(particle,num_turns=7)
     previous_step = particle.t_sim
-    # A native residual travels with the particles; otherwise the new period
-    # starts a new epoch at the published time.
-    if hasattr(particle,'_time_s_error'):
-        expected = CompensatedFloat(particle.time_s,particle._time_s_error)
-    else:
-        expected = CompensatedFloat(particle.time_s)
+    # The native residual travels with the particles across a period change.
+    expected = CompensatedFloat(particle.time_s, particle.time_s_error)
     particle.update_p0c(np.array([3e9]))
     line.track(particle,num_turns=3)
     assert particle.t_sim != previous_step

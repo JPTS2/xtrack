@@ -368,8 +368,8 @@ class PreparedMechanics:
         )
 
     def _clock_for(self, particles, time_s, reference_turns, step):
-        if hasattr(particles, '_time_s_error'):
-            return CompensatedFloat(time_s, float(particles._time_s_error))
+        if hasattr(particles, 'time_s_error'):
+            return CompensatedFloat(time_s, float(particles.time_s_error))
         previous = self._clocks.get(particles)
         if (
             previous is not None and float(previous[0]) == time_s
@@ -697,14 +697,14 @@ def track_prepared(
     runtime = tracker.line.mechanics._runtime
     clock = runtime._clock_for(particles, time_s, reference_turns, step)
     context = tracker._context
-    native_residual = hasattr(particles, '_time_s_error')
+    native_residual = hasattr(particles, 'time_s_error')
     offsets = to_context(
         context,
         np.array(
             [
                 particles._xobject._get_offset(name)
                 for name in ('time_s', 'reference_turns', 't_sim')
-            ] + [particles._xobject._get_offset('_time_s_error') if native_residual else -1],
+            ] + [particles._xobject._get_offset('time_s_error') if native_residual else -1],
             dtype=np.int64,
         ),
     )
