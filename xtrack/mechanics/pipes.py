@@ -57,6 +57,49 @@ def _used_shape_definitions(environment, pipe_names):
     )
 
 
+class _PackedPipeValidation:
+    """Compare adopted geometry storage without rebuilding its JSON representation.
+
+    Placement and pipe structs contain inline arrays. Profile shape unions
+    contain references, so capture the referenced shapes separately. Fall back
+    to the logical fingerprint when the packed representation changes (e.g.
+    after a relocation or a rebuild with identical definitions).
+    """
+
+    def __init__(self, aperture, environment, pipe_names, profile_names):
+        self.aperture = aperture
+        self.environment = environment
+        self.model = aperture._model
+        self.struct = environment._struct
+        self.metadata = self._metadata()
+        objects = [self.model]
+        objects.extend(environment.pipes[name].raw for name in sorted(pipe_names))
+        for name in sorted(profile_names):
+            profile = environment.profiles[name].raw
+            objects.extend((profile, profile.shape))
+        self.storage = []
+        for obj in objects:
+            buffer, offset, size = obj._buffer, obj._offset, obj._size
+            self.storage.append((buffer, offset, size,
+                                 bytes(buffer.to_bytearray(offset, size))))
+
+    def _metadata(self):
+        aperture, environment = self.aperture, self.environment
+        model, struct = aperture._model, environment._struct
+        return (id(model._buffer), model._offset, id(struct._buffer), struct._offset,
+                tuple(model.pipe_position_names),
+                tuple(environment._pipe_name_to_index.items()),
+                tuple(environment._profile_name_to_index.items()),
+                aperture.num_profile_points, aperture.s_tol)
+
+    def matches(self, aperture, environment):
+        return (aperture is self.aperture and environment is self.environment
+                and aperture._model is self.model and environment._struct is self.struct
+                and self._metadata() == self.metadata
+                and all(bytes(buffer.to_bytearray(offset, size)) == expected
+                        for buffer, offset, size, expected in self.storage))
+
+
 class _ProfileCoverage:
     """Admit profile planes with a bracketed reference-path intersection.
 
@@ -278,6 +321,8 @@ class PipeBindings:
         )
         shapes = _used_shape_definitions(view.line.env.aperture, self.pipe_names)
         self.environment_digest = _digest(shapes)
+        self._packed_validation = _PackedPipeValidation(
+            aperture, view.line.env.aperture, self.pipe_names, shapes['profiles'])
         slots = sorted(shapes['profile_slots'])
         profile_names = [shapes['profile_slots'][slot] for slot in slots]
         indices = {slot: index for index, slot in enumerate(slots)}
@@ -305,19 +350,20 @@ class PipeBindings:
         self.reference_transforms.flags.writeable = False
 
     def validate(self, *, complete=True):
-        if (
-            self.view.line.aperture is not self.aperture
-            or not self.aperture.is_built
-            or _digest(_geometry_data(self.aperture)) != self.line_digest
-            or _digest(
-                _used_shape_definitions(self.view.line.env.aperture, self.pipe_names)
-            )
-            != self.environment_digest
-        ):
-            raise ValueError(
-                'Adopted pipe geometry changed; clear/rebind pipe mechanics '
-                'before editing aperture definitions or placements'
-            )
+        aperture = self.view.line.aperture
+        environment = self.view.line.env.aperture
+        message = ('Adopted pipe geometry changed; clear/rebind pipe mechanics '
+                   'before editing aperture definitions or placements')
+        if aperture is not self.aperture or not aperture.is_built:
+            raise ValueError(message)
+        if not self._packed_validation.matches(aperture, environment):
+            if _digest(_geometry_data(aperture)) != self.line_digest:
+                raise ValueError(message)
+            shapes = _used_shape_definitions(environment, self.pipe_names)
+            if _digest(shapes) != self.environment_digest:
+                raise ValueError(message)
+            self._packed_validation = _PackedPipeValidation(
+                aperture, environment, self.pipe_names, shapes['profiles'])
         for name in self.view._attachments:
             if getattr(self.view.line.element_dict[name], 'installed_pipe_name', None):
                 raise ValueError(

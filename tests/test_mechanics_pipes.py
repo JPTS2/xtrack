@@ -255,6 +255,39 @@ def test_unused_aperture_shapes_do_not_invalidate_ownership():
         line.mechanics.get_pipe_table()
 
 
+def test_unchanged_adopted_geometry_avoids_serialization(monkeypatch):
+    from xtrack.mechanics import pipes
+
+    env, line, _ = pipe_case()
+    other = env.aperture.new_profile('unused', 'Circle', radius=.01)
+    line.mechanics.attach_pipe('installed', body=None)
+    with monkeypatch.context() as patch:
+        def unexpected_digest(value):
+            pytest.fail('Unchanged adopted geometry was serialized')
+        patch.setattr(pipes, '_digest', unexpected_digest)
+        line.mechanics.validate()
+        other.raw.shape.radius = .02
+        line.mechanics.validate()
+    env.aperture.profiles['rectangle'].raw.shape.max_x = .02
+    with pytest.raises(ValueError, match='Adopted pipe geometry changed'):
+        line.mechanics.validate()
+
+
+def test_adopted_polygon_shape_array_edit_is_detected():
+    env, line, _ = pipe_case()
+    profile = env.aperture.new_profile('polygon', 'Polygon', vertices=[
+        [-.01, -.01], [.01, -.01], [.01, .01], [-.01, .01]])
+    pipe = env.aperture.new_pipe('polygon_pipe', positions=[
+        profile.place(at=.1), profile.place(at=1.9)])
+    line.aperture.from_dict(dict(pipe_positions=[]))
+    line.aperture.place_pipe('polygon_installed', pipe, at='q')
+    line.mechanics.attach_pipe('polygon_installed', body=None)
+    line.mechanics.validate()
+    profile.raw.shape.vertices.to_nplike()[0, 0] = -.02
+    with pytest.raises(ValueError, match='Adopted pipe geometry changed'):
+        line.mechanics.validate()
+
+
 def test_stale_built_survey_is_rejected_at_pipe_only_attachment():
     _, line, _ = pipe_case()
     line.mechanics.clear()
