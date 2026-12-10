@@ -1,9 +1,11 @@
 """Mechanical source phase, restart and long-run clock precision."""
 import math
+from fractions import Fraction
 
 import numpy as np
 import pytest
 import xobjects as xo
+from scipy.constants import c
 
 import xtrack as xt
 from xtrack.composer.positions import CompensatedFloat
@@ -95,3 +97,26 @@ def test_prepared_clock_period_change_keeps_published_physical_origin():
         expected = expected+particle.t_sim
     assert particle.time_s == float(expected)
     assert compensated_clock(line,particle) == expected
+
+
+def test_reference_tracking_accepts_motion_record_endpoint_at_large_time():
+    """A record ending at the last turn's start is a valid tracking window."""
+    line = make_clock_line()
+    line.mechanics.freeze_updates()
+    particle = line.build_particles()
+    particle.time_s = 86400.
+    step = line.get_length() / (float(particle.beta0[0]) * c)
+    num_turns = 97
+    last_sample = float(Fraction(particle.time_s) + (num_turns - 1) * Fraction(step))
+
+    # The last turn starts exactly at the upper end of the motion record.
+    line.env.mechanics.add_source('bounded', xt.mechanics.TimeSeries(
+        [particle.time_s, last_sample], [0., 1e-9]), targets='g')
+    line.mechanics.enable_vibrations(backend='reference')
+    line.track(particle, num_turns=num_turns)
+    assert particle.at_turn[0] == num_turns
+
+    # The following turn is outside the record and must not advance particles.
+    with pytest.raises(ValueError, match='lie outside the motion record'):
+        line.track(particle, num_turns=1)
+    assert particle.at_turn[0] == num_turns

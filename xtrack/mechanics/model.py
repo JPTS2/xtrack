@@ -18,6 +18,7 @@ from weakref import WeakKeyDictionary, ref
 
 import numpy as np
 
+from ..composer.positions import CompensatedFloat
 from ..survey import Frame
 from ..table import Table
 from ..general import parse_anchor_spec
@@ -2879,7 +2880,7 @@ class LineMechanics:
         if prepared:
             clock = self._runtime._clock_for(particles, first, particles.reference_turns, step)
         else:
-            clock = first
+            clock = CompensatedFloat(first, float(particles.time_s_error))
         # Match each scheduler's arithmetic exactly at record boundaries.
         for _ in range(num_turns - 1):
             clock += step
