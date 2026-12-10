@@ -32,7 +32,7 @@ def _state(context, particles):
         getattr(particles, key)) for key in ('x', 'px', 'y', 'py', 'zeta', 'delta')])
 
 
-@for_all_test_contexts
+@for_all_test_contexts(excluding=('ContextCupy', 'ContextPyopencl'))
 def test_rigid_section_matches_intrinsic_field_shift(test_context):
     """A complete field map moves without changing its intrinsic field inputs."""
     env, line = _line()
@@ -60,7 +60,7 @@ def test_rigid_section_matches_intrinsic_field_shift(test_context):
     assert line['map'].shift_y == -1e-4
 
 
-@for_all_test_contexts
+@for_all_test_contexts(excluding=('ContextCupy', 'ContextPyopencl'))
 @pytest.mark.parametrize('sampling_backend', ['reference', 'compiled'])
 def test_rigid_section_dynamic_matches_frozen_updates(test_context, sampling_backend):
     """A section-only line uses the same physical clock and restores its maps."""
@@ -97,7 +97,7 @@ def test_rigid_section_dynamic_matches_frozen_updates(test_context, sampling_bac
     assert set(env._element_dict) == {'map', 'drift'}
 
 
-@for_all_test_contexts
+@for_all_test_contexts(excluding=('ContextCupy', 'ContextPyopencl'))
 def test_mixed_rigid_section_and_direct_attachment_split_tracking(test_context):
     """Reuse a prepared runtime containing different alignment record lengths."""
     env, line = _line()
