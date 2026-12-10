@@ -261,26 +261,50 @@ class ApertureLimits:
         order = [bindings.coverage.index[name] for name in self.aperture._model.pipe_position_names]
         self._model_index = np.empty(len(order), dtype=int)
         self._model_index[order] = np.arange(len(order))
+        self._last_transforms = transforms.copy()
+        self._points = points
+        self._normals = _limit_normals(points)
+        self._names = names
+        self._remember_geometry()
         self.time_s = self.pose_time_s = None
 
-    def _update(self, time_s, pose_time_s, deformations, query_kind):
+    def _remember_geometry(self):
+        environment = self.aperture._aperture_environment
+        self._geometry = _PackedPipeValidation(
+            self.aperture, environment, environment.pipes.keys(), environment.profiles.keys())
+
+    def _update(self, time_s, pose_time_s, deformations, query_kind, *, poses=None):
         if self._failed:
             raise ValueError('A previous aperture update failed; create new aperture limits')
         bindings = self._bindings
-        transforms, moving = bindings._transforms(deformations)
-        bindings.coverage.check(transforms, moving)
+        transforms, moving = bindings._transforms(deformations, poses=poses)
+        unchanged_geometry = self._geometry.matches(
+            self.aperture, self.aperture._aperture_environment)
+        changed = moving
+        if unchanged_geometry:
+            changed = moving[np.any(transforms[moving] != self._last_transforms[moving],
+                                    axis=(1, 2))]
+        if len(changed) or not unchanged_geometry:
+            bindings.coverage.check(transforms, changed)
+            self._failed = True
+            positions = self.aperture._model.pipe_positions
+            context = self.aperture.context
+            for index in changed:
+                positions[int(self._model_index[index])].transformation.to_nplike()[:] = (
+                    context.nparray_to_context_array(transforms[index]))
+            # Native aperture owns bounds and intersections. Until it offers
+            # an incremental update, rebuild whenever a placement changes.
+            self.aperture.build_model()
+            _, self._points, self._names = self.aperture._limit_polygons_at_s(self.s)
+            self._normals = _limit_normals(self._points)
+            self._last_transforms = transforms
+            self._remember_geometry()
         self._failed = True
-        positions = self.aperture._model.pipe_positions
-        context = self.aperture.context
-        for index in moving:
-            positions[int(self._model_index[index])].transformation.to_nplike()[:] = context.nparray_to_context_array(
-                transforms[index])
-        # Rebuild bounds from the packed placements, keeping model and survey.
-        self.aperture.build_model()
-        _, points, names = self.aperture._limit_polygons_at_s(self.s)
-        normal_x, normal_y = _limit_normals(points)
+        normal_x, normal_y = self._normals
+        # Limits are public numeric objects; restore their values even if the
+        # geometry is unchanged (a consumer may have edited a limit directly).
         for limit, vertices, nx, ny, name in zip(
-            self.elements.values(), points, normal_x, normal_y, names
+            self.elements.values(), self._points, normal_x, normal_y, self._names
         ):
             for field, values in (('x_vertices', vertices[:, 0]), ('y_vertices', vertices[:, 1]),
                                   ('x_normal', nx), ('y_normal', ny)):
@@ -455,6 +479,7 @@ class PipeBindings:
         disabled_sources=(),
         applied_history=None,
         _resolved=None,
+        _poses=None,
     ):
         names = list(self.owners)
         by_name = {item['name']: item for item in self.line_data['pipe_positions']}
@@ -488,7 +513,7 @@ class PipeBindings:
             self._deformations(time_s, time_series, disabled_sources, applied_history)
             if _resolved is None else _resolved[:2]
         )
-        values = [self._pose(name, poses) for name in names]
+        values = [self._pose(name, poses) if _poses is None else _poses[name] for name in names]
         for index, coordinate in enumerate(('X', 'Y', 'Z')):
             data['reference_' + coordinate] = np.array(
                 [self.references[name][1][index, 3] for name in names]
@@ -515,13 +540,14 @@ class PipeBindings:
             'prescribed_pose' if applied_history is None else 'applied_history',
         )
 
-    def _transforms(self, deformations):
+    def _transforms(self, deformations, *, poses=None):
         """Placement transforms in coverage order and indices of body-owned ones."""
         transforms = self.reference_transforms.copy()
         moving = np.array(sorted(self.coverage.index[name] for name, body in self.owners.items()
                                  if body is not None), dtype=int)
         for index in moving:
-            transforms[index] = self._pose(self.coverage.names[index], deformations)[0]
+            name = self.coverage.names[index]
+            transforms[index] = (self._pose(name, deformations) if poses is None else poses[name])[0]
         return transforms, moving
 
     def _new_aperture(self, transforms):
@@ -537,8 +563,8 @@ class PipeBindings:
         aperture.build_model()
         return aperture
 
-    def build_aperture(self, time_s, pose_time_s, poses, query_kind):
-        transforms, moving = self._transforms(poses)
+    def build_aperture(self, time_s, pose_time_s, deformations, query_kind, *, poses=None):
+        transforms, moving = self._transforms(deformations, poses=poses)
         self.coverage.check(transforms, moving)
         aperture = self._new_aperture(transforms)
         aperture.mechanics_time_s = float(time_s)

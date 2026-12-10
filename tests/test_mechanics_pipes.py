@@ -625,3 +625,35 @@ def test_persistent_aperture_limits_reject_mixed_or_foreign_use():
         other.mechanics.freeze_at(time_s=0., aperture_limits=limits)
     with pytest.raises(ValueError, match='distinct'):
         line.mechanics.new_aperture_limits([1., 1.])
+
+
+def test_persistent_limits_reuse_unchanged_geometry_and_resolve_poses_once(monkeypatch):
+    _, line, girder = pipe_case()
+    view = line.mechanics
+    view.attach_pipe('installed', body=girder)
+    limits = view.new_aperture_limits([1.])
+    girder.shift_y = .001
+    view.freeze_at(time_s=.1, aperture_limits=limits)
+    expected = limits.elements[1.].y_vertices.copy()
+    pose = view._pipes._pose
+    calls = []
+    def counted(name, deformations):
+        calls.append(name)
+        return pose(name, deformations)
+    monkeypatch.setattr(view._pipes, '_pose', counted)
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail('Unchanged geometry was rebuilt or resampled')
+        patch.setattr(limits.aperture, 'build_model', unexpected)
+        patch.setattr(limits.aperture, '_limit_polygons_at_s', unexpected)
+        limits.elements[1.].y_vertices[:] = 0.
+        frozen = view.freeze_at(time_s=.2, aperture_limits=limits)
+        assert calls == ['installed']
+        assert frozen.pose_time_s == limits.pose_time_s == .2
+        np.testing.assert_array_equal(limits.elements[1.].y_vertices, expected)
+    girder.shift_y = .002
+    calls.clear()
+    view.freeze_at(time_s=.3, aperture_limits=limits)
+    assert calls == ['installed']
+    np.testing.assert_allclose(limits.elements[1.].y_vertices, expected + .001,
+                               atol=1e-16, rtol=0.)

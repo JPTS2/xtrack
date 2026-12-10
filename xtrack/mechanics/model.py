@@ -3115,17 +3115,20 @@ class LineMechanics:
         element_poses = self._element_poses_from_bodies(poses)
         aperture, pipe_table, limits = None, None, {}
         query_kind = 'fresh_freeze' if applied_history is None else 'applied_history'
+        pipe_poses = None if self._pipes is None else {
+            name: self._pipes._pose(name, deformations) for name in self._pipes.owners}
         if aperture_limits is None and self._pipes is not None:
-            aperture = self._pipes.build_aperture(time_s, pose_time_s, deformations, query_kind)
+            aperture = self._pipes.build_aperture(
+                time_s, pose_time_s, deformations, query_kind, poses=pipe_poses)
             limits = aperture.get_limit_elements_at_s(aperture_at_s)
         if self._pipes is not None:
             pipe_table = self._pipes.get_table(
-                time_s=time_s, _resolved=(pose_time_s, deformations, query_kind),
+                time_s=time_s, _resolved=(pose_time_s, deformations, query_kind), _poses=pipe_poses,
             )
         updates = self._updates(poses, check=False)
         if aperture_limits is not None:
             # Last fallible step: shared limits never run ahead of the line.
-            aperture_limits._update(time_s, pose_time_s, deformations, query_kind)
+            aperture_limits._update(time_s, pose_time_s, deformations, query_kind, poses=pipe_poses)
             aperture, limits = aperture_limits.aperture, aperture_limits.elements
         self._commit_applied(updates, pose_time_s, live_values, disabled_sources, time_series)
         return FrozenMechanicalState(
@@ -4009,12 +4012,14 @@ class LineMechanics:
         return self._element_poses_from_bodies(poses)
 
     def _element_poses_from_bodies(self, poses):
-        return {
-            name: poses[a['body']]
-            @ self.manager[a['body']].nominal_frame.inverse()
-            @ Frame(a['base_element'])
-            for name, a in self._physical_attachments().items()
-        }
+        body_transforms = {}
+        result = {}
+        for name, attachment in self._physical_attachments().items():
+            body = attachment['body']
+            if body not in body_transforms:
+                body_transforms[body] = poses[body] @ self.manager[body].nominal_frame.inverse()
+            result[name] = body_transforms[body] @ Frame(attachment['base_element'])
+        return result
 
     def read_bpm(
         self, name, *, time_s=0.0, time_series=None, beam_frame=None,
