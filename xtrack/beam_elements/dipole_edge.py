@@ -112,7 +112,8 @@ class DipoleEdge(BeamElement):
 
         for field_name in scalar_fields:
             value = getattr(self, field_name)
-            if not np.isclose(value, 0, atol=1e-16):
+            # Test atol directly against zero, retaining nonfinite values.
+            if not (abs(value) <= 1e-16):
                 out[field_name] = value
 
         if self._model != 0:

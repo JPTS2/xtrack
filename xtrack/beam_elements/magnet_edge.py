@@ -139,8 +139,9 @@ class MagnetEdge(_HasKnlKsl, BeamElement):
         out['model'] = getattr(self, 'model')
 
         # See the comment in Multipole.to_dict about knl/ksl/order dumping
+        # Test atol directly against zero, avoiding allclose's general comparison.
         for field in ['knl', 'ksl', 'kn', 'ks']:
-            if field in out and np.allclose(out[field], 0, atol=1e-16):
+            if field in out and np.all(np.abs(out[field]) <= 1e-16):
                 out.pop(field, None)
 
         if self.kl_order != -1 and 'knl' not in out and 'ksl' not in out:

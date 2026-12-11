@@ -445,15 +445,16 @@ class SplineBoris(BeamElement):
 
         out['bs'] = Spline4(*bs_xo).as_dict()
 
+        # Test atol directly against zero, avoiding allclose's general comparison.
         by = []
         bx = []
         for order in range(int(out['multipole_order'])):
             by_coeffs = np.asarray(by_xo[order], dtype=float)
             bx_coeffs = np.asarray(bx_xo[order], dtype=float)
 
-            by.append(None if np.allclose(by_coeffs, 0, atol=1e-16)
+            by.append(None if np.all(np.abs(by_coeffs) <= 1e-16)
                       else Spline4(*by_coeffs).as_dict())
-            bx.append(None if np.allclose(bx_coeffs, 0, atol=1e-16)
+            bx.append(None if np.all(np.abs(bx_coeffs) <= 1e-16)
                       else Spline4(*bx_coeffs).as_dict())
 
         out['by'] = by
@@ -461,10 +462,10 @@ class SplineBoris(BeamElement):
 
         out.pop('multipole_order', None)
 
-        if 'knl' in out and np.allclose(out['knl'], 0, atol=1e-16):
+        if 'knl' in out and np.all(np.abs(out['knl']) <= 1e-16):
             out.pop('knl', None)
 
-        if 'ksl' in out and np.allclose(out['ksl'], 0, atol=1e-16):
+        if 'ksl' in out and np.all(np.abs(out['ksl']) <= 1e-16):
             out.pop('ksl', None)
 
         return out
