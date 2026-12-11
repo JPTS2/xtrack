@@ -1035,8 +1035,6 @@ def test_pickle_after_line_attr(access, pickle_environment):
     line['quad'].k1 = line.vars['kq']
     env = xt.Environment(lines={'line': line})
     line = env['line']
-    line.build_tracker()
-
     if access == 'attr':
         xo.assert_allclose(line.attr['length'], [1., 2., 0.5])
         xo.assert_allclose(line.attr['k1l'], [0., 0., 0.1])

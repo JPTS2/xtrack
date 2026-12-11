@@ -1867,7 +1867,7 @@ class Line:
         """
 
         if not self._has_valid_tracker():
-            self.build_tracker()
+            self.build_tracker(compile=False)
 
         if ('attr' not in self.tracker._tracker_data_base.cache.keys()
                 or self.tracker._tracker_data_base.cache['attr'] is None):
@@ -3075,7 +3075,7 @@ class Line:
         """
 
         if not self._has_valid_tracker():
-            self.build_tracker()
+            self.build_tracker(compile=False)
 
         return survey_from_line(self, X0=X0, Y0=Y0, Z0=Z0, theta0=theta0,
                                    phi0=phi0, psi0=psi0, element0=element0,
