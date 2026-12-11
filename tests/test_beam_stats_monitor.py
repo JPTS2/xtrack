@@ -975,6 +975,19 @@ def test_beam_stats_monitor_selected_slots(test_context):
 
 
 @for_all_test_contexts
+def test_beam_stats_monitor_slice_index_matches_recording(test_context):
+    monitor = xt.BeamStatsMonitor(
+        _context=test_context, filled_slots=[1], bunch_spacing_zeta=1.,
+        zeta_range=(-.1, .1), num_slices=4, stats=['num_particles'])
+    # First interior slice boundary of physical slot 1.
+    zeta = -1.05
+    particles = xt.Particles(_context=test_context, p0c=1e9, zeta=zeta)
+    monitor.track(particles)
+    assert_equal(monitor.num_particles[0, 0], [0., 1., 0., 0.])
+    assert monitor.slice_index(zeta, slot=1) == 1
+
+
+@for_all_test_contexts
 def test_beam_stats_monitor_mixed_turns_and_lost_particle_zero(test_context):
     particles = xt.Particles(
         _context=test_context,

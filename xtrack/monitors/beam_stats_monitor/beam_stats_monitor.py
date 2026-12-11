@@ -961,8 +961,10 @@ class BeamStatsMonitor(BeamElement):
                     'multiple selected slots')
             slot = int(self.selected_slots[0])
         self.slot_index(slot)
-        zeta_local = float(zeta) + slot * float(self._bunch_spacing_zeta)
-        index = int(np.floor((zeta_local - float(self._z_min_edge))
+        # Match beam_stats_monitor.h: operation order matters at slice edges.
+        z_min_edge_bunch = (float(self._z_min_edge)
+                            - slot * float(self._bunch_spacing_zeta))
+        index = int(np.floor((float(zeta) - z_min_edge_bunch)
                              / float(self._dzeta)))
         if index < 0 or index >= int(self._num_slices):
             raise ValueError(f'`zeta`={zeta} is outside the monitored '
