@@ -1234,18 +1234,28 @@ class Tracker:
 
         return kernel_descriptions
 
+    def _resolve_tracking_start(self, particles, ele_start):
+        """Resolve the start position and consume the particle start flag."""
+        particle_start = particles.start_tracking_at_element
+        # A default start (0 or None) defers to the particle start.
+        # An element name is always an explicit start.
+        if ele_start in (None, 0):
+            ele_start = particle_start if particle_start >= 0 else 0
+        elif isinstance(ele_start, str):
+            ele_start = self.line.element_names.index(ele_start)
+        if particle_start >= 0:
+            if ele_start != particle_start:
+                raise ValueError("The argument ele_start conflicts with "
+                                 "particles.start_tracking_at_element.")
+            ele_start = particle_start
+            particles.start_tracking_at_element = -1
+        return ele_start
+
     def _prepare_collective_track_session(self, particles, ele_start, ele_stop,
                                        num_elements, num_turns, turn_by_turn_monitor):
 
         # Start position
-        if particles.start_tracking_at_element >= 0:
-            if ele_start != 0:
-                raise ValueError("The argument ele_start is used, but particles.start_tracking_at_element is set as well. "
-                                 "Please use only one of those methods.")
-            ele_start = particles.start_tracking_at_element
-            particles.start_tracking_at_element = -1
-        if isinstance(ele_start, str):
-            ele_start = self.line.element_names.index(ele_start)
+        ele_start = self._resolve_tracking_start(particles, ele_start)
 
         # ele_start can only have values of existing element id's,
         # but also allowed: all elements+1 (to perform end-turn actions)
@@ -1690,17 +1700,7 @@ class Tracker:
                     )
 
         # Start position
-        if particles.start_tracking_at_element >= 0:
-            if ele_start != 0:
-                raise ValueError("The argument ele_start is used, but particles.start_tracking_at_element is set as well. "
-                                 "Please use only one of those methods.")
-            ele_start = particles.start_tracking_at_element
-            particles.start_tracking_at_element = -1
-        if isinstance(ele_start, str):
-            ele_start = self.line.element_names.index(ele_start)
-
-        if ele_start is None:
-            ele_start = 0
+        ele_start = self._resolve_tracking_start(particles, ele_start)
 
         assert ele_start >= 0
         assert ele_start <= self.num_elements
