@@ -939,6 +939,13 @@ class BeamStatsMonitor(BeamElement):
         return _range_index(self._turn_range(), turn, 'turn')
 
     def _turn_indices(self, turn):
+        # A range on the recording grid can be converted without checking
+        # every turn individually (e.g. for progressive HDF5 output).
+        if (isinstance(turn, range) and turn
+                and turn.step == self.every_n_turns):
+            first = self.record_index(turn[0])
+            last = self.record_index(turn[-1])
+            return np.arange(first, last + 1, dtype=np.int64), False
         return _value_indices(self._turn_range(), turn, 'turn')
 
     def slot_index(self, slot):
@@ -1123,9 +1130,9 @@ class BeamStatsMonitor(BeamElement):
                 out[name] = value
         return out
 
-    def _profile_counts(self, coord):
+    def _profile_counts(self, coord, *, record_slice=slice(None)):
         """
-        Return one public profile-count array.
+        Return one public profile-count array, optionally for contiguous rows.
         """
         if coord not in self._profile_coords:
             raise ValueError(f'Profile `{coord}` is not recorded')
@@ -1134,11 +1141,17 @@ class BeamStatsMonitor(BeamElement):
             np.int64, copy=False)
         num_bins = _to_nparray(self._profile_data.num_bins).astype(
             np.int64, copy=False)
-        counts = _to_nparray(self._profile_data.counts)
-        start = int(offsets[i_profile])
-        stop = start + int(np.prod(self._data_shape)) * int(num_bins[i_profile])
-        out = counts[start:stop].reshape((*self._data_shape,
-                                          int(num_bins[i_profile])))
+        bins = int(num_bins[i_profile])
+        first, last, step = record_slice.indices(self._data_shape[0])
+        if step != 1:
+            raise ValueError('Profile rows must be contiguous')
+        rows = max(last - first, 0)
+        stride = prod(self._data_shape[1:]) * bins
+        start = int(offsets[i_profile]) + first * stride
+        stop = start + rows * stride
+        counts = self._profile_data.counts
+        out = _to_nparray(counts[start:stop]).reshape(
+            (rows, *self._data_shape[1:], bins))
         if self.coasting:
             out = out[:, 0, :, :]
         return out
@@ -1290,7 +1303,8 @@ class BeamStatsMonitor(BeamElement):
 
         # Fallback for stale prebuilt kernels that do not yet set
         # touched_records. Regenerated/JIT kernels use the explicit flags above.
-        weights = self._moments_at_level(self.default_level)['num_particles']
+        weights = self._moments_at_level(
+            self.default_level, moment_names=('num_particles',))['num_particles']
         if weights.ndim == 1:
             nonzero_records = np.nonzero(weights != 0)[0]
         else:

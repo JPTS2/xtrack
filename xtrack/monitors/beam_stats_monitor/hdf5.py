@@ -18,7 +18,12 @@ def save_to_file(monitor, output_file=None):
             return
 
         record_slice = slice(local_start, local_stop)
-        _append_hdf5_dataset(h5file, 'turns', monitor.turns[record_slice])
+        turns = monitor._turn_range()[record_slice]
+        turn_selection = (None if len(turns) == monitor._num_records
+                          else turns)
+        _append_hdf5_dataset(h5file, 'turns',
+                             np.arange(turns.start, turns.stop, turns.step,
+                                       dtype=np.int64))
 
         stats_group = h5file.require_group('stats')
         for level in monitor.available_levels:
@@ -26,7 +31,7 @@ def save_to_file(monitor, output_file=None):
             for stat in monitor.stats:
                 _append_hdf5_dataset(
                     level_group, stat,
-                    monitor.get(stat, level=level)[record_slice])
+                    monitor.get(stat, level=level, turn=turn_selection))
 
         if len(monitor.profile_coordinates) > 0:
             profiles_group = h5file.require_group('profiles')
@@ -34,7 +39,7 @@ def save_to_file(monitor, output_file=None):
                 profile_group = profiles_group.require_group(coord)
                 _append_hdf5_dataset(
                     profile_group, 'counts',
-                    monitor.profiles[coord][record_slice])
+                    monitor._profile_counts(coord, record_slice=record_slice))
 
         h5file.flush()
 
@@ -60,17 +65,11 @@ def _get_local_start_index_from_hdf5(monitor, h5file):
         return 0
 
     last_turn = int(h5file['turns'][-1])
-    turns = monitor.turns
-    if len(turns) == 0:
+    turns = monitor._turn_range()
+    if not turns or last_turn < turns.start:
         return 0
-
-    matches = np.nonzero(turns == last_turn)[0]
-    if len(matches) > 0:
-        return int(matches[0]) + 1
-
-    if last_turn < turns[0]:
-        return 0
-
+    if last_turn in turns:
+        return monitor.record_index(last_turn) + 1
     raise RuntimeError(
         'Cannot append BeamStatsMonitor frame because the output file '
         'already contains turns beyond the current frame')

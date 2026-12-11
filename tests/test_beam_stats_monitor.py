@@ -1923,6 +1923,36 @@ def test_beam_stats_monitor_hdf5_progressive_save_to_file(
 
 
 @for_all_test_contexts
+def test_beam_stats_monitor_hdf5_strided_frames(test_context, tmp_path):
+    h5py = pytest.importorskip('h5py')
+    output_file = tmp_path / 'strided.h5'
+    monitor = xt.BeamStatsMonitor(
+        _context=test_context, start_at_turn=2, stop_at_turn=7,
+        every_n_turns=2, stats=['mean_x'], output_file=output_file,
+        profiles={'x': {'range': (-1., 1.), 'num_bins': 4},
+                  'y': {'range': (-1., 1.), 'num_bins': 2}})
+    particles = xt.Particles(_context=test_context, p0c=1e9,
+                             y=[-.5, .5], weight=[1., 2.])
+    samples = [[-.75, .75], [.25, .75], [-.75, -.25], [.75, .25]]
+    for turn, x in zip([2, 4, 6, 8], samples):
+        if turn == 8:
+            monitor.start_new_frame(8)
+        particles.at_turn[:] = turn
+        particles.x = _to_context_array(test_context, x)
+        monitor.track(particles)
+        if turn in (2, 6, 8):
+            monitor.save_to_file()
+    with h5py.File(output_file) as h5file:
+        assert_equal(h5file['turns'][:], [2, 4, 6, 8])
+        assert_allclose(h5file['stats/beam/mean_x'][:],
+                        np.average(samples, weights=[1., 2.], axis=1))
+        assert_equal(h5file['profiles/x/counts'][:],
+                     [[1., 0., 0., 2.], [0., 0., 1., 2.],
+                      [1., 2., 0., 0.], [0., 0., 2., 1.]])
+        assert_equal(h5file['profiles/y/counts'][:], [[1., 2.]]*4)
+
+
+@for_all_test_contexts
 def test_beam_stats_monitor_hdf5_start_new_frame(test_context, tmp_path):
     h5py = pytest.importorskip('h5py')
 
@@ -2052,6 +2082,8 @@ def test_beam_stats_monitor_physical_selectors(test_context):
     assert monitor.slot_index(0) == 1
     assert_equal(monitor.get('num_particles', turn=[18, 10, 18], slot=[0, 7]),
                  [[9., 8.], [1., 0.], [9., 8.]])
+    assert_equal(monitor.get('num_particles', turn=range(12, 18, 2)),
+                 [[2., 3.], [4., 5.], [6., 7.]])
     with pytest.raises(ValueError):
         monitor.record_index(11)
     with pytest.raises(ValueError):
