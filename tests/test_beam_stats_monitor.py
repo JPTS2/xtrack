@@ -419,6 +419,28 @@ def test_beam_stats_monitor_bunch_stats(test_context):
 
 
 @for_all_test_contexts
+@pytest.mark.parametrize('slots, zeta_range, expected', [
+    ([7], (-.01, .01), [[6., 0., 0., 0.]]),
+    ([24, 25], None, [6., 1.]),
+    ([56, 57], None, [6., 1.]),
+])
+def test_beam_stats_monitor_slot_boundary(test_context, slots, zeta_range, expected):
+    spacing = .3
+    monitor = xt.BeamStatsMonitor(
+        _context=test_context, filled_slots=slots, bunch_spacing_zeta=spacing,
+        zeta_range=zeta_range, num_slices=4 if zeta_range is not None else None,
+        stats=['num_particles'])
+    lower_edge = zeta_range[0] if zeta_range is not None else -.5*spacing
+    edge = lower_edge - slots[0]*spacing
+    particles = xt.Particles(
+        _context=test_context, p0c=1e9,
+        zeta=[np.nextafter(edge, -np.inf), edge, np.nextafter(edge, np.inf)],
+        weight=[1., 2., 4.])
+    monitor.track(particles)
+    assert_equal(monitor.num_particles[0], expected)
+
+
+@for_all_test_contexts
 def test_beam_stats_monitor_charge_and_mass_ratio_stats(test_context):
     particles = xt.Particles(
         _context=test_context,

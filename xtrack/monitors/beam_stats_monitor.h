@@ -256,8 +256,23 @@ void BeamStatsMonitor_track_local_particle(
                         if (bunch_spacing_zeta != 0.0) {
                             slot = -floor((record_zeta - z_min_edge)
                                           / bunch_spacing_zeta);
-                            if (slot >= 0
-                                    && slot < BeamStatsMonitorData_len__slot_to_selected(el)) {
+                            int64_t const slot_lookup_size =
+                                BeamStatsMonitorData_len__slot_to_selected(el);
+                            // The quotient can round across a slot edge, even
+                            // into an adjacent slot outside the lookup table.
+                            // Check the interval [lower_edge, upper_edge).
+                            if (slot >= -1 && slot <= slot_lookup_size) {
+                                double const lower_edge =
+                                    z_min_edge - slot * bunch_spacing_zeta;
+                                double const upper_edge =
+                                    z_min_edge - (slot - 1) * bunch_spacing_zeta;
+                                if (record_zeta < lower_edge) {
+                                    slot++;
+                                } else if (record_zeta >= upper_edge) {
+                                    slot--;
+                                }
+                            }
+                            if (slot >= 0 && slot < slot_lookup_size) {
                                 i_selected =
                                     BeamStatsMonitorData_get__slot_to_selected(
                                         el, slot);
