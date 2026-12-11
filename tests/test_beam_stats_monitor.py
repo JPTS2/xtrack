@@ -1182,6 +1182,30 @@ def test_beam_stats_monitor_coasting_slice_stats(test_context):
         monitor.slice_index(9., slot=0, line_length=8.)
 
 
+@pytest.mark.parametrize('fraction', [0., .5])
+@for_all_test_contexts
+def test_beam_stats_monitor_coasting_resolves_local_arrival(test_context, fraction):
+    turn = 10**9
+    monitor = xt.BeamStatsMonitor(
+        _context=test_context, start_at_turn=turn, stop_at_turn=turn+2,
+        coasting=True, num_slices=4, stats=['num_particles', 'mean_zeta'])
+    line = xt.Line(elements=[monitor, xt.Drift(length=8.)])
+    particles = xt.Particles(_context=test_context, p0c=1e9, at_turn=turn,
+                             zeta=[1e-8, -1e-8])
+    beta0 = float(_to_numpy(test_context, particles.beta0)[0])
+    particles.time_s = (turn + fraction)*8. / (beta0*299792458.)
+    particles.reference_turns = turn + fraction
+    line.track(particles, num_turns=1)
+
+    if fraction == 0.:
+        assert_equal(monitor.num_particles, [[0., 1., 1., 0.], [0., 0., 0., 0.]])
+        assert_allclose(monitor.mean_zeta[0, 1:3], [1e-8, -1e-8], rtol=0, atol=1e-15)
+    else:
+        assert_equal(monitor.num_particles, [[0., 0., 0., 1.], [1., 0., 0., 0.]])
+        assert_allclose([monitor.mean_zeta[0, 3], monitor.mean_zeta[1, 0]],
+                        [-4.+1e-8, 4.-1e-8], rtol=0, atol=1e-15)
+
+
 @for_all_test_contexts
 def test_beam_stats_monitor_coasting_folds_particles_to_effective_turn(
         test_context):

@@ -218,11 +218,15 @@ void BeamStatsMonitor_track_local_particle(
                     // regardless of the monitor's position in the line.
                     // During a ramp this differs from evaluating the integrated
                     // reference-turn map at the particle's arrival time.
-                    double const arrival_turns = reference_turns - record_zeta/line_length;
-                    // Choose the integer turn bin, then its offset in [-0.5, 0.5).
-                    record_turn = (int64_t)floor(arrival_turns + 0.5);
-                    double arrival_turn_offset =
-                        arrival_turns - (double)record_turn;
+                    // As with the compensated reference time, keep the local
+                    // offset separate from the large reference value.
+                    double const reference_turn = floor(reference_turns);
+                    double const reference_fraction = reference_turns - reference_turn;
+                    double const arrival_offset =
+                        reference_fraction - record_zeta / line_length;
+                    double const turn_shift = floor(arrival_offset + 0.5);
+                    record_turn = (int64_t)reference_turn + (int64_t)turn_shift;
+                    double const arrival_turn_offset = arrival_offset - turn_shift;
                     double slice_position =
                         (arrival_turn_offset + 0.5) * (double)n_slices;
                     coasting_slice_index = (int64_t)floor(slice_position);
