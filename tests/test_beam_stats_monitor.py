@@ -1010,6 +1010,26 @@ def test_beam_stats_monitor_mixed_turns_and_lost_particle_zero(test_context):
                     [5. / 3., 0., 10.])
 
 
+@pytest.mark.parametrize('kwargs', [
+    {'every_n_turns': .5},
+    {'every_n_turns': 1.5},
+    {'start_at_turn': .5},
+    {'stop_at_turn': 1.5},
+    {'coasting': True, 'num_slices': 0},
+    {'zeta_range': (-1., 1.), 'num_slices': 0},
+    {'zeta_range': (-1., 1.), 'num_slices': 1.5},
+    {'zeta_range': (0., np.nan), 'num_slices': 2},
+    {'zeta_range': (0., np.inf), 'num_slices': 2},
+    {'zeta_range': (-1e308, 1e308), 'num_slices': 2},
+    {'zeta_range': (0., np.nextafter(0., 1.)), 'num_slices': 2},
+    {'num_bunches': 1.5},
+    {'num_bunches': 1, 'bunch_spacing_zeta': np.nan},
+])
+def test_beam_stats_monitor_rejects_invalid_grid(kwargs):
+    with pytest.raises(ValueError):
+        xt.BeamStatsMonitor(**kwargs)
+
+
 def test_beam_stats_monitor_requires_spacing_for_non_default_slots():
     with pytest.raises(ValueError, match='bunch_spacing_zeta'):
         xt.BeamStatsMonitor(
@@ -1028,6 +1048,13 @@ def test_beam_stats_monitor_requires_spacing_for_non_default_slots():
             selected_slots=[0],
             stats=['num_particles'],
         )
+
+
+@pytest.mark.parametrize('slots', [[.5], [True], [[0, 1]]])
+def test_beam_stats_monitor_rejects_noninteger_selected_slots(slots):
+    with pytest.raises(ValueError):
+        xt.BeamStatsMonitor(filled_slots=[0, 1], selected_slots=slots,
+                            bunch_spacing_zeta=1.)
 
 
 def test_beam_stats_monitor_rejects_duplicate_slots():
@@ -1483,6 +1510,13 @@ def test_beam_stats_monitor_profiles_slice_and_coasting_shapes(test_context):
          [0., 0., 2., 0.],
          [0., 3., 0., 0.],
          [4., 0., 0., 0.]])
+
+
+@pytest.mark.parametrize('profile_range', [
+    (0., np.nan), (0., np.inf), (-1e308, 1e308), (0., np.nextafter(0., 1.))])
+def test_beam_stats_monitor_rejects_invalid_profile_width(profile_range):
+    with pytest.raises(ValueError):
+        xt.BeamStatsMonitor(profiles={'x': {'range': profile_range, 'num_bins': 4}})
 
 
 def test_beam_stats_monitor_profiles_validation():
