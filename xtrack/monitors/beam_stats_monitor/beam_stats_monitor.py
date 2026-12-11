@@ -387,8 +387,8 @@ class BeamStatsMonitor(BeamElement):
             if len(np.unique(selected_slots)) != len(selected_slots):
                 raise ValueError('`selected_slots` cannot contain duplicates')
 
-            missing = [
-                slot for slot in selected_slots if slot not in set(filled_slots)]
+            filled_slot_set = set(filled_slots)
+            missing = [slot for slot in selected_slots if slot not in filled_slot_set]
             if missing:
                 raise ValueError(f'`selected_slots` contains unfilled slots: '
                                  f'{missing}')

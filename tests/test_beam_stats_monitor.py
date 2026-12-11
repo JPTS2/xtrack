@@ -1081,6 +1081,12 @@ def test_beam_stats_monitor_rejects_multiple_slot_definitions():
         )
 
 
+def test_beam_stats_monitor_rejects_unfilled_slots():
+    with pytest.raises(ValueError, match='unfilled slots'):
+        xt.BeamStatsMonitor(filled_slots=[0, 1], selected_slots=[2],
+                            bunch_spacing_zeta=4., stats=['num_particles'])
+
+
 def test_beam_stats_monitor_num_bunches_one_selects_bunch_mode():
     monitor = xt.BeamStatsMonitor(
         start_at_turn=0,
