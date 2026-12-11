@@ -225,6 +225,26 @@ def test_tpsa_line_track_matches_scalar_const_part():
     )
 
 
+def test_tpsa_roll_inside_solenoid():
+    particles = xtpsa.ParticlesTpsa(order=1, p0c=P0C, mass0=MASS0)
+    line = xt.Line(elements=[
+        xt.UniformSolenoid(length=1., ks=.1, edge_exit_active=False),
+        xt.Rotation(rot_s_rad=.37),
+    ])
+    line.config.XTRACK_MULTIPOLE_NO_SYNRAD = True
+    line.build_tracker(compile=False)
+    line.track(particles)
+
+    # In the symmetric solenoid gauge, ax = -ks*y/2 and ay = ks*x/2.
+    # On axis the constant parts vanish, but the derivatives do not.
+    ax = particles._local_series['ax']
+    ay = particles._local_series['ay']
+    np.testing.assert_allclose(ax.grad(), -.05 * np.asarray(particles.y.grad()),
+                               atol=1e-14, rtol=1e-13)
+    np.testing.assert_allclose(ay.grad(), .05 * np.asarray(particles.x.grad()),
+                               atol=1e-14, rtol=1e-13)
+
+
 def test_tpsa_element_track_matches_scalar_const_part():
     element_scalar = xt.Quadrupole(length=1.0, k1=0.1)
     part = _particle()

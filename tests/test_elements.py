@@ -322,6 +322,23 @@ def test_rotations_constructors_on_inconsistent_input(element_cls, args):
         element_cls(**args)
 
 
+@for_all_test_contexts
+def test_roll_rotates_vector_potential(test_context):
+    ctx2np = test_context.nparray_from_context_array
+    for angle in (.37, -.49, np.pi/2):
+        p = xt.Particles(_context=test_context, p0c=1e9,
+                         px=.1, py=.05, ax=.02, ay=-.03)
+        xt.Rotation(_context=test_context, rot_s_rad=angle).track(p)
+        rotation = np.array([[np.cos(angle), np.sin(angle)],
+                             [-np.sin(angle), np.cos(angle)]])
+        np.testing.assert_allclose(
+            [ctx2np(p.ax)[0], ctx2np(p.ay)[0]],
+            rotation @ [.02, -.03], rtol=1e-14, atol=1e-15)
+        np.testing.assert_allclose(
+            [ctx2np(p.kin_px)[0], ctx2np(p.kin_py)[0]],
+            rotation @ [.08, .08], rtol=1e-14, atol=1e-15)
+
+
 @pytest.mark.filterwarnings('ignore::FutureWarning')
 def test_rotation_against_legacy_rotations():
     rot = xt.Rotation(rot_s_rad=0.1, rot_x_rad=0.2, rot_y_rad=0.3)
