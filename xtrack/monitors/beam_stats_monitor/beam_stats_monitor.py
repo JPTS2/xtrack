@@ -1,3 +1,5 @@
+from math import prod
+
 import numpy as np
 import xobjects as xo
 
@@ -877,50 +879,56 @@ class BeamStatsMonitor(BeamElement):
         level = self._validated_level(
             level, slot=slot, slice_index=slice_index)
 
-        moments = self._moments_at_level(
-            level, moment_names=_moments_for_stat(stat))
-        out = self._compute_stat_from_moments(stat, moments, level=level)
-        if self.coasting and level == 'slice':
-            out = out[:, 0, :]
-
-        # Convert physical selectors to array indices. Scalar selectors keep
-        # a length-one axis until the final optional squeeze.
-        if turn is None:
-            turn_selector, turn_is_scalar = slice(None), False
-        else:
+        # Resolve the selectors before reading. Scalar selectors keep a
+        # length-one axis until the final optional squeeze.
+        turn_selector, turn_is_scalar = slice(None), False
+        if turn is not None:
             turn_selector, turn_is_scalar = self._turn_indices(turn)
-        out = self._apply_selector(out, turn_selector, axis=0)
 
-        slot_is_scalar = False
-        slice_is_scalar = False
+        slot_selector, slot_is_scalar = slice(None), False
+        if slot is not None:
+            slot_selector, slot_is_scalar = self._slot_indices(slot)
 
-        if level in ('bunch', 'slice') and not self.coasting:
-            if slot is None:
-                slot_selector, slot_is_scalar = slice(None), False
-            else:
-                slot_selector, slot_is_scalar = self._slot_indices(slot)
-            out = self._apply_selector(out, slot_selector, axis=1)
+        slice_selector, slice_is_scalar = slice(None), False
+        if slice_index is not None:
+            slice_selector = np.array([self._normalized_slice_index(slice_index)],
+                                      dtype=np.int64)
+            slice_is_scalar = True
 
-        if level == 'slice':
-            if slice_index is None:
-                slice_selector, slice_is_scalar = slice(None), False
-            else:
-                slice_selector = self._normalized_slice_index(slice_index)
-                slice_is_scalar = True
-            slice_axis = 1 if self.coasting else 2
-            out = self._apply_selector(out, slice_selector, axis=slice_axis)
+        selectors = (turn_selector, slot_selector, slice_selector)
+        selectors = selectors[:len(self._data_shape)]
+        data_slice, data_shape, remaining = _contiguous_moment_selection(
+            self._data_shape, selectors)
+        moments = self._moments_at_level(
+            level, moment_names=_moments_for_stat(stat),
+            data_slice=data_slice, data_shape=data_shape)
+        out = self._compute_stat_from_moments(stat, moments, level=level)
+        coasting = self.coasting
+        if coasting and level == 'slice':
+            out = out[:, 0, :]
+            remaining = (remaining[0], remaining[2])
+
+        # Apply selectors not consumed by the contiguous read, as before.
+        remaining = remaining[:out.ndim]
+        copied = False
+        for axis, selector in enumerate(remaining):
+            if not isinstance(selector, slice):
+                out = np.take(out, selector, axis=axis)
+                copied = True
+        if data_slice != slice(None) and not copied:
+            # Explicit selections return independent arrays.
+            out = out.copy()
 
         if not keepdims:
             squeeze_axes = []
             if turn_is_scalar:
                 squeeze_axes.append(0)
-            if (slot_is_scalar and level in ('bunch', 'slice')
-                    and not self.coasting):
+            if slot_is_scalar:
                 squeeze_axes.append(1)
             if slice_is_scalar:
-                squeeze_axes.append(1 if self.coasting else 2)
-            for axis in reversed(squeeze_axes):
-                out = np.squeeze(out, axis=axis)
+                squeeze_axes.append(1 if coasting else 2)
+            if squeeze_axes:
+                out = np.squeeze(out, axis=tuple(squeeze_axes))
 
         return out
 
@@ -1007,11 +1015,14 @@ class BeamStatsMonitor(BeamElement):
         indices = self._scalar_moment_indices(
             level, turn=turn, slot=slot, slice_index=slice_index)
 
+        selectors = [np.array([index], dtype=np.int64) for index in indices]
+        selectors.extend([slice(None)] * (len(self._data_shape) - len(selectors)))
+        data_slice, data_shape, _ = _contiguous_moment_selection(
+            self._data_shape, selectors)
         moments = self._moments_at_level(
-            level, moment_names=_COVARIANCE_READOUT_MOMENTS)
-        scalar_moments = {
-            name: np.asarray(value)[indices]
-            for name, value in moments.items()}
+            level, moment_names=_COVARIANCE_READOUT_MOMENTS,
+            data_slice=data_slice, data_shape=data_shape)
+        scalar_moments = {name: value.item() for name, value in moments.items()}
         sigma = self._covariance_matrix_from_moments(scalar_moments)
         num_particles = float(scalar_moments['num_particles'])
         if num_particles > 0:
@@ -1070,31 +1081,29 @@ class BeamStatsMonitor(BeamElement):
             start_at_turn + int(self._num_records) * int(self.every_n_turns))
         self.clear()
 
-    def _moments_at_level(self, level, *, moment_names=None):
+    def _moments_at_level(self, level, *, moment_names=None,
+                          data_slice=slice(None), data_shape=None):
         """
-        Return primitive moments reduced to the requested aggregation level.
+        Read a contiguous block of primitive moments, then aggregate.
 
-        If moment_names is None, return all recorded moments.
+        By default, read all recorded moments across the full frame.
         """
-        # Reshape the flat xobjects arrays to the monitor axes before any
-        # requested reduction to coarser levels.
-        if int(self._mode) == 0:
-            data_shape = (int(self._num_records),)
-        elif int(self._mode) == 1:
-            data_shape = (
-                int(self._num_records), int(self._num_selected_slots))
-        else:
-            data_shape = (
-                int(self._num_records), int(self._num_selected_slots),
-                int(self._num_slices))
-
         if moment_names is None:
             moment_names = self._moment_names
+        if data_shape is None:
+            data_shape = self._data_shape
+
         moments = {}
         for name in moment_names:
             field = _field_name_from_moment(name)
-            moments[name] = _to_nparray(
-                getattr(self.data, field)).reshape(data_shape)
+            array = getattr(self.data, field)
+            if data_slice == slice(None):
+                values = _to_nparray(array)
+            elif data_slice.start == data_slice.stop:
+                values = np.empty(0, dtype=float)
+            else:
+                values = _to_nparray(array[data_slice])
+            moments[name] = values.reshape(data_shape)
 
         if level == self.default_level:
             return moments
@@ -1306,16 +1315,44 @@ class BeamStatsMonitor(BeamElement):
             return -self.selected_slots * float(self._bunch_spacing_zeta)
         return np.asarray(0.0)
 
-    @staticmethod
-    def _apply_selector(array, selector, axis):
-        """
-        Apply a scalar/list/slice selector to one array axis.
-        """
+
+def _contiguous_moment_selection(shape, selectors):
+    """Return the flat slice, readout shape and remaining axis selectors.
+
+    Selectors are full-axis slices or one-dimensional arrays of valid indices.
+    """
+    if all(isinstance(sel, slice) for sel in selectors):
+        return slice(None), shape, selectors
+
+    # An empty selection requires no reads, regardless of the other axes.
+    if any(not isinstance(sel, slice) and len(sel) == 0 for sel in selectors):
+        shape = tuple(n if isinstance(sel, slice) else len(sel)
+                      for n, sel in zip(shape, selectors))
+        return slice(0, 0), shape, (slice(None),) * len(shape)
+
+    selected_shape = list(shape)
+    remaining = list(selectors)
+    first = 0
+    selected = False
+    # In C-order storage, narrow successive axes only while all preceding
+    # axes contain a single entry. Leave all later selectors for NumPy.
+    for axis, (length, selector) in enumerate(zip(shape, selectors)):
         if isinstance(selector, slice):
-            indices = [slice(None)] * array.ndim
-            indices[axis] = selector
-            return array[tuple(indices)]
-        return np.take(array, np.atleast_1d(selector), axis=axis)
+            if length == 1:
+                continue
+            break
+        if len(selector) > 1 and not np.all(np.diff(selector) == 1):
+            break
+        first += int(selector[0]) * prod(shape[axis+1:])
+        selected_shape[axis] = len(selector)
+        remaining[axis] = slice(None)
+        selected = True
+        if len(selector) > 1:
+            break
+
+    if not selected:
+        return slice(None), shape, selectors
+    return slice(first, first + prod(selected_shape)), tuple(selected_shape), tuple(remaining)
 
 
 def _range_index(values, value, name):

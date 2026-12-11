@@ -2062,3 +2062,33 @@ def test_beam_stats_monitor_physical_selectors(test_context):
     assert_equal(monitor.get('num_particles', turn=21), [0., 0.])
     with pytest.raises(ValueError):
         monitor.record_index(18)
+
+
+@for_all_test_contexts
+def test_beam_stats_monitor_selected_aggregation_matches_weighted_samples(test_context):
+    monitor = xt.BeamStatsMonitor(
+        _context=test_context, start_at_turn=5, stop_at_turn=9,
+        every_n_turns=2, filled_slots=[0, 7], selected_slots=[7, 0],
+        bunch_spacing_zeta=4., zeta_range=(-1., 1.), num_slices=2,
+        stats=['num_particles', 'mean_x', 'sigma_x'])
+    samples = np.arange(1., 9.).reshape(2, 2, 2) * 1e-3
+    weights = np.arange(1., 9.).reshape(2, 2, 2)
+    for field, values in [('num_particles', weights),
+                          ('sum_x', weights*samples),
+                          ('sum_x_x', weights*samples**2)]:
+        getattr(monitor.data, field)[:] = _to_context_array(test_context, values.ravel())
+
+    assert_allclose(monitor.get('mean_x', turn=[7, 5, 7], slot=[0, 7], slice_index=-1),
+                    samples[[1, 0, 1]][:, [1, 0], -1], rtol=1e-14)
+    assert_allclose(monitor.get('mean_x', turn=[5, 7], slot=[0, 7]),
+                    samples[:, [1, 0], :], rtol=1e-14)
+    mean = np.average(samples[1], weights=weights[1])
+    variance = np.average((samples[1] - mean)**2, weights=weights[1])
+    assert_allclose(monitor.get('mean_x', level='beam', turn=7), mean, rtol=1e-14)
+    assert_allclose(monitor.get('sigma_x', level='beam', turn=7), np.sqrt(variance),
+                    rtol=1e-13)
+    assert monitor.get('mean_x', turn=7, slot=0, slice_index=1, keepdims=True).shape == (1, 1, 1)
+    assert monitor.get('mean_x', turn=[]).shape == (0, 2, 2)
+    selected = monitor.get('num_particles', turn=7, slot=0, slice_index=-1)
+    monitor.clear()
+    assert selected == weights[1, 1, -1]
