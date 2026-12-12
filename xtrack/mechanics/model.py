@@ -28,7 +28,7 @@ from ..base_element import Replica
 from ..beam_elements.slice_base import _SliceBase
 from .sources import LiveValue, decode_source, encode_source, requires_time_series
 from .motion import (RigidMotion, COORDINATES, frozen_array, checked_times,
-                     sample_at)
+                     sample_at, _RecordValues, _ScalarMotionSamples)
 from .installation import RigidOffset
 from .tables import GROUND
 from .local_deformations import (
@@ -53,6 +53,7 @@ _FIELDS = (
 _GEOMETRY = ('length', 'angle', 'h', 'hxl', 'rot_s_rad')
 _WORLD_COLUMNS = ('X', 'Y', 'Z', 'theta', 'phi', 'psi')
 _SOLENOID_AXIS_FIELDS = ('x0', 'y0')
+_LOCAL_COMPONENTS = ('x', 'y', 's', 'pitch', 'yaw', 'roll')
 
 
 def _support_input(supports):
@@ -534,7 +535,8 @@ class MechanicalTimeSeries:
     Values are read-only (time, target, 6) arrays in metres and survey radians.
     Reuse this object for matched comparisons. replay_modes reports source
     evaluation, linear interpolation, or previous-sample hold for each binding.
-    All replay is bounded by the supplied record.
+    All replay is bounded by the supplied record. Accessing values for a
+    generated scalar source expands its single stored component on demand.
     """
 
     def __setattr__(self, name, value):
@@ -553,7 +555,8 @@ class MechanicalTimeSeries:
             raise ValueError(
                 'Time series channels must name existing prescribed source bindings'
             )
-        arrays = {name: frozen_array(value) for name, value in values.items()}
+        arrays = {name: value if isinstance(value, _ScalarMotionSamples) else frozen_array(value)
+                  for name, value in values.items()}
         if any(
             value.shape != (len(times), len(manager.sources[name].targets), 6)
             for name, value in arrays.items()
@@ -562,6 +565,9 @@ class MechanicalTimeSeries:
                 'Time series values must have shape (times, source targets, 6)'
             )
         for name, value in arrays.items():
+            if isinstance(value, _ScalarMotionSamples):
+                # Generated scalar bindings already constrain transverse-only bodies.
+                continue
             manager.sources[name]._check_transverse(value)
         self._manager = ref(manager)
         self._revision = manager._revision
@@ -580,13 +586,43 @@ class MechanicalTimeSeries:
         }
         self.body_frames = manager._record_body_frames()
         self.time_s = times
-        self.values = MappingProxyType(arrays)
+        self._samples = MappingProxyType(arrays)
+        self.values = _RecordValues(self._samples)
         if interpolation not in ('linear', 'previous'):
             raise ValueError('Use linear or previous replay for supplied samples')
         self._providers = MappingProxyType(dict(_providers or {}))
         self.replay_modes = MappingProxyType({
             name: 'source' if name in self._providers else interpolation for name in arrays
         })
+
+    def _slice_samples(self, samples):
+        """Keep a contiguous interval of immutable samples and its replay law."""
+        if not isinstance(samples, slice):
+            raise TypeError('Select motion samples with a slice')
+        start, stop, step = samples.indices(len(self.time_s))
+        if step != 1 or stop - start < 2:
+            raise ValueError('Select at least two contiguous motion samples')
+        samples = slice(start, stop)
+        arrays = {
+            name: value._slice(samples) if isinstance(value, _ScalarMotionSamples) else value[samples]
+            for name, value in self._samples.items()
+        }
+        out = object.__new__(type(self))
+        stored = MappingProxyType(arrays)
+        out.__dict__.update(self.__dict__, time_s=self.time_s[samples],
+                            _samples=stored, values=_RecordValues(stored))
+        return out
+
+    def _sample_blocks(self, name):
+        """Yield canonical dense bytes in blocks for evidence digests."""
+        samples = self._samples[name]
+        if not isinstance(samples, _ScalarMotionSamples):
+            yield samples
+            return
+        # Read one epoch even if it exceeds the nominal scratch budget.
+        epochs = max(1, (1024**2) // (samples.shape[1] * 6 * np.dtype(float).itemsize))
+        for start in range(0, len(self.time_s), epochs):
+            yield samples[start:start + epochs]
 
     def _check_time(self, time_s):
         if time_s < self.time_s[0] or time_s > self.time_s[-1]:
@@ -600,7 +636,7 @@ class MechanicalTimeSeries:
         name = binding.name
         provider = self._providers.get(name)
         if provider is None:
-            return sample_at(self.time_s, self.values[name], time_s,
+            return sample_at(self.time_s, self._samples[name], time_s,
                              interpolation=self.replay_modes[name], selection=selection,
                              time_s_error=time_s_error)
         self._check_time(time_s)
@@ -610,7 +646,7 @@ class MechanicalTimeSeries:
         knot = np.searchsorted(self.time_s, time_s)
         if (time_s_error == 0. and knot < len(self.time_s)
                 and time_s == self.time_s[knot]):
-            return self.values[name][knot, selection]
+            return self._samples[name][knot, selection]
         if type(provider) is RigidMotion:
             return sample_at(provider.time_s, provider.values, time_s, selection=selection,
                              time_s_error=time_s_error)
@@ -635,7 +671,7 @@ class MechanicalTimeSeries:
         rotation = np.broadcast_to(np.eye(3), (len(self.time_s), 3, 3)).copy()
         for name, targets in self._targets.items():
             if body in targets:
-                current = self.values[name][:, targets.index(body)]
+                current = self._samples[name][:, targets.index(body)]
                 values[:, :3] += current[:, :3]
                 if np.any(current[:, 3:]):
                     from scipy.spatial.transform import Rotation
@@ -1221,7 +1257,8 @@ class MechanicsManager:
         self._invalidate_source_edit(name)
         return binding
 
-    def _evaluate_source(self, binding, time_s, *, positions=None, provider=None, time_s_error=0.):
+    def _evaluate_source(self, binding, time_s, *, positions=None, provider=None,
+                         time_s_error=0., compact_scalar=False):
         if positions is None:
             positions = self._receivers(binding)
         source = binding.source if provider is None else provider
@@ -1248,7 +1285,6 @@ class MechanicsManager:
             binding._check_transverse(values)
             # Providers may reuse their own buffer for the next binding.
             return np.array(values, copy=True)
-        output = np.zeros((len(time_s), len(binding.targets), 6))
         if frame == 'world':
             if values.shape != (len(time_s), len(positions), 3):
                 raise ValueError('World source must return shape (times, receivers, 3)')
@@ -1259,9 +1295,13 @@ class MechanicsManager:
             raise ValueError(
                 'Scalar local source must return shape (times, targets) or (times,)'
             )
-        output[
-            ..., ('x', 'y', 's', 'pitch', 'yaw', 'roll').index(binding.component)
-        ] = values
+        component = _LOCAL_COMPONENTS.index(binding.component)
+        if compact_scalar:
+            # Own the provider's samples now. It may reuse its buffer on the
+            # next binding, and a broadcast view must not alias provider state.
+            return _ScalarMotionSamples(frozen_array(values), component)
+        output = np.zeros((len(time_s), len(binding.targets), 6))
+        output[..., component] = values
         return output
 
     def _sinusoids(self, binding, selected):
@@ -1461,7 +1501,8 @@ class MechanicsManager:
             return self._world_plan(binding.targets).receivers
         return np.array([self._bodies[name]._nominal[:3, 3] for name in binding.targets])
 
-    def compute_time_series(self, *, time_s, disabled_sources=(), interpolation='auto'):
+    def compute_time_series(self, *, time_s, disabled_sources=(), interpolation='auto',
+                            _sampled_scalars=None):
         """Compute reusable prescribed motion at explicit times [s], on the host.
 
         Live bindings are omitted, never frozen into a historical record.
@@ -1489,14 +1530,30 @@ class MechanicsManager:
             name: binding for name, binding in self.sources.items()
             if not binding.live and name not in mask
         }
+        # A simulator can bring externally sampled scalar data, for example
+        # a disturbance whose random streams are keyed by receiver names.
+        supplied = {}
+        for name, samples in (_sampled_scalars or {}).items():
+            binding = prescribed.get(name)
+            if binding is None or binding.component is None:
+                raise ValueError(f'{name}: select an included prescribed scalar binding')
+            data = frozen_array(samples)
+            if data.shape != (len(times), len(binding.targets)):
+                raise ValueError(f'{name}: scalar samples must have shape (times, targets)')
+            supplied[name] = _ScalarMotionSamples(data, _LOCAL_COMPONENTS.index(binding.component))
         values, providers = {}, {}
         for name, binding in prescribed.items():
+            if name in supplied:
+                values[name] = supplied[name]
+                continue
             positions = self._receivers(binding)
             provider = (prepare_source_replay(binding.source, times, positions)
                         if interpolation == 'auto' else None)
             if provider is not None:
                 providers[name] = provider
-            values[name] = self._evaluate_source(binding, times, positions=positions, provider=provider)
+            values[name] = self._evaluate_source(
+                binding, times, positions=positions, provider=provider, compact_scalar=True,
+            )
         return MechanicalTimeSeries(
             self, times, values, _providers=providers,
             interpolation='previous' if interpolation == 'previous' else 'linear',

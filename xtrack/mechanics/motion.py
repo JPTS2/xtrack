@@ -4,6 +4,7 @@
 # ######################################### #
 """Bounded host motion records and rigid support-contact reconstruction."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -48,6 +49,50 @@ def frozen_array(value):
     if not np.all(np.isfinite(array)):
         raise ValueError('Motion samples must be finite')
     return np.frombuffer(array.tobytes(), dtype=float).reshape(array.shape)
+
+
+@dataclass(frozen=True)
+class _ScalarMotionSamples:
+    """One stored component of a generated (time, target, 6) record."""
+
+    samples: np.ndarray
+    component: int
+
+    @property
+    def shape(self):
+        return self.samples.shape + (6,)
+
+    def __getitem__(self, selection):
+        selected = self.samples[selection]
+        dense = np.zeros(selected.shape + (6,))
+        dense[..., self.component] = selected
+        return dense
+
+    def _slice(self, samples):
+        return _ScalarMotionSamples(self.samples[samples], self.component)
+
+
+@dataclass(frozen=True, eq=False)
+class _RecordValues(Mapping):
+    """Public read-only dense arrays, expanded on demand for scalar records."""
+
+    _samples: Mapping
+
+    def __getitem__(self, name):
+        samples = self._samples[name]
+        if isinstance(samples, _ScalarMotionSamples):
+            dense = samples[:]
+            return np.frombuffer(dense.tobytes(), dtype=dense.dtype).reshape(dense.shape)
+        return samples
+
+    def __contains__(self, name):
+        return name in self._samples
+
+    def __iter__(self):
+        return iter(self._samples)
+
+    def __len__(self):
+        return len(self._samples)
 
 
 def checked_scalar(value, name):

@@ -125,10 +125,11 @@ class AppliedSourceHistory:
         if self.prescribed_record is not None:
             record = self.prescribed_record
             digest = hashlib.sha256(memoryview(record.time_s).cast('B'))
-            for name, values in record.values.items():
+            for name in record.values:
                 digest.update(name.encode())
                 digest.update(record.replay_modes[name].encode())
-                digest.update(memoryview(values).cast('B'))
+                for values in record._sample_blocks(name):
+                    digest.update(memoryview(values).cast('B'))
             prescribed = dict(
                 time_start_s=float(record.time_s[0]),
                 time_stop_s=float(record.time_s[-1]),
