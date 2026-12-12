@@ -47,7 +47,6 @@ def _mode_angles(frequency, time_s, *, time_s_error=0., origin=0.):
     return angle
 
 
-
 def _sine_phase(frequency, time_s, phase, delay=0.):
     """Evaluate spectral lines with a bounded phase at large physical times."""
     time_s = np.asarray(time_s, dtype=float)
@@ -1335,6 +1334,11 @@ class RayleighWaveField:
     and Z. No depth attenuation or structural response is inferred.
     seed and n_modes specify one continuous realization independently
     of receiver order, subsets and time chunks.
+
+    spatial_tolerance_m opts into a prepared, memory-bounded spatial
+    interpolant for suitable bands. It bounds the interpolation remainder
+    in world displacement [m], before support projection and roundoff.
+    None retains direct evaluation. No modes or temporal samples are removed.
     """
 
     frequency_hz: tuple
@@ -1344,10 +1348,23 @@ class RayleighWaveField:
     ellipticity: float | tuple = 0.
     interpolation: str = 'linear'
     n_modes: int = 2048
+    spatial_tolerance_m: float | None = None
+    spatial_cache_bytes: int = 384 * 1024**2
     frame = 'world'
     unit = 'm'
 
     def __post_init__(self):
+        if self.spatial_tolerance_m is not None:
+            tolerance = checked_scalar(self.spatial_tolerance_m, 'spatial_tolerance_m')
+            if tolerance <= 0.:
+                raise ValueError('spatial_tolerance_m must be positive')
+            object.__setattr__(self, 'spatial_tolerance_m', tolerance)
+        if (isinstance(self.spatial_cache_bytes, bool)
+                or not isinstance(self.spatial_cache_bytes, (int, np.integer))
+                or self.spatial_cache_bytes < 0):
+            raise ValueError('spatial_cache_bytes must be a nonnegative integer')
+        object.__setattr__(self, 'spatial_cache_bytes', int(self.spatial_cache_bytes))
+        object.__setattr__(self, '_spatial_plan', None)
         if np.ndim(self.density) != 1:
             raise ValueError('RayleighWaveField requires a scalar vertical PSD')
         specification = PSD(
@@ -1407,14 +1424,31 @@ class RayleighWaveField:
         coefficients.flags.writeable = False
         return _RayleighWaveReceivers(self._frequencies, coefficients)
 
-    def evaluate(self, time_s, positions_m):
+    def _spatial_evaluator(self, positions_m):
+        from .rayleigh import RayleighSpatialPlan
+
+        plan = self._spatial_plan
+        if plan is None or not np.array_equal(plan.positions, positions_m):
+            plan = RayleighSpatialPlan(self, positions_m,
+                                       tolerance_m=self.spatial_tolerance_m,
+                                       max_bytes=self.spatial_cache_bytes)
+            object.__setattr__(self, '_spatial_plan', plan)
+        return plan
+
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
         positions = np.asarray(positions_m)
+        if self.spatial_tolerance_m is not None:
+            return self._spatial_evaluator(positions).evaluate(
+                time_s, positions, time_s_error=time_s_error)
         # Complex phase plus three complex coefficients per mode and receiver.
         chunk = max(1, _SPECTRAL_RECEIVER_SCRATCH_BYTES // (64*self.n_modes))
         values = np.empty((len(time_s), len(positions), 3))
+        phase = np.exp(1j*_mode_angles(self._frequencies, time_s, time_s_error=time_s_error))
         for start in range(0, len(positions), chunk):
             selected = positions[start:start+chunk]
-            values[:, start:start+chunk] = self._prepare_receivers(selected).evaluate(time_s, selected)
+            coefficients = self._prepare_receivers(selected).coefficients
+            values[:, start:start+chunk] = (phase @ coefficients.reshape(self.n_modes, -1)).imag.reshape(
+                len(time_s), len(selected), 3)
         return values
 
 
@@ -1425,8 +1459,8 @@ class _RayleighWaveReceivers:
     frame = 'world'
     unit = 'm'
 
-    def evaluate(self, time_s, positions_m):
-        phase = np.exp(2j*np.pi*np.asarray(time_s)[:, None]*self.frequencies)
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
+        phase = np.exp(1j*_mode_angles(self.frequencies, time_s, time_s_error=time_s_error))
         values = phase @ self.coefficients.reshape(len(self.frequencies), -1)
         return values.imag.reshape(len(time_s), len(positions_m), 3)
 
@@ -1697,7 +1731,7 @@ def sinusoid_terms(source, positions_m):
     return None
 
 
-def prepare_spectral_receivers(source, positions):
+def prepare_spectral_receivers(source, positions, *, max_bytes=None):
     """Prepare immutable continuous-field receiver coefficients once per run."""
 
     def prepare(node, receivers):
@@ -1710,8 +1744,14 @@ def prepare_spectral_receivers(source, positions):
                 return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
             return prepared
         if type(continuous) is RayleighWaveField:
+            if continuous.spatial_tolerance_m is not None:
+                return continuous._spatial_evaluator(receivers)
+            if max_bytes is not None and continuous.n_modes*len(receivers)*3*16 > max_bytes:
+                return node
             return continuous._prepare_receivers(receivers)
         if isinstance(continuous, (_JointCSDModeField, _ScalarModeField)):
+            if max_bytes is not None and len(continuous._frequencies)*len(receivers)*6*16 > max_bytes:
+                return node
             prepared = continuous._prepare_receivers(receivers)
             if isinstance(node, PSD) and node.region_center_m is not None:
                 return _SpatialGainReplay(prepared, node._spatial_gain(receivers))

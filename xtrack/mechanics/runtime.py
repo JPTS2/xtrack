@@ -35,6 +35,29 @@ FIELDS = (
 )
 
 
+# A dense preparation can require several copies of the six-channel array.
+# Large sources use the bounded host evaluator, not reference lowering.
+_NATIVE_SPECTRAL_BYTES = 64 * 1024**2
+
+
+def _native_spectral_fits(source, n_targets, budget):
+    from .sources import _source_children
+
+    children = _source_children(source)
+    if children:
+        return all(_native_spectral_fits(child, n_targets, budget // len(children))
+                   for child in children)
+    if getattr(source, 'spatial_tolerance_m', None) is not None:
+        return False
+    modes = getattr(source, 'n_modes', None)
+    if modes is None:
+        frequencies = getattr(source, '_frequencies', getattr(source, 'frequency_hz', ()))
+        modes = np.size(frequencies)
+    if not isinstance(modes, (int, np.integer)):
+        return False
+    return modes * n_targets * 6 * 16 <= budget
+
+
 @dataclass(frozen=True)
 class _ConsumedSource:
     name: str
@@ -264,7 +287,7 @@ class PreparedMechanics:
         self._dispatch_record = object()
         self._dispatch_values = None
         self._spectral_receivers = {}
-        self._prepare_dispatch(None)
+        self._prepare_dispatch(self.view._time_series)
         self._source_modes = source_modes
 
     def refresh_sources(self):
@@ -301,7 +324,9 @@ class PreparedMechanics:
         for item in self.sources:
             binding = item.binding
             sinusoids = None
-            if not binding.live and (item.name not in recorded or item.name in exact):
+            if (not binding.live and (item.name not in recorded or item.name in exact)
+                    and _native_spectral_fits(binding.source, len(item.selected),
+                                              max(0, _NATIVE_SPECTRAL_BYTES-16*coefficient_count))):
                 sinusoids = self.manager._sinusoids(binding, item.selected)
             if sinusoids is None:
                 self.host_sources.append(item)
@@ -481,16 +506,16 @@ class PreparedMechanics:
                     provider = time_series._providers[name] if exact else source
                     # Host coefficients, fixed in size and independent of track duration.
                     self._spectral_receivers[name] = prepare_spectral_receivers(
-                        provider, item.positions)
+                        provider, item.positions, max_bytes=_NATIVE_SPECTRAL_BYTES)
                 spectral = self._spectral_receivers[name]
             if spectral is not None:
                 values = self.manager._evaluate_source(
                     binding, np.array([time_s]), positions=item.positions,
-                    provider=spectral,
+                    provider=spectral, time_s_error=time_s_error,
                 )[0]
             elif recorded:
                 values = time_series._sample(
-                    binding, time_s, positions=item.positions,
+                    binding, time_s, positions=item.positions, time_s_error=time_s_error,
                 )
             elif requires_time_series(source):
                 raise ValueError(
@@ -500,7 +525,7 @@ class PreparedMechanics:
                 values = sample_at(source.time_s, source.values, time_s)
             else:
                 values = self.manager._evaluate_source(
-                    binding, np.array([time_s]), positions=item.positions,
+                    binding, np.array([time_s]), positions=item.positions, time_s_error=time_s_error,
                 )[0]
             if (
                 values.shape != (len(binding.targets), 6)

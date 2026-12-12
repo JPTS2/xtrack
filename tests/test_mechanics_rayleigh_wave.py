@@ -109,7 +109,8 @@ def test_rayleigh_single_direction_time_and_replay(monkeypatch, ellipticity):
     expected = np.einsum('tf,frc->trc', np.exp(2j*np.pi*times[:, None]*f), c).imag
     np.testing.assert_allclose(actual, expected, atol=1e-20)
     prepared = prepare_spectral_receivers(field, positions)
-    np.testing.assert_array_equal(actual, prepared.evaluate(times, positions))
+    np.testing.assert_allclose(actual, prepared.evaluate(times, positions),
+                               rtol=0, atol=1e-20)
     restored = decode_source(json.loads(json.dumps(encode_source(field))))
     np.testing.assert_array_equal(actual, restored.evaluate(times, positions))
     np.testing.assert_allclose(actual[:, [2, 0]], field.evaluate(times, positions[[2, 0]]),
@@ -172,3 +173,58 @@ def test_rayleigh_support_response_composition_and_record():
     copied = xt.Environment().mechanics
     copied.from_dict(json.loads(json.dumps(mech.to_dict())))
     np.testing.assert_allclose(copied.get_body_poses(time_s=0.)['left'].XYZ, poses['left'].XYZ)
+
+
+def test_prepared_rayleigh_field_preserves_arbitrary_support_response():
+    from dataclasses import replace
+
+    env = xt.Environment()
+    manager = env.mechanics
+    layouts = [
+        dict(x=[0.], y=[-.5], s=[0.], contact_width=.1),
+        dict(x=[-.4, .4], y=[-.5, -.6], s=[-.3, .6], contact_width=[.1, .2]),
+        dict(x=[-.4, .3, .1], y=[-.3, -.5, -.4], s=[-.2, -.4, .7],
+             contact_width=.1),
+    ]
+    names = []
+    for i in range(90):
+        name = f'g{i}'
+        names.append(name)
+        manager.new_girder(name, at=xt.Frame.from_survey_angles(
+            X=50.*np.sin(i), Z=50.*np.cos(i), theta=.1*i), supports=layouts[i % 3])
+    source = M.RayleighWaveField([.01, .1, .4, 20.], [1e-10, 1e-11, 1e-13, 1e-17],
+                                 42, 1000., .7, n_modes=2048)
+    fast = replace(source, spatial_tolerance_m=1e-13)
+    plan = manager._world_plan(tuple(names))
+    positions = plan.receivers
+    times = np.array([.153, .1533, 86399.])
+    expected = source.evaluate(times, positions)
+    actual = fast.evaluate(times, positions)
+    prepared = fast._spatial_plan
+    assert prepared.bands
+    assert sum(len(band.modes) for band in prepared.bands) + len(prepared.direct_modes) == source.n_modes
+    np.testing.assert_allclose(actual, expected, atol=1e-13, rtol=0.)
+    expected_response = plan.apply(expected)
+    actual_response = plan.apply(actual)
+    # The field error is amplified by the support fit, whose rows have
+    # different physical units. Derive the bound for each body/coordinate.
+    amplification = np.array([np.abs(op.matrix).sum(axis=(1, 2)) for op in plan.operators])
+    assert np.all(np.abs(actual_response-expected_response) <= 1e-13*amplification)
+    fast.evaluate(times[:1], positions)
+    assert fast._spatial_plan is prepared
+    fallback = replace(fast, spatial_cache_bytes=0)
+    np.testing.assert_allclose(fallback.evaluate(times, positions), expected, atol=1e-18, rtol=0.)
+    assert not fallback._spatial_plan.bands
+    assert fallback._spatial_plan.direct_basis is None
+
+
+def test_large_epoch_mode_phase_retains_clock_residual():
+    from fractions import Fraction
+    from xtrack.mechanics.sources import _mode_angles
+
+    frequency = 137.123456789
+    high, low = 86400., 2e-12
+    cycles = Fraction.from_float(frequency) * (Fraction.from_float(high) + Fraction.from_float(low))
+    expected = 2*np.pi*float(cycles-round(cycles))
+    actual = _mode_angles([frequency], [high], time_s_error=low)[0, 0]
+    assert actual == pytest.approx(expected, abs=2e-15, rel=0.)

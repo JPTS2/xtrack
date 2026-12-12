@@ -511,6 +511,33 @@ def test_shared_phasors_and_zero_analytic_sources(test_context):
     np.testing.assert_array_equal(alignment(line), expected)
 
 
+def test_large_spectral_source_and_held_record_do_not_prepare_dense_native_rows(monkeypatch):
+    from xtrack.mechanics import runtime as runtime_module
+
+    env, line = make_line(xo.ContextCpu())
+    mech = env.mechanics
+    source = xt.mechanics.RayleighWaveField([.01, 10.], [1e-12, 1e-15], 42, 1000., n_modes=128)
+    mech.add_source('ground', source, targets='floor')
+    record = mech.compute_time_series(time_s=[0., 1.], interpolation='previous')
+    line.mechanics.enable_vibrations(time_series=record, backend='compiled')
+    def unexpected(*args, **kwargs):
+        pytest.fail('Dense analytic coefficients were prepared despite held record or memory budget')
+    monkeypatch.setattr(mech, '_sinusoids', unexpected)
+    runtime = PreparedMechanics(line.mechanics)
+    assert not runtime.native_sources
+    runtime.apply(.2, record)
+    runtime.finish()
+    monkeypatch.setattr(runtime_module, '_NATIVE_SPECTRAL_BYTES', 0)
+    line.mechanics.enable_vibrations(backend='compiled')
+    runtime = PreparedMechanics(line.mechanics)
+    assert not runtime.native_sources
+    runtime.apply(.2)
+    runtime.finish()
+    actual = alignment(line)
+    line.mechanics.apply(time_s=.2)
+    np.testing.assert_allclose(actual, alignment(line), atol=3e-17, rtol=2e-14)
+
+
 @for_all_test_contexts
 def test_rayleigh_tracking_clock_and_applied_history(test_context):
     env, line = make_line(test_context)

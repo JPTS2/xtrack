@@ -568,11 +568,11 @@ class MechanicalTimeSeries:
         if time_s < self.time_s[0] or time_s > self.time_s[-1]:
             raise ValueError('Requested time lies outside the computed motion record')
 
-    def _sample(self, binding, time_s, *, positions=None, selection=slice(None)):
+    def _sample(self, binding, time_s, *, positions=None, selection=slice(None), time_s_error=0.):
         from .sources import ATLGroundMotion
 
         if type(binding.source) is ATLGroundMotion:
-            binding.source._check_time(time_s)
+            binding.source._check_time(time_s, time_s_error)
         name = binding.name
         provider = self._providers.get(name)
         if provider is None:
@@ -583,6 +583,7 @@ class MechanicalTimeSeries:
             return sample_at(provider.time_s, provider.values, time_s, selection=selection)
         values = self._manager()._evaluate_source(
             binding, np.array([time_s]), positions=positions, provider=provider,
+            time_s_error=time_s_error,
         )
         return values[0, selection]
 
@@ -1191,11 +1192,17 @@ class MechanicsManager:
         self._invalidate_source_edit(name)
         return binding
 
-    def _evaluate_source(self, binding, time_s, *, positions=None, provider=None):
+    def _evaluate_source(self, binding, time_s, *, positions=None, provider=None, time_s_error=0.):
         if positions is None:
             positions = self._receivers(binding)
         source = binding.source if provider is None else provider
-        values = np.asarray(source.evaluate(time_s=time_s, positions_m=positions))
+        from .sources import ATLGroundMotion, RayleighWaveField, _RayleighWaveReceivers
+        from .rayleigh import RayleighSpatialPlan
+
+        kwargs = (dict(time_s_error=time_s_error)
+                  if type(source) in (ATLGroundMotion, RayleighWaveField,
+                                      _RayleighWaveReceivers, RayleighSpatialPlan) else {})
+        values = np.asarray(source.evaluate(time_s=time_s, positions_m=positions, **kwargs))
         if np.iscomplexobj(values) or not np.all(np.isfinite(values)):
             raise ValueError(
                 f'{binding.name}: source must return finite real displacement'
