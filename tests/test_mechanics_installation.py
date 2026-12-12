@@ -15,13 +15,30 @@ def test_installation_cases_replace_only_named_bodies():
     second = xt.mechanics.InstallationErrors('magnet', [[0., .7e-6, 0., 0., 0., 0.]])
     first.apply(mech)
     assert mech.get_body_poses()['magnet'].Y == pytest.approx(3.3e-6)
+    retained = magnet.installation
     second.apply(mech)
+    assert magnet.installation is retained
     assert girder.installation.shift_y == 2e-6
     assert magnet.installation.shift_y == .7e-6
     assert magnet.installation.rot_s_rad == 0.
     assert mech.get_body_poses()['magnet'].Y == pytest.approx(3.7e-6)
     second.apply(mech)
     assert mech.get_body_poses()['magnet'].Y == pytest.approx(3.7e-6)
+
+
+def test_installation_case_does_not_modify_shared_input_offset():
+    mech = xt.Environment().mechanics
+    first = mech.new_body('first', at=xt.Frame())
+    second = mech.new_body('second', at=xt.Frame())
+    other = mech.new_body('other', at=xt.Frame())
+    shared = xt.mechanics.RigidOffset(shift_y=1e-6)
+    first.installation = second.installation = other.installation = shared
+    xt.mechanics.InstallationErrors(
+        ('first', 'second'), [[0., 2e-6, 0., 0., 0., 0.], [0., 3e-6, 0., 0., 0., 0.]]
+    ).apply(mech)
+    assert first.installation.shift_y == 2e-6
+    assert second.installation.shift_y == 3e-6
+    assert other.installation.shift_y == shared.shift_y == 1e-6
 
 
 @pytest.mark.parametrize('use_fiducials', [False, True])

@@ -59,18 +59,35 @@ class InstallationErrors:
         """Replace all six installation coordinates of the named bodies.
 
         Unnamed bodies, deliberate alignment and dynamic sources are unchanged.
-        Coordinates refer to each body's existing anchor and carried frame.
+        Each selected body detaches from an offset shared with another body in
+        this manager. Coordinates refer to its existing anchor and carried frame.
         Call manager.apply to update the tracking fields.
         """
         if not set(self.names).issubset(manager.bodies):
             raise ValueError('Installation case contains unknown bodies')
         from .model import _check_transverse_values
 
+        updates = []
         for name, values in zip(self.names, self.values):
-            _check_transverse_values(manager[name], values)
-        for name, values in zip(self.names, self.values):
-            for field, value in zip(COORDINATES, values):
-                setattr(manager[name].installation, field, value)
+            body = manager[name]
+            _check_transverse_values(body, values)
+            updates.append((body, body.installation, values))
+        if not updates:
+            return
+
+        # Preserve handles to an unshared offset. Capture ownership before
+        # writing so multiple selected bodies sharing an offset all detach.
+        owner_counts = dict.fromkeys((id(offset) for _, offset, _ in updates), 0)
+        for body in manager.bodies.values():
+            key = id(body.installation)
+            if key in owner_counts:
+                owner_counts[key] += 1
+        for body, offset, values in updates:
+            if owner_counts[id(offset)] > 1:
+                body.installation = RigidOffset(*values)
+            else:
+                for field, value in zip(COORDINATES, values):
+                    setattr(offset, field, value)
 
     def corrected(self, correction):
         """Return a new static case without changing the as-installed record.
