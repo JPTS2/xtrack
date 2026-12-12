@@ -362,6 +362,56 @@ def test_cached_runtime_refreshes_installation_and_allows_explicit_inspection():
                                    atol=3e-17, rtol=2e-14)
 
 
+def test_prepared_point_reuses_plan_and_keeps_reference_as_oracle():
+    env, line = make_case(xo.ContextCpu())
+    view = line.mechanics
+    view.apply(time_s=.3, backend='reference')
+    def values():
+        return np.array([[getattr(line.element_dict[a['element']], f) for f in FIELDS]
+                         for a in view._attachments.values()])
+    expected = values()
+    frozen = view.freeze_at(time_s=.3, backend='compiled')
+    np.testing.assert_allclose(values(), expected, atol=3e-17, rtol=2e-14)
+    assert frozen.element_poses
+    runtime = view._point_runtime
+    env.mechanics['girder'].installation.shift_y += 1e-6
+    view.apply(time_s=.6, backend='reference')
+    expected = values()
+    receipt = view.freeze_at(time_s=.6, backend='compiled', diagnostics=False)
+    assert view._point_runtime is runtime
+    assert not receipt.element_poses and not receipt.static_case and receipt.pipe_table is None
+    np.testing.assert_allclose(values(), expected, atol=3e-17, rtol=2e-14)
+    env.mechanics.apply(time_s=.6, backend='compiled')
+    assert view._point_runtime is runtime
+    np.testing.assert_allclose(values(), expected, atol=3e-17, rtol=2e-14)
+
+
+def test_prepared_environment_point_samples_joint_live_binding_once():
+    env = xt.Environment()
+    for i in range(2):
+        env.new(f'q{i}', xt.Quadrupole, length=.5, k1=.1)
+        line = env.new_line(name=f'line{i}', components=[f'q{i}'])
+        line.mechanics.set_reference_frame(xt.Frame().translate_s(float(i)))
+        line.mechanics.new_girder(f'g{i}', elements=[f'q{i}'])
+    # Both trackers must use the same environment buffer, otherwise building
+    # the second tracker invalidates the first one.
+    env.discard_trackers()
+    env['line0'].build_tracker(_context=xo.ContextCpu())
+    env['line1'].build_tracker(_buffer=env['line0']._buffer)
+    class Held:
+        frame = 'body_local'
+        unit = 'm'
+        calls = 0
+        def evaluate(self, time_s, positions_m):
+            self.calls += 1
+            return np.tile([1e-6, 2e-6], (len(time_s), 1))
+    source = Held()
+    env.mechanics.add_source('held', source, targets=['g0', 'g1'], live=True)
+    env.mechanics.apply(time_s=.1, backend='compiled')
+    assert source.calls == 1
+    np.testing.assert_allclose([env['q0'].shift_y, env['q1'].shift_y], [1e-6, 2e-6], rtol=0., atol=1e-20)
+
+
 def test_prepared_runtime_survives_frozen_tracking_windows(monkeypatch):
     line = xt.Line(elements={'q': xt.Quadrupole(length=.5, k1=.1)})
     line.set_particle_ref('proton', p0c=7e12)

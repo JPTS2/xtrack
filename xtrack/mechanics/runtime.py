@@ -34,7 +34,6 @@ FIELDS = (
     'rot_shift_anchor',
 )
 
-
 # A dense preparation can require several copies of the six-channel array.
 # Large sources use the bounded host evaluator, not reference lowering.
 _NATIVE_SPECTRAL_BYTES = 64 * 1024**2
@@ -81,7 +80,7 @@ def has_fixed_reference(tracker):
 class PreparedMechanics:
     """One current-pose buffer, never an implicit entire-run cache."""
 
-    def __init__(self, view, *, guard=None):
+    def __init__(self, view, *, guard=None, prepare_sources=True):
         from .model import _check_transverse_values
 
         self.view = view
@@ -199,7 +198,10 @@ class PreparedMechanics:
         )
         self.input = np.zeros((n, 12))
         self.dynamic_local = array(self.input.ravel())
-        self._configure_sources()
+        self._source_modes = None
+        self._point_mask = None
+        if prepare_sources:
+            self._configure_sources()
         self.n_relative = len(relative_pairs)
         self.bodyout = self.context.zeros((n + self.n_relative) * 12, dtype=np.float64)
         if self.n_relative:
@@ -254,13 +256,15 @@ class PreparedMechanics:
 
         self.guard = GeometryGuard(view) if guard is None else guard
 
-    def _configure_sources(self):
+    def _configure_sources(self, *, point_mask=None, time_series=None):
         """Refresh source selection independently of the geometry and lowering plan."""
         source_modes = self._current_source_modes()
-        self.disabled_sources = self.view._disabled_tracking_sources()
+        self.disabled_sources = (self.view._disabled_tracking_sources()
+                                 if point_mask is None else tuple(point_mask))
+        self._point_mask = point_mask
         self.sources = []
         for name, binding in self.manager.sources.items():
-            if not self.view._source_enabled(binding):
+            if name in self.disabled_sources:
                 continue
             selected = np.array(
                 [
@@ -287,7 +291,7 @@ class PreparedMechanics:
         self._dispatch_record = object()
         self._dispatch_values = None
         self._spectral_receivers = {}
-        self._prepare_dispatch(self.view._time_series)
+        self._prepare_dispatch(self.view._time_series if point_mask is None else time_series)
         self._source_modes = source_modes
 
     def refresh_sources(self):
@@ -306,7 +310,7 @@ class PreparedMechanics:
         exact = frozenset() if time_series is None else frozenset(
             name for name in recorded if time_series.replay_modes[name] == 'source'
         )
-        layout = (recorded, exact)
+        layout = (recorded, exact) if self._point_mask is None else ('point',)
         self._dispatch_record, self._dispatch_values = time_series, values
         if layout == self._dispatch_key:
             return
@@ -324,7 +328,8 @@ class PreparedMechanics:
         for item in self.sources:
             binding = item.binding
             sinusoids = None
-            if (not binding.live and (item.name not in recorded or item.name in exact)
+            if (self._point_mask is None and not binding.live
+                    and (item.name not in recorded or item.name in exact)
                     and _native_spectral_fits(binding.source, len(item.selected),
                                               max(0, _NATIVE_SPECTRAL_BYTES-16*coefficient_count))):
                 sinusoids = self.manager._sinusoids(binding, item.selected)
@@ -578,6 +583,10 @@ class PreparedMechanics:
         )
 
     def _apply_kernels(self):
+        self._calculate_bodies()
+        self._lower_current()
+
+    def _calculate_bodies(self):
         self.context.kernels.mechanics_body_update(
             n=len(self.names),
             paths_offsets=self.paths_offsets,
@@ -595,6 +604,8 @@ class PreparedMechanics:
                 bodyout=self.bodyout,
                 first_output=len(self.names),
             )
+
+    def _lower_current(self):
         if self.attachments:
             self.context.kernels.mechanics_lower(
                 n=len(self.attachments),
@@ -629,6 +640,55 @@ class PreparedMechanics:
                 values=self.axis_values,
             )
         self.applied = True
+
+    def stage_point(self, time_s, time_series, disabled_sources, live_values, *, deformations=True):
+        """Evaluate a point into private body buffers; do not write alignment."""
+        from .model import _BodyDeformations
+
+        if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
+            raise ValueError('time_s must be a finite real scalar in seconds')
+        if time_series is not None:
+            time_series._check(self.manager)
+        mask = tuple(disabled_sources)
+        if self._point_mask != mask:
+            self._configure_sources(point_mask=mask, time_series=time_series)
+        self._source_modes = self._current_source_modes()
+        self.refresh_static()
+        for item in self.sources:
+            values = np.asarray(self.manager._point_source_values(
+                item.binding, time_s, time_series, live_values))
+            if (values.shape != (len(item.binding.targets), 6)
+                    or np.iscomplexobj(values) or not np.all(np.isfinite(values))):
+                raise ValueError(f'{item.name}: source must return finite real motion with matching targets')
+            item.binding._check_transverse(values)
+            self.raw_values[self.row_slices[item.name]] = values[item.selected]
+        self._check_state()
+        if self.host_sources:
+            upload_into(self.context, self.sample_values, self.raw_values.ravel())
+        self.context.kernels.mechanics_sources(
+            n=len(self.names), source_starts=self.source_starts, source_rows=self.source_rows,
+            source_terms=self.source_terms, source_coefficients=self.source_coefficients,
+            phasor_values=self.phasor_values, sample_values=self.sample_values,
+            dynamic_local=self.dynamic_local)
+        self._calculate_bodies()
+        if not deformations:
+            return None
+        bodyout = self.context.nparray_from_context_array(self.bodyout).reshape(-1, 12)
+        world = {name: (row[:3], row[3:].reshape(3, 3))
+                 for name, row in zip(self.names, bodyout)}
+        local = {}
+        if self.transverse_indices:
+            static = self.context.nparray_from_context_array(self.static_local).reshape(-1, 12)
+            dynamic = self.context.nparray_from_context_array(self.dynamic_local).reshape(-1, 12)
+            for i in self.transverse_indices:
+                left, right = dynamic[i, 3:].reshape(3, 3), static[i, 3:].reshape(3, 3)
+                local[self.names[i]] = (static[i, :3]+dynamic[i, :3], left+right+left@right)
+        return _BodyDeformations(world, local)
+
+    def commit_point(self):
+        """Write the previously staged body state, then synchronise ownership."""
+        self._lower_current()
+        self.finish()
 
     def finish(self):
         """Synchronize conflict-detection values once per call, in one read."""

@@ -1673,6 +1673,19 @@ class MechanicsManager:
              if name in local_deformations},
         )
 
+    def _point_source_values(self, binding, time_s, time_series, held_values):
+        """Resolve one full binding without resampling an already held input."""
+        if binding.name in held_values:
+            return held_values[binding.name]
+        if time_series is not None and not binding.live and binding.name in time_series.values:
+            return time_series._sample(binding, time_s)
+        source = binding.source
+        if requires_time_series(source):
+            raise ValueError('Call compute_time_series and supply the prescribed source record')
+        if type(source) is RigidMotion:
+            return sample_at(source.time_s, source.values, time_s)
+        return self._evaluate_source(binding, np.array([time_s]))[0]
+
     def survey(
         self,
         *,
@@ -1754,17 +1767,22 @@ class MechanicsManager:
             disabled_sources=disabled_sources,
         )
 
-    def apply(self, *, time_s=0.0, time_series=None, disabled_sources=()):
+    def apply(self, *, time_s=0.0, time_series=None, disabled_sources=(), backend='reference'):
         """Apply one physical time to ALL attached lines in this environment.
 
-        Explicit host-side numeric alignment lowering. Does not start a clock,
+        backend='auto' or 'compiled' can reuse prepared point lowering.
+        Does not start a clock,
         register a track callback, or update sources once per particle/turn.
         Unsupported bindings/conflicting edits are rejected before any writes.
         """
         disabled_sources = self._source_mask(disabled_sources)
+        if backend not in ('auto', 'compiled', 'reference'):
+            raise ValueError('Use auto, compiled or reference backend')
         self._check_aliases()
         views = [view for view in self._line_views.values()
                  if view._has_attachments or view._pipes is not None]
+        prepared = ([view._prepared_point(backend, view._check_prepared_geometry())
+                     for view in views] if backend != 'reference' else [])
         for view in views:
             if view._applied_source_recorder is not None:
                 view._applied_source_recorder.check_case()
@@ -1776,6 +1794,32 @@ class MechanicsManager:
         live_values = self._sample_live_values(
             time_s, bodies=consumed, disabled_sources=disabled_sources
         )
+        if prepared and all(item is not None for item in prepared):
+            if time_series is not None:
+                time_series._check(self)
+            needed = self._body_closure(consumed)
+            values = dict(live_values)
+            # Evaluate any jointly bound source exactly once across all views.
+            for name, binding in self.sources.items():
+                if name not in disabled_sources and needed.intersection(binding.targets):
+                    values[name] = self._point_source_values(binding, time_s, time_series, values)
+            for item in prepared:
+                item.stage_point(time_s, time_series, disabled_sources, values, deformations=False)
+            recorders = [view._applied_source_recorder for view in views]
+            try:
+                for view in views:
+                    view._preflight_applied(time_s, live_values, disabled_sources=disabled_sources,
+                                            time_series=time_series)
+                for view, item in zip(views, prepared):
+                    item.commit_point()
+                    view._remember_applied(time_s, live_values, disabled_sources=disabled_sources,
+                                           time_series=time_series)
+            except BaseException:
+                for recorder in recorders:
+                    if recorder is not None:
+                        recorder.cancel_preflight()
+                raise
+            return
         poses = self.get_body_poses(
             time_s=time_s,
             time_series=time_series,
@@ -2333,6 +2377,7 @@ class LineMechanics:
         self._sampling = 'turn'
         self._runtime = None
         self._geometry_guard = None
+        self._point_runtime = None
         self._backend = 'auto'
         self._prepared_empty_log = None
 
@@ -2954,6 +2999,7 @@ class LineMechanics:
         time_series=None,
         disabled_sources=(),
         sampling='turn',
+        backend='reference',
         _source_values=None,
         _passage_speed=None,
     ):
@@ -2961,11 +3007,20 @@ class LineMechanics:
 
         Passage mode uses reference-speed arrival times, not particle-specific
         zeta/delta arrival. It prepares frozen per-occurrence maps for one turn.
-        This Python reference is intentionally measured separately from kernels.
+        backend='reference' retains the explicit Python lowering; 'auto' or
+        'compiled' use a prepared point plan for supported turn geometry.
         """
         disabled_sources = self.manager._source_mask(disabled_sources)
-        self.manager._check_aliases()
-        self._check()
+        if backend not in ('auto', 'compiled', 'reference'):
+            raise ValueError('Use auto, compiled or reference backend')
+        if sampling != 'turn' and backend == 'compiled':
+            raise ValueError('Prepared point evaluation requires turn sampling')
+        prepared = None
+        if backend != 'reference' and sampling == 'turn':
+            prepared = self._prepared_point(backend, self._check_prepared_geometry())
+        else:
+            self.manager._check_aliases()
+            self._check()
         if self._applied_source_recorder is not None:
             if self._applied_source_recorder.active and sampling != 'turn':
                 raise ValueError('Applied source recording supports turn freezes only')
@@ -2980,6 +3035,21 @@ class LineMechanics:
                     disabled_sources=set(disabled_sources) | set(live_values),
                 )
             )
+            if prepared is not None:
+                prepared.stage_point(time_s, time_series, disabled_sources, live_values,
+                                     deformations=False)
+                recorder = self._applied_source_recorder
+                self._preflight_applied(time_s, live_values, disabled_sources=disabled_sources,
+                                        time_series=time_series)
+                try:
+                    prepared.commit_point()
+                    self._remember_applied(time_s, live_values, disabled_sources=disabled_sources,
+                                           time_series=time_series)
+                except BaseException:
+                    if recorder is not None:
+                        recorder.cancel_preflight()
+                    raise
+                return
             poses = self.manager.get_body_poses(
                 time_s=time_s,
                 time_series=time_series,
@@ -3048,7 +3118,7 @@ class LineMechanics:
 
     def freeze_at(
         self, *, time_s, time_series=None, disabled_sources=(), applied_history=None,
-        aperture_at_s=(), aperture_limits=None,
+        aperture_at_s=(), aperture_limits=None, backend='auto', diagnostics=True,
     ):
         """Apply one matched magnet and pipe state to this line at physical time [s].
 
@@ -3064,6 +3134,11 @@ class LineMechanics:
         are sampled once. For replay, supply an applied history that covers the
         line and all relevant live inputs; it fixes the source mask, prescribed
         record, and previous-hold freeze time.
+
+        backend='auto' reuses a prepared point plan when the line has a valid
+        tracker and supported geometry. backend='reference' retains host
+        lowering. Set diagnostics=False to omit the element/pipe tables and
+        static/design diagnostic maps, retaining the actual freeze receipt.
         """
         from .applied_history import AppliedSourceHistory
         from .tables import _static_inputs
@@ -3072,7 +3147,8 @@ class LineMechanics:
             raise ValueError('Freeze automatic updates before applying a matched state')
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
             raise ValueError('time_s must be a finite real scalar in seconds')
-        self._check_prepared_geometry()
+        guard = self._check_prepared_geometry()
+        prepared = self._prepared_point(backend, guard)
         if self._pipes is None and np.asarray(aperture_at_s).size:
             raise ValueError('Declare installed pipe ownership before requesting limits')
         if aperture_limits is not None:
@@ -3104,36 +3180,46 @@ class LineMechanics:
         if required.difference(live_values):
             raise ValueError('Applied history must cover all enabled live inputs for the line')
         live_values = {name: frozen_array(live_values[name]) for name in sources if name in required}
-        deformations = self.manager._get_body_deformations(
-            time_s=pose_time_s, time_series=time_series, disabled_sources=disabled_sources,
-            bodies=needed, _source_values=live_values,
-        )
-        static_case = {name: _static_inputs(self.manager[name])
-                       for name in self.manager.bodies if name in needed}
-        design_alignment = {
-            name: dict(zip((*_FIELDS, 'rot_s_rad'),
-                           (*a['baseline'], a['geometry'][-1])))
-            for name, a in self._attachments.items()
-        }
-        for name, axis in self._solenoid_axes.items():
-            design_alignment[name].update(zip(_SOLENOID_AXIS_FIELDS, axis['baseline']))
-        design_alignment = {name: MappingProxyType(values)
-                            for name, values in design_alignment.items()}
-        poses = _BodyPoses(self.manager, deformations)
-        element_poses = self._element_poses_from_bodies(poses)
+        if prepared is None:
+            deformations = self.manager._get_body_deformations(
+                time_s=pose_time_s, time_series=time_series, disabled_sources=disabled_sources,
+                bodies=needed, _source_values=live_values,
+            )
+        else:
+            deformations = prepared.stage_point(
+                pose_time_s, time_series, disabled_sources, live_values,
+                deformations=diagnostics or self._pipes is not None)
+        static_case, design_alignment, element_poses = {}, {}, {}
+        poses = None
+        if diagnostics:
+            static_case = {name: _static_inputs(self.manager[name])
+                           for name in self.manager.bodies if name in needed}
+            design_alignment = {
+                name: dict(zip((*_FIELDS, 'rot_s_rad'),
+                               (*a['baseline'], a['geometry'][-1])))
+                for name, a in self._attachments.items()
+            }
+            for name, axis in self._solenoid_axes.items():
+                design_alignment[name].update(zip(_SOLENOID_AXIS_FIELDS, axis['baseline']))
+            design_alignment = {name: MappingProxyType(values)
+                                for name, values in design_alignment.items()}
+            poses = _BodyPoses(self.manager, deformations)
+            element_poses = self._element_poses_from_bodies(poses)
         aperture, pipe_table, limits = None, None, {}
         query_kind = 'fresh_freeze' if applied_history is None else 'applied_history'
-        pipe_poses = None if self._pipes is None else {
+        pipe_poses = None if self._pipes is None or not diagnostics else {
             name: self._pipes._pose(name, deformations) for name in self._pipes.owners}
         if aperture_limits is None and self._pipes is not None:
             aperture = self._pipes.build_aperture(
                 time_s, pose_time_s, deformations, query_kind, poses=pipe_poses)
             limits = aperture.get_limit_elements_at_s(aperture_at_s)
-        if self._pipes is not None:
+        if self._pipes is not None and diagnostics:
             pipe_table = self._pipes.get_table(
                 time_s=time_s, _resolved=(pose_time_s, deformations, query_kind), _poses=pipe_poses,
             )
-        updates = self._updates(poses, check=False)
+        updates = (self._updates(poses if poses is not None else _BodyPoses(self.manager, deformations),
+                                 check=False)
+                   if prepared is None else None)
         # The recorder can reject a changed source mask/record or time. Check
         # before advancing the public persistent limits, not after them.
         recorder = self._applied_source_recorder
@@ -3143,8 +3229,13 @@ class LineMechanics:
             if aperture_limits is not None:
                 aperture_limits._update(time_s, pose_time_s, deformations, query_kind, poses=pipe_poses)
                 aperture, limits = aperture_limits.aperture, aperture_limits.elements
-            self._commit_applied(updates, pose_time_s, live_values, disabled_sources, time_series,
-                                 preflighted=True)
+            if prepared is None:
+                self._commit_applied(updates, pose_time_s, live_values, disabled_sources, time_series,
+                                     preflighted=True)
+            else:
+                prepared.commit_point()
+                self._remember_applied(pose_time_s, live_values, disabled_sources=disabled_sources,
+                                       time_series=time_series)
         except BaseException:
             if recorder is not None:
                 recorder.cancel_preflight()
@@ -3566,6 +3657,7 @@ class LineMechanics:
         self._time_series = None
         self._runtime = None
         self._geometry_guard = None
+        self._point_runtime = None
         self._reference = Frame()
         self._reference_is_explicit = False
         self._reference_inputs.clear()
@@ -3916,6 +4008,31 @@ class LineMechanics:
                 # Keep full validation for that line.
                 pass
         return self._geometry_guard
+
+    def _prepared_point(self, backend, guard):
+        """A cached native point plan, independent of the tracking source mode."""
+        from .runtime import PreparedMechanics
+
+        if backend not in ('auto', 'compiled', 'reference'):
+            raise ValueError('Use auto, compiled or reference backend')
+        if backend == 'reference':
+            return None
+        if not self._consumed_bodies():
+            return None
+        if guard is None:
+            if backend == 'compiled':
+                raise NotImplementedError('Prepared point evaluation requires a valid geometry guard')
+            return None
+        runtime = self._point_runtime
+        if runtime is None or runtime.guard is not guard:
+            try:
+                runtime = PreparedMechanics(self, guard=guard, prepare_sources=False)
+            except NotImplementedError:
+                if backend == 'compiled':
+                    raise
+                return None
+            self._point_runtime = runtime
+        return runtime
 
     def _check(self, *, allow_built_aperture=False):
         # Explicit inspection inside a callback synchronizes one packed output,
