@@ -177,6 +177,86 @@ def test_failed_loading_leaves_empty_manager_and_can_be_retried(invalid):
     assert env.mechanics.to_dict() == data
 
 
+def make_rebind_case():
+    env = xt.Environment()
+    env.new('d', xt.Drift, length=.3)
+    env.new('b', xt.Bend, length=.4, angle=.1)
+    env.new('q', xt.Quadrupole, length=.5, k1=.2)
+    line = env.new_line(name='ring', components=['d', 'b', 'q'])
+    line.set_particle_ref('proton', p0c=7e12)
+    line.build_tracker(compile=False)
+    return env, line
+
+
+@pytest.mark.parametrize('geometry', ['drift_length', 'bend_angle'])
+@pytest.mark.parametrize('legacy', [False, True])
+def test_loading_rejects_upstream_geometry_change(geometry, legacy):
+    design, line = make_rebind_case()
+    body = design.mechanics.new_body('g', at=xt.Frame())
+    line.mechanics.attach(body, elements=['q'])
+    state = design.mechanics.to_dict()
+    if legacy:
+        del state['lines'][0]['reference_geometry_digest']
+
+    machine, changed = make_rebind_case()
+    if geometry == 'drift_length':
+        changed['d'].length = 1.3
+    else:
+        changed['b'].angle = .2
+    with pytest.raises(ValueError, match='(?i)stored mechanics line reference geometry changed'):
+        machine.mechanics.from_dict(state)
+    assert not machine.mechanics.bodies
+    assert not changed.mechanics._attachments
+
+    unchanged, other = make_rebind_case()
+    unchanged.mechanics.from_dict(state)
+    other.mechanics.validate()
+
+
+def test_loading_placement_only_snapshot_checks_its_reference_path():
+    design, line = make_rebind_case()
+    design.mechanics.new_girder('g', at='q@centre', line=line)
+    state = design.mechanics.to_dict()
+
+    machine, changed = make_rebind_case()
+    changed['d'].length = 1.3
+    with pytest.raises(ValueError, match='Stored mechanics line reference geometry changed'):
+        machine.mechanics.from_dict(state)
+    assert not machine.mechanics.bodies
+
+
+def test_design_copy_machine_installation_and_settled_restart():
+    design, nominal = make_rebind_case()
+    body = design.mechanics.new_body('g', at=xt.Frame())
+    nominal.mechanics.attach(body, elements=['q'])
+    design.mechanics.add_source('tone', xt.mechanics.Harmonic(50e-9, 5.),
+                                targets='g')
+
+    machine = design.copy(with_progress=False)
+    errors = xt.mechanics.InstallationErrors('g', [[0., 20e-6, 0., .001, 0., 0.]])
+    errors.apply(machine.mechanics)
+    machine.ring.mechanics.freeze_at(time_s=.05, backend='reference')
+    assert nominal['q'].shift_y == 0.
+    assert body.installation.shift_y == 0.
+
+    restored = xt.Environment.from_dict(machine.to_dict(), with_progress=False)
+    assert not restored.ring.mechanics.automatic_updates_enabled
+    np.testing.assert_array_equal(restored.mechanics['g'].installation.values(),
+                                  errors.values[0])
+    for env in (machine, restored):
+        env.ring.mechanics.freeze_at(time_s=.06, backend='reference')
+    expected = [getattr(machine.ring['q'], field) for field in FIELDS]
+    actual = [getattr(restored.ring['q'], field) for field in FIELDS]
+    np.testing.assert_allclose(actual, expected, rtol=0., atol=1e-16)
+    launch = machine.ring.build_particles(x=1e-3, y=1e-4)
+    baseline, restarted = launch.copy(), launch.copy()
+    machine.ring.track(baseline, num_turns=2)
+    restored.ring.track(restarted, num_turns=2)
+    for coordinate in ('x', 'px', 'y', 'py', 'zeta', 'delta'):
+        np.testing.assert_allclose(getattr(restarted, coordinate),
+                                   getattr(baseline, coordinate), rtol=0., atol=1e-15)
+
+
 @pytest.mark.parametrize('layer', ['reference', 'installation'])
 def test_snapshot_rejects_nonfinite_static_body_settings(layer):
     env, line = make_snapshot_case()

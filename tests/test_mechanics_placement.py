@@ -176,15 +176,17 @@ def test_ambiguous_ring_span_needs_an_explicit_at():
     open_line.mechanics.new_girder('long', elements=['q0', 'q1'])
 
 
-def cycle_ring():
+def cycle_ring(*, closure_offset=0., build=True):
     env = xt.Environment()
     env.new('b', xt.Bend, length=1., angle=np.pi / 2)
     for index in range(4):
-        env.new(f'q{index}', xt.Quadrupole, length=.4, k1=.01)
+        length = .4 + (closure_offset if index == 3 else 0.)
+        env.new(f'q{index}', xt.Quadrupole, length=length, k1=.01)
     line = env.new_line(name='ring', components=[
         name for index in range(4) for name in (f'q{index}', 'b')])
     line.set_particle_ref('proton', p0c=7e12)
-    line.build_tracker()
+    if build:
+        line.build_tracker()
     return env, line
 
 
@@ -252,6 +254,36 @@ def test_saved_placement_keeps_its_sequence_through_a_later_cycle():
     again = copied.mechanics.new_girder('again', at='q2@centre', line=ring)
     np.testing.assert_allclose(again.nominal_frame.matrix, datum.nominal_frame.matrix,
                                atol=1e-14, rtol=0)
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_saved_attachments_follow_a_ring_cycle_with_closure_error(legacy):
+    # The normal closed-ring criterion admits this small closure residual.
+    design, line = cycle_ring(closure_offset=1e-4, build=False)
+    line.build_tracker(compile=False)
+    body = line.mechanics.new_girder('g', elements=['q0', 'q3'])
+    body.installation.rot_x_rad = .001
+    design.mechanics.apply()
+    old_pose = {name: pose.matrix for name, pose in line.mechanics.get_element_poses().items()}
+    data = design.mechanics.to_dict()
+    if legacy:
+        del data['lines'][0]['reference_geometry_digest']
+
+    machine, cycled = cycle_ring(closure_offset=1e-4, build=False)
+    cycled.cycle('q3')
+    cycled.build_tracker(compile=False)
+    machine.mechanics.from_dict(data)
+    machine.mechanics.apply()
+    for name, pose in cycled.mechanics.get_element_poses().items():
+        np.testing.assert_allclose(pose.matrix, old_pose[name], atol=1e-14, rtol=0.)
+    # Saving after following the cycle preserves the original physical frames.
+    settled = machine.to_dict()
+    if legacy:
+        del settled['mechanics']['lines'][0]['reference_geometry_digest']
+    restored = xt.Environment.from_dict(settled, with_progress=False)
+    restored.mechanics.apply()
+    for name, pose in restored.ring.mechanics.get_element_poses().items():
+        np.testing.assert_allclose(pose.matrix, old_pose[name], atol=1e-14, rtol=0.)
 
 
 @pytest.mark.parametrize('point, face', [('start', 'q3@start'), ('end', 'q0@end')])

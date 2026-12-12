@@ -13,6 +13,8 @@ per-scalar xdeps mechanics hierarchy or entire-run pose cache is installed.
 from collections import ChainMap
 from dataclasses import dataclass, field as dataclass_field
 from graphlib import CycleError, TopologicalSorter
+import hashlib
+import json
 from types import MappingProxyType
 from weakref import WeakKeyDictionary, ref
 
@@ -352,6 +354,30 @@ def _slice_reference_geometry(element, elements):
         float(element.slice_offset),
         _reference_geometry(parent),
     )
+
+
+def _reference_geometry_digest(geometry):
+    """Fingerprint the captured reference path without process-local object IDs."""
+    def canonical(value):
+        if isinstance(value, tuple):
+            return tuple(canonical(item) for item in value)
+        if isinstance(value, np.generic):
+            value = value.item()
+        # A serialized lattice may omit a default -0.0 field. For reference
+        # geometry +0.0 and -0.0 describe the same transform.
+        return 0.0 if isinstance(value, float) and value == 0.0 else value
+
+    portable = []
+    for _, signature in geometry:
+        if signature[0] == 'mechanics_boundary':
+            role, cls, sequence = signature
+            signature = (role, cls.__name__, sequence)
+        if len(signature) == 5:  # Native slice signature includes its parent.
+            parent_name, _, weight, offset, parent = signature[-1]
+            signature = (*signature[:-1], (parent_name, weight, offset, parent))
+        portable.append(canonical(signature))
+    encoded = json.dumps(portable, separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(encoded.encode('ascii')).hexdigest()
 
 
 def _storage_identity(element):
@@ -2119,7 +2145,7 @@ class MechanicsManager:
 
         self._check_aliases()
         for view in self._line_views.values():
-            if view._has_attachments or view._pipes is not None:
+            if view._element_names is not None:
                 # A built aperture is valid frozen snapshot data. Applying a
                 # different pose still requires the normal aperture guard.
                 view._check(allow_built_aperture=True)
@@ -2182,6 +2208,10 @@ class MechanicsManager:
                     reference_is_explicit=view._reference_is_explicit,
                     element_names=(None if view._element_names is None
                                    else list(view._element_names)),
+                    reference_geometry_digest=(
+                        None if view._line_geometry is None
+                        else _reference_geometry_digest(view._line_geometry)
+                    ),
                     adopted_reference={
                         name: values.tolist()
                         for name, values in view._reference_inputs.items()
@@ -2223,6 +2253,8 @@ class MechanicsManager:
         Merely accessing ``line.mechanics`` does not make a configured model.
         Existing attachments, adopted inputs or explicit survey placements must
         be cleared first. Automatic vibrations remain disabled after loading.
+        The target line must match the saved reference geometry. Older snapshots
+        are checked against any saved attachment reference frames.
         """
         return self._from_dict(data)
 
@@ -2358,7 +2390,10 @@ class MechanicsManager:
                 view.attach_pipes({pipe['name']: pipe['body']
                                    for pipe in item['pipes']})
             if item['element_names'] is not None:
-                view._restore_sequence(item['element_names'])
+                digest = item.get('reference_geometry_digest')
+                view._restore_sequence(item['element_names'], geometry_digest=digest)
+                if digest is None and stored_attachments:
+                    view._check_legacy_attachment_frames(stored_attachments)
         self._check_aliases()
 
 
@@ -3942,7 +3977,7 @@ class LineMechanics:
             self._element_names = names
             self._line_geometry = geometry
 
-    def _restore_sequence(self, names):
+    def _restore_sequence(self, names, *, geometry_digest=None):
         # A saved ring may be loaded cycled; anything else fails the usual check.
         if self._element_names is None:
             # Surveying binds native slice parents, which the signature reads.
@@ -3952,7 +3987,46 @@ class LineMechanics:
         first = current.index(names[0]) if names and current.count(names[0]) == 1 else 0
         self._element_names = tuple(names)
         self._line_geometry = geometry[first:] + geometry[:first]
+        if geometry_digest is not None and (
+            _reference_geometry_digest(self._line_geometry) != geometry_digest
+        ):
+            raise ValueError('Stored mechanics line reference geometry changed')
         self._check(allow_built_aperture=True)
+
+    def _check_legacy_attachment_frames(self, attachments):
+        """Validate reference charts in older snapshots that lack a path digest."""
+        from ..aperture.aperture import _survey_is_closed
+
+        survey = self._nominal_survey(include_element_frames=True, reverse=False)
+        # A valid cycle can move the closure mismatch to another seam. Legacy
+        # data do not identify the original seam, so compare the reference frames
+        # on the surveyed turn and, if closed, one turn either side.
+        origins = [self._reference]
+        if _survey_is_closed(survey):
+            closure = survey.get_frame(-1)
+            origins.extend((self._reference @ closure,
+                            self._reference @ closure.inverse()))
+        # At long distances the origin transform and survey propagation carry
+        # rounding at the scale of the world positions, not of local offsets.
+        scale = max(1., float(survey.s[-1]), np.linalg.norm(self._reference.XYZ))
+        position_atol = 64 * np.finfo(float).eps * scale
+        rotation_atol = 1e-12
+        def agrees(stored, frame):
+            return (
+                stored.shape == (4, 4)
+                and np.array_equal(stored[3], [0., 0., 0., 1.])
+                and np.allclose(stored[:3, :3], frame.E_matrix, rtol=0., atol=rotation_atol)
+                and np.allclose(stored[:3, 3], frame.XYZ, rtol=0., atol=position_atol)
+            )
+
+        for attachment in attachments:
+            name = attachment['element']
+            endpoints = [(np.asarray(attachment[which], dtype=float),
+                          survey.get_frame(name, which=which))
+                         for which in ('ref_start', 'ref_end') if which in attachment]
+            if not any(all(agrees(stored, origin @ reference)
+                           for stored, reference in endpoints) for origin in origins):
+                raise ValueError(f'{name}: stored mechanics line reference geometry changed')
 
     def _follow_cycle(self):
         """Keep world frames when a closed ring was only cycled to a new start.
