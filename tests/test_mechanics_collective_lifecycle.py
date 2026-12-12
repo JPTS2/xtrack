@@ -39,13 +39,20 @@ def test_collective_survey_views_do_not_duplicate_physical_ownership():
         line.mechanics.apply()
 
 
-def test_auto_collective_callbacks_keep_per_turn_geometry_validation():
+@pytest.mark.parametrize('backend', ['auto', 'compiled'])
+def test_collective_callback_edit_prevents_next_part_and_end_turn(backend):
     line = make_line(change_geometry=True)
     line.mechanics.new_girder('g', elements=['q'])
-    line.mechanics.enable_vibrations()
+    line.mechanics.enable_vibrations(backend=backend)
+    particles = line.build_particles(x=.001)
     with pytest.raises(ValueError, match='reference geometry changed'):
-        line.track(line.build_particles(), num_turns=2)
-    assert line.mechanics._runtime is None
+        line.track(particles, num_turns=1)
+    assert (line.mechanics._runtime is None) == (backend == 'auto')
+    # q has tracked before the callback. The turn is still incomplete.
+    assert particles.x[0] != .001
+    assert particles.at_turn[0] == 0
+    assert particles.reference_turns == 0.
+    assert particles.time_s == 0.
 
 
 def test_explicit_compiled_collective_mode_accepts_fixed_geometry():

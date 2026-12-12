@@ -294,15 +294,21 @@ class Tracker:
                 "Please rebuild the tracker, for example using `line.build_tracker(...)`.")
 
     def _track(self, particles, *args, **kwargs):
+        mechanics = self.line.mechanics if self.line._mechanics_updates_enabled else None
+        recorder = mechanics._applied_source_recorder if mechanics is not None else None
+        if recorder is not None:
+            recorder._begin_tracking_capture()
         original_tpsa_track = self.config.XTRACK_TPSA_TRACK
         self.config.XTRACK_TPSA_TRACK = isinstance(particles, ParticlesTpsa)
         try:
             return self._track_with_current_config(particles, *args, **kwargs)
         finally:
             try:
-                if self.line._mechanics_updates_enabled:
-                    self.line.mechanics._finish_tracking()
+                if mechanics is not None:
+                    mechanics._finish_tracking()
             finally:
+                if recorder is not None:
+                    recorder._end_tracking_capture()
                 self.config.XTRACK_TPSA_TRACK = original_tpsa_track
 
     def _track_with_current_config(
@@ -1450,7 +1456,8 @@ class Tracker:
         if ele_start is None:
             ele_start = 0
 
-        if self.line._mechanics_updates_enabled:
+        mechanics = self.line.mechanics if self.line._mechanics_updates_enabled else None
+        if mechanics is not None:
             if (ele_start != 0 or ele_stop is not None or num_elements is not None
                     or _session_to_resume is not None or self._enable_pipeline_hold
                     or self.skip_end_turn_actions or not self.reset_s_at_end_turn
@@ -1520,14 +1527,19 @@ class Tracker:
                                 num_elements, num_turns, turn_by_turn_monitor)
             tt_resume = None
             ipp_resume = None
+        if mechanics is not None:
+            self.record_last_track = monitor
+            self.record_multi_element_last_track = multi_element_monitor
 
         for tt in range(num_turns):
             if tt_resume is not None and tt < tt_resume:
                 continue
 
-            if (flag_monitor and (ele_start == 0 or tt>0) # second condition is for delayed start
-                and not _is_resume_within_turn(tt, tt_resume)):
-                    monitor.track(particles)
+            # A delayed start has no full turn-entry sample on its first turn.
+            measure_turn = flag_monitor and (ele_start == 0 or tt > 0) and (
+                not _is_resume_within_turn(tt, tt_resume))
+            if measure_turn and mechanics is None:
+                monitor.track(particles)
 
             # Sample the machine at turn entry, including reference momentum.
             if self.line.enable_time_dependent_vars:
@@ -1546,14 +1558,28 @@ class Tracker:
             # Reference clock and diagnostics are prepared once per turn.
             if particles is not None and not _is_resume_within_turn(tt, tt_resume):
                 self._prepare_particle_time_s_and_reference_turns(particles)
-                if self.line._mechanics_updates_enabled:
-                    self.line.mechanics._apply_for_tracking(
+                if mechanics is not None:
+                    mechanics._apply_for_tracking(
                         particles.time_s, time_s_error=particles.time_s_error,
                     )
 
+            turn_state = None
+            log_values = None
             if log is not None and not _is_resume_within_turn(tt, tt_resume):
-                self._handle_log(_session_to_resume=_session_to_resume,
-                                 particles=particles, log=log)
+                if mechanics is None:
+                    self._handle_log(_session_to_resume=_session_to_resume,
+                                     particles=particles, log=log)
+                elif type(log) is not Log or log:
+                    turn_state = mechanics._tracking_callback_state()
+                    log_values = {}
+                    self._handle_mechanics_log(particles, log, log_values)
+                    self._check_mechanics_callback(mechanics, turn_state)
+
+            if mechanics is not None:
+                if measure_turn:
+                    monitor.track(particles)
+                if self.iscollective and turn_state is None:
+                    turn_state = mechanics._tracking_callback_state()
 
             moveback_to_buffer = None
             moveback_to_offset = None
@@ -1585,10 +1611,26 @@ class Tracker:
                 else:
                     monitor_part = None
 
-                # Track!
-                stop_tracking, skip, returned_by_track = self._track_part(
-                        particles, pp, tt, ipp, ele_start, ele_stop, num_turns, monitor_part,
-                        multi_element_monitor=multi_element_monitor)
+                try:
+                    stop_tracking, skip, returned_by_track = self._track_part(
+                            particles, pp, tt, ipp, ele_start, ele_stop, num_turns, monitor_part,
+                            multi_element_monitor=multi_element_monitor)
+                    if (mechanics is not None and not skip
+                            and not isinstance(pp, TrackerPartNonCollective)):
+                        self._check_mechanics_callback(mechanics, turn_state)
+                except BaseException:
+                    if mechanics is not None:
+                        self.record_last_track = monitor
+                        self.record_multi_element_last_track = multi_element_monitor
+                        if _need_unhide_lost_particles:
+                            particles.unhide_lost_particles()
+                        if moveback_to_buffer is not None:
+                            particles.move(
+                                _buffer=moveback_to_buffer, _offset=moveback_to_offset)
+                            if _context_needs_clean_active_lost_state:
+                                particles._num_active_particles = -1
+                                particles._num_lost_particles = -1
+                    raise
 
                 if returned_by_track is not None:
                     if returned_by_track.on_hold:
@@ -1668,6 +1710,17 @@ class Tracker:
             self._track_no_collective(particles,
                                ele_start=self.num_elements,
                                num_elements=0)
+            if mechanics is not None:
+                # The end-turn part publishes its own diagnostics. Expose
+                # the session's accepted prefix if the next freeze fails.
+                self.record_last_track = monitor
+                self.record_multi_element_last_track = multi_element_monitor
+                recorder = mechanics._applied_source_recorder
+                if recorder is not None:
+                    recorder._complete_tracking_turn()
+                if log_values is not None:
+                    for name, values in log_values.items():
+                        self.line.log_last_track.setdefault(name, []).extend(values)
 
         self.record_last_track = monitor
         self.record_multi_element_last_track = multi_element_monitor
@@ -2184,28 +2237,51 @@ class Tracker:
             if self.vars.val['t_turn_s'] != t_held:
                 self.vars['t_turn_s'] = t_held
 
-    def _handle_log(self, _session_to_resume, particles, log):
+    def _check_mechanics_callback(self, mechanics, turn_state):
+        self._check_invalidated()
+        if (self.line.tracker is not self or self.skip_end_turn_actions
+                or not self.reset_s_at_end_turn or self._enable_pipeline_hold):
+            raise ValueError('Tracker configuration changed during a mechanics tracking callback')
+        mechanics._check_tracking_callback(turn_state)
+
+    def _handle_mechanics_log(self, particles, log, output):
+        def clock():
+            return (particles.time_s, particles.time_s_error,
+                    particles.reference_turns, particles.t_sim)
+
+        before = clock()
+        beta0 = particles._xobject.beta0[0]
+        try:
+            self._handle_log(None, particles, log, output=output)
+        finally:
+            changed_clock = clock() != before
+            if changed_clock:
+                # Restore tracker-owned timing metadata. Arbitrary callback
+                # side effects, including changes to particle data, are not
+                # a transaction.
+                p = particles._xobject
+                p.time_s, p.time_s_error, p.reference_turns, p.t_sim = before
+        if changed_clock or particles._xobject.beta0[0] != beta0:
+            raise ValueError('Reference clock changed during a mechanics log callback')
+
+    def _handle_log(self, _session_to_resume, particles, log, *, output=None):
         if _session_to_resume is not None:
             plog = _session_to_resume['particles']
         else:
             plog = particles
         for kk in log:
             if log[kk] == None:
-                if kk not in self.line.log_last_track:
-                    self.line.log_last_track[kk] = []
-                self.line.log_last_track[kk].append(self.line[kk])
+                values = self.line.log_last_track if output is None else output
+                values.setdefault(kk, []).append(self.line[kk])
             else:
                 ff = log[kk]
                 val = ff(self.line, plog)
+                values = self.line.log_last_track if output is None else output
                 if hasattr(ff, '_store'):
                     for nn in ff._store:
-                        if nn not in self.line.log_last_track:
-                            self.line.log_last_track[nn] = []
-                        self.line.log_last_track[nn].append(val[nn])
+                        values.setdefault(nn, []).append(val[nn])
                 else:
-                    if kk not in self.line.log_last_track:
-                        self.line.log_last_track[kk] = []
-                    self.line.log_last_track[kk].append(val)
+                    values.setdefault(kk, []).append(val)
 
 
 class TrackerConfig(UserDict):

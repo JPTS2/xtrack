@@ -30,8 +30,13 @@ def coordinates(context, particles):
 
 
 @for_all_test_contexts
-def test_empty_log_auto_keeps_prepared_motion_and_log_reset(test_context):
+def test_empty_log_auto_keeps_prepared_motion_and_log_reset(test_context, monkeypatch):
     line = nested_line(test_context)
+
+    def unexpected_callback_check(*args):
+        pytest.fail('An empty builtin log needs no post-callback geometry check')
+
+    monkeypatch.setattr(line.mechanics, '_check_tracking_callback', unexpected_callback_check)
     results = []
     for backend in ('reference', 'auto'):
         line.mechanics.enable_vibrations(backend=backend)
@@ -47,9 +52,10 @@ def test_empty_log_auto_keeps_prepared_motion_and_log_reset(test_context):
 
 
 @pytest.mark.parametrize('log_kind', ['callback', 'subclass'])
-def test_auto_does_not_trust_arbitrary_log_execution(log_kind):
+@pytest.mark.parametrize('backend', ['auto', 'compiled'])
+def test_mechanics_rejects_log_geometry_edits_before_particle_tracking(log_kind, backend):
     line = nested_line(xo.ContextCpu())
-    line.mechanics.enable_vibrations()
+    line.mechanics.enable_vibrations(backend=backend)
     calls = []
     def mutate(line, particles):
         calls.append(int(particles.at_turn[0]))
@@ -62,9 +68,94 @@ def test_auto_does_not_trust_arbitrary_log_execution(log_kind):
     particles = line.build_particles()
     log = xt.Log(change=mutate) if log_kind == 'callback' else MutatingEmptyLog()
     with pytest.raises(ValueError, match='reference geometry changed'):
-        line.track(particles, num_turns=2, log=log)
+        line.track(particles, num_turns=1, log=log, turn_by_turn_monitor=True)
     assert calls == [0]
-    assert line.mechanics._runtime is None
+    assert (line.mechanics._runtime is None) == (backend == 'auto')
+    assert particles.at_turn[0] == 0
+    assert particles.reference_turns == 0.
+    assert particles.time_s == 0.
+    assert not line.record_last_track.state.any()
+    assert not line.log_last_track
+
+
+def test_mechanics_log_strength_update_is_applied_to_the_same_turn():
+    line = nested_line(xo.ContextCpu())
+    initial = line.build_particles(x=1e-3, y=2e-4)
+    expected, actual = initial.copy(), initial.copy()
+    line.mechanics.enable_vibrations(backend='compiled')
+    line['q'].k1 = .7
+    line.track(expected, num_turns=2)
+    line['q'].k1 = .1
+
+    def set_strength(line, particles):
+        line['q'].k1 = .7
+        return line['q'].k1
+
+    line.track(actual, num_turns=2, log=xt.Log(strength=set_strength))
+    for name, values in coordinates(line._context, expected).items():
+        np.testing.assert_allclose(values, getattr(actual, name), rtol=1e-14, atol=1e-17)
+    assert line.log_last_track['strength'] == [.7, .7]
+
+
+@pytest.mark.parametrize('with_log', [False, True])
+def test_failed_source_turn_stays_out_of_monitor_and_history(with_log):
+    class LiveMotion(xt.mechanics.Harmonic):
+        fail = True
+
+        def evaluate(self, time_s, positions_m):
+            if self.fail and np.any(np.asarray(time_s) > 0.):
+                raise ValueError('source unavailable')
+            return super().evaluate(time_s, positions_m)
+
+    line = nested_line(xo.ContextCpu())
+    view = line.mechanics
+    source = LiveMotion(1e-8, 20000., .5)
+    view.manager.add_source('mover', source, targets='support',
+                            role='control', live=True)
+    recorder = view.record_applied_sources(sources='mover')
+    view.enable_vibrations(backend='compiled')
+    particles = line.build_particles(x=1e-6, y=2e-6)
+    monitor = xt.ParticlesMonitor(start_at_turn=0, stop_at_turn=2, num_particles=1)
+    log = xt.Log(turn=lambda line, p: int(p.at_turn[0])) if with_log else None
+
+    with pytest.raises(ValueError, match='source unavailable'):
+        line.track(particles, num_turns=2, log=log, turn_by_turn_monitor=monitor)
+    assert particles.at_turn[0] == 1
+    assert particles.reference_turns == 1.
+    assert particles.time_s == particles.t_sim
+    assert line.record_last_track is monitor
+    np.testing.assert_array_equal(monitor.state[0], [1, 0])
+    np.testing.assert_array_equal(recorder.snapshot().time_s, [0.])
+    if with_log:
+        assert line.log_last_track['turn'] == [0]
+
+    source.fail = False
+    line.track(particles, num_turns=1, log=log, turn_by_turn_monitor=monitor)
+    np.testing.assert_array_equal(monitor.state[0], [1, 1])
+    np.testing.assert_array_equal(recorder.snapshot().time_s, [0., particles.t_sim])
+    assert particles.at_turn[0] == 2
+
+
+def test_rejected_log_cancels_pending_applied_history_and_can_retry():
+    line = nested_line(xo.ContextCpu())
+    view = line.mechanics
+    view.manager.add_source('mover', xt.mechanics.Harmonic(1e-8, 0., .5),
+                            targets='support', role='control', live=True)
+    recorder = view.record_applied_sources(sources='mover')
+    view.enable_vibrations(backend='compiled')
+    particles = line.build_particles()
+
+    def edit_reference_clock(line, particles):
+        particles.time_s += 1.
+
+    with pytest.raises(ValueError, match='Reference clock changed'):
+        line.track(particles, log=xt.Log(change=edit_reference_clock))
+    assert recorder.n_samples == 0
+    assert particles.time_s == 0.
+    assert particles.at_turn[0] == 0
+    line.track(particles)
+    assert recorder.n_samples == 1
+    assert particles.at_turn[0] == 1
 
 
 def test_alias_filter_checks_live_attached_objects_across_all_physical_lines():

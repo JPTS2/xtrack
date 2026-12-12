@@ -2,13 +2,13 @@
 # This file is part of the Xtrack Package.  #
 # Copyright (c) CERN, 2026.                 #
 # ######################################### #
-"""Batched reference-geometry and alignment ownership checks at tracking entry.
+"""Batched reference-geometry and alignment ownership checks.
 
 The initial trace records scalar *storage* read by public geometry getters,
 including property selectors and underlying fields. Subsequent validation uses
 one context gather and one bounded host transfer, not scalar GPU .get calls.
-No tracking-turn hook invokes this guard. Fixed geometry during a tracking call
-remains a scheduler contract; explicit edits are checked at the next entry.
+The tracker checks at call entry and after arbitrary log and collective
+callbacks. The prepared scheduler uses the entry check for its native loop.
 """
 
 import numpy as np
@@ -154,7 +154,7 @@ class GeometryGuard:
         self.n_storage_words = len(offsets)
 
     def check(self):
-        """Validate at tracking entry, making one context-to-host array read."""
+        """Validate geometry, making one context-to-host array read."""
         view = self.view
         line = view.line
         # Reacquire the live mapping on every entry. Hoisting this property

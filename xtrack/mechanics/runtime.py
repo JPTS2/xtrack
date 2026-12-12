@@ -788,6 +788,7 @@ def track_prepared(
         for name in ('time_s', 'reference_turns', 't_sim')
     )
     runtime = tracker.line.mechanics._runtime
+    recorder = runtime.view._applied_source_recorder
     clock = runtime._clock_for(particles, time_s, reference_turns, step)
     context = tracker._context
     native_residual = hasattr(particles, 'time_s_error')
@@ -815,6 +816,8 @@ def track_prepared(
     flag_monitor, monitor, buffer_monitor, offset_monitor = tracker._get_monitor(
         particles, turn_by_turn_monitor, num_turns
     )
+    tracker.record_last_track = monitor
+    tracker.record_multi_element_last_track = multi_element_monitor
     kernel, args = tracker._prepare_track_kernel_arguments(
         particles,
         flag_monitor=flag_monitor,
@@ -844,9 +847,9 @@ def track_prepared(
             clock = clock + step
             time_s = float(clock)
             reference_turns += 1.0
+            if recorder is not None:
+                recorder._complete_tracking_turn()
     finally:
         publish()
         if not native_residual:
             runtime._clocks[particles] = (clock, reference_turns, step)
-    tracker.record_last_track = monitor
-    tracker.record_multi_element_last_track = multi_element_monitor

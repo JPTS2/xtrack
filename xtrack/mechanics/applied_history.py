@@ -167,6 +167,9 @@ class AppliedSourceRecorder:
     Starting another numerical experiment requires a new recorder. Provider
     evaluation, plant advancement and GPU pose-history storage never occur here.
     The prescribed record is referenced, not copied.
+
+    Explicit freezes publish immediately. Automatic tracking publishes the
+    sample once that turn has reached its end-turn accounting.
     """
 
     def __init__(
@@ -236,6 +239,8 @@ class AppliedSourceRecorder:
         self._pending = None
         self._pending_overflow = None
         self._preflight_complete = False
+        self._defer_tracking_capture = False
+        self._tracking_capture_time_s = None
         self.active = True
         self.overflowed = False
         self.overflow_time_s = None
@@ -278,6 +283,22 @@ class AppliedSourceRecorder:
         self._pending = None
         self._pending_overflow = None
         self._preflight_complete = False
+        self._tracking_capture_time_s = None
+
+    def _begin_tracking_capture(self):
+        if self._defer_tracking_capture:
+            raise ValueError('Reentrant tracking with an applied source recorder')
+        self._defer_tracking_capture = True
+
+    def _complete_tracking_turn(self):
+        time_s = self._tracking_capture_time_s
+        if time_s is not None:
+            self._tracking_capture_time_s = None
+            self._capture_preflighted(time_s)
+
+    def _end_tracking_capture(self):
+        self._defer_tracking_capture = False
+        self.cancel_preflight()
 
     def preflight(
         self, time_s, source_values, *, disabled_sources=(), time_series=None
@@ -285,6 +306,8 @@ class AppliedSourceRecorder:
         """Validate/copy pending inputs before any element or mode is changed."""
         if not self.active:
             return
+        if self._tracking_capture_time_s is not None:
+            raise ValueError('Cannot apply another mechanics freeze during a tracking turn')
         self.cancel_preflight()
         manager = self._manager()
         if manager is None or manager._revision != self._revision:
@@ -336,9 +359,15 @@ class AppliedSourceRecorder:
         self._preflight_complete = True
 
     def capture(self, time_s, source_values, *, disabled_sources=(), time_series=None):
-        """Commit a preflighted block after successful writes; never evaluate."""
+        """Publish a preflighted block after successful application."""
         if not self.active:
             return
+        if self._defer_tracking_capture:
+            self._tracking_capture_time_s = time_s
+            return
+        self._capture_preflighted(time_s)
+
+    def _capture_preflighted(self, time_s):
         if not self._preflight_complete:
             self._invalid_reason = 'Applied recording capture was not preflighted'
             self.stop()

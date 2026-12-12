@@ -2756,6 +2756,11 @@ class LineMechanics:
         native motion updates under the ordinary logging scheduler.
         Explicit compiled mode requires their geometry/static placement to stay
         fixed for the call; strength changes are independent of that contract.
+        Tracking checks geometry after log and collective callbacks before
+        continuing. A log sees the entry pose and can set strengths. Log
+        results and applied source samples publish at the completed turn.
+        A collective failure can leave particles advanced through a prefix
+        of the turn. The entry monitor can retain a sample for that prefix.
         Shared prescribed fields require an explicit common physical
         time origin per line; there is no shared mutable filter/controller here.
         sampling='passage' prepares each occurrence at t0+s/(beta0*c), assuming
@@ -2924,6 +2929,27 @@ class LineMechanics:
         self._source_mode_configured = True
         # A subsequent window can reuse the geometry and lowering buffers.
         # Source selection is refreshed at the next tracking entry.
+
+    def _tracking_callback_state(self):
+        """Settings that must agree with the mechanics plan for this turn."""
+        return (
+            self.manager._revision, self.manager._disabled,
+            self._vibrations_enabled, self._controls_enabled,
+            self._source_mode_configured, self._tracking_source_mask,
+            self._time_origin_s, self._time_series, self._backend, self._sampling,
+            self._applied_source_recorder, self._last_applied_time_s,
+            self.line.enable_time_dependent_vars, self.line.energy_program,
+        )
+
+    def _check_tracking_callback(self, turn_state):
+        if self._tracking_callback_state() != turn_state:
+            raise ValueError('Mechanics configuration changed during a tracking callback')
+        if tuple(self.line.element_names) != self._element_names:
+            raise ValueError('Line sequence changed during a mechanics tracking callback')
+        # Reuse the storage-level guard when possible, including with the
+        # reference evaluator. Strength changes are allowed unless they
+        # affect a protected geometry or alignment dependency.
+        self._check_prepared_geometry()
 
     def _prepare_for_tracking(self, *, log=None):
         """Validate once at call entry; geometry freezes until the call ends."""
@@ -4151,9 +4177,8 @@ class LineMechanics:
 
         Geometry expressions remain live and are read at attachment. Changing
         their evaluated lengths/angles invalidates the captured survey; rebuild
-        the bindings. Strength-only changes need no geometry rebuild. Compiled
-        tracking validates once at entry and assumes fixed reference geometry
-        for that call, rather than rescanning the line at every freeze point.
+        the bindings. Strength-only changes need no geometry rebuild. Prepared
+        tracking validates at entry and after arbitrary callbacks.
         """
         self.manager._check_aliases()
         self._check()
