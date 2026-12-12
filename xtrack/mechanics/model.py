@@ -3019,13 +3019,14 @@ class LineMechanics:
         )
 
     def _commit_applied(self, updates, time_s, live_values, disabled_sources, time_series,
-                        *, passage_speed=None):
-        self._preflight_applied(
-            time_s,
-            live_values,
-            disabled_sources=disabled_sources,
-            time_series=time_series,
-        )
+                        *, passage_speed=None, preflighted=False):
+        if not preflighted:
+            self._preflight_applied(
+                time_s,
+                live_values,
+                disabled_sources=disabled_sources,
+                time_series=time_series,
+            )
         for attachment, element, values in updates:
             for field, value in zip(_attachment_fields(attachment), values):
                 setattr(element, field, value)
@@ -3126,11 +3127,21 @@ class LineMechanics:
                 time_s=time_s, _resolved=(pose_time_s, deformations, query_kind), _poses=pipe_poses,
             )
         updates = self._updates(poses, check=False)
-        if aperture_limits is not None:
-            # Last fallible step: shared limits never run ahead of the line.
-            aperture_limits._update(time_s, pose_time_s, deformations, query_kind, poses=pipe_poses)
-            aperture, limits = aperture_limits.aperture, aperture_limits.elements
-        self._commit_applied(updates, pose_time_s, live_values, disabled_sources, time_series)
+        # The recorder can reject a changed source mask/record or time. Check
+        # before advancing the public persistent limits, not after them.
+        recorder = self._applied_source_recorder
+        self._preflight_applied(pose_time_s, live_values, disabled_sources=disabled_sources,
+                                time_series=time_series)
+        try:
+            if aperture_limits is not None:
+                aperture_limits._update(time_s, pose_time_s, deformations, query_kind, poses=pipe_poses)
+                aperture, limits = aperture_limits.aperture, aperture_limits.elements
+            self._commit_applied(updates, pose_time_s, live_values, disabled_sources, time_series,
+                                 preflighted=True)
+        except BaseException:
+            if recorder is not None:
+                recorder.cancel_preflight()
+            raise
         return FrozenMechanicalState(
             time_s=float(time_s), pose_time_s=pose_time_s, query_kind=query_kind,
             element_poses=MappingProxyType(element_poses), aperture=aperture, pipe_table=pipe_table,

@@ -233,6 +233,7 @@ class AppliedSourceRecorder:
         self._prescribed_record = None
         self._invalid_reason = None
         self._pending = None
+        self._pending_overflow = None
         self._preflight_complete = False
         self.active = True
         self.overflowed = False
@@ -266,11 +267,16 @@ class AppliedSourceRecorder:
 
     def stop(self):
         self.active = False
-        self._pending = None
-        self._preflight_complete = False
+        self.cancel_preflight()
         view = self._view()
         if view is not None and getattr(view, '_applied_source_recorder', None) is self:
             view._applied_source_recorder = None
+
+    def cancel_preflight(self):
+        """Discard a proposed sample when its physical freeze did not commit."""
+        self._pending = None
+        self._pending_overflow = None
+        self._preflight_complete = False
 
     def preflight(
         self, time_s, source_values, *, disabled_sources=(), time_series=None
@@ -278,8 +284,7 @@ class AppliedSourceRecorder:
         """Validate/copy pending inputs before any element or mode is changed."""
         if not self.active:
             return
-        self._pending = None
-        self._preflight_complete = False
+        self.cancel_preflight()
         manager = self._manager()
         if manager is None or manager._revision != self._revision:
             raise ValueError('Applied recorder belongs to a changed mechanics model')
@@ -323,8 +328,8 @@ class AppliedSourceRecorder:
                 'Applied recording received reversed or conflicting same-time freezes'
             )
         if self._count == len(self._times):
-            self.overflowed, self.overflow_time_s = True, float(time_s)
-            self.stop()
+            self._pending_overflow = float(time_s)
+            self._preflight_complete = True
             return
         self._pending = (float(time_s), current, disabled, time_series)
         self._preflight_complete = True
@@ -335,6 +340,10 @@ class AppliedSourceRecorder:
             return
         if not self._preflight_complete:
             self._invalid_reason = 'Applied recording capture was not preflighted'
+            self.stop()
+            return
+        if self._pending_overflow is not None:
+            self.overflowed, self.overflow_time_s = True, self._pending_overflow
             self.stop()
             return
         pending = self._pending

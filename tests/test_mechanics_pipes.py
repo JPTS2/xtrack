@@ -657,3 +657,26 @@ def test_persistent_limits_reuse_unchanged_geometry_and_resolve_poses_once(monke
     assert calls == ['installed']
     np.testing.assert_allclose(limits.elements[1.].y_vertices, expected + .001,
                                atol=1e-16, rtol=0.)
+
+
+
+def test_rejected_recording_freeze_does_not_advance_persistent_limits():
+    env, line, girder = pipe_case()
+    view = line.mechanics
+    view.attach_pipe('installed', body=girder)
+    class Held:
+        frame = 'body_local'
+        unit = 'm'
+        def evaluate(self, time_s, positions_m):
+            return np.full((len(time_s), len(positions_m)), .001)
+    env.mechanics.add_source('held', Held(), targets='g', live=True, role='control')
+    limits = view.new_aperture_limits([1.])
+    recorder = view.record_applied_sources(sources='held')
+    view.freeze_at(time_s=.1, aperture_limits=limits)
+    expected = limits.elements[1.].y_vertices.copy()
+    with pytest.raises(ValueError, match='source mode/record changed'):
+        view.freeze_at(time_s=.2, aperture_limits=limits, disabled_sources=('held',))
+    assert limits.time_s == .1
+    assert line['q'].shift_y == .001
+    assert recorder.n_samples == 1
+    np.testing.assert_array_equal(limits.elements[1.].y_vertices, expected)
