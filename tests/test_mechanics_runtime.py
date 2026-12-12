@@ -386,6 +386,27 @@ def test_prepared_point_reuses_plan_and_keeps_reference_as_oracle():
     np.testing.assert_allclose(values(), expected, atol=3e-17, rtol=2e-14)
 
 
+def test_prepared_point_plan_does_not_keep_obsolete_record():
+    import gc
+    from weakref import ref
+
+    line = xt.Line(elements={'q': xt.Quadrupole(length=.5, k1=.1)})
+    line.build_tracker(_context=xo.ContextCpu(), compile=False)
+    view = line.mechanics
+    view.new_girder('g', elements=['q'])
+    view.manager.add_source('source', xt.mechanics.Harmonic(1e-6, 10.), targets='g')
+    first = view.manager.compute_time_series(time_s=[0., 1.])
+    old = ref(first)
+    view.freeze_at(time_s=.5, time_series=first, backend='compiled')
+    runtime = view._point_runtime
+    second = view.manager.compute_time_series(time_s=[1., 2.])
+    view.freeze_at(time_s=1.5, time_series=second, backend='compiled')
+    del first
+    gc.collect()
+    assert view._point_runtime is runtime
+    assert view._last_applied_time_series is second
+    assert old() is None
+
 def test_prepared_environment_point_samples_joint_live_binding_once():
     env = xt.Environment()
     for i in range(2):

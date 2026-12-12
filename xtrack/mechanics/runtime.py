@@ -247,7 +247,7 @@ class PreparedMechanics:
 
         self.guard = GeometryGuard(view) if guard is None else guard
 
-    def _configure_sources(self, *, point_mask=None, time_series=None):
+    def _configure_sources(self, *, point_mask=None):
         """Refresh source selection independently of the geometry and lowering plan."""
         source_modes = self._current_source_modes()
         self.disabled_sources = (self.view._disabled_tracking_sources()
@@ -282,7 +282,9 @@ class PreparedMechanics:
         self._dispatch_record = object()
         self._dispatch_values = None
         self._spectral_receivers = {}
-        self._prepare_dispatch(self.view._time_series if point_mask is None else time_series)
+        # A point plan reads the current record in stage_point. Its dispatch
+        # layout only depends on the mask, so it owns no record.
+        self._prepare_dispatch(self.view._time_series if point_mask is None else None)
         self._source_modes = source_modes
 
     def refresh_sources(self):
@@ -648,7 +650,7 @@ class PreparedMechanics:
             time_series._check(self.manager)
         mask = tuple(disabled_sources)
         if self._point_mask != mask:
-            self._configure_sources(point_mask=mask, time_series=time_series)
+            self._configure_sources(point_mask=mask)
         self._source_modes = self._current_source_modes()
         self.refresh_static()
         for item in self.sources:
