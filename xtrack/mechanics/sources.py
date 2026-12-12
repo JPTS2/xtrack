@@ -1677,6 +1677,29 @@ def _map_source_children(node, receivers, visit):
     return node
 
 
+def _spectral_mode_count(source):
+    """Number of rows in the analytic layout, or None for sampled sources."""
+    if type(source) in (Harmonic, Spectrum):
+        return np.size(source.frequency_hz)
+    if type(source) is PSD:
+        return (_spectral_mode_count(source._continuous)
+                if source.method == 'modes' else None)
+    if type(source) is _JointCSDModeField:
+        return len(source.frequencies)
+    if type(source) in (_ScalarModeField, CrossSpectralDensity,
+                        ATLGroundMotion, RayleighWaveField):
+        # The ATL layout includes the zero-frequency anchor.
+        return len(source._frequencies)
+    if type(source) is _JointModeField:
+        children = tuple(child for child in source.components if child is not None)
+    else:
+        children = _source_children(source)
+    if not children:
+        return None
+    counts = tuple(_spectral_mode_count(child) for child in children)
+    return None if None in counts else sum(counts)
+
+
 @dataclass(frozen=True)
 class _SpatialGainReplay:
     provider: object
@@ -1741,34 +1764,63 @@ def sinusoid_terms(source, positions_m):
 
 
 def prepare_spectral_receivers(source, positions, *, max_bytes=None):
-    """Prepare immutable continuous-field receiver coefficients once per run."""
+    """Prepare immutable continuous-field receiver coefficients once per run.
+
+    The optional cap applies to retained coefficient arrays owned by this
+    preparation. Source-owned spatial plans keep their own cache policy.
+    """
+    prepared, _ = _prepare_spectral_receivers(source, positions, max_bytes=max_bytes)
+    return prepared
+
+
+def _prepare_spectral_receivers(source, positions, *, max_bytes):
+    used_bytes = 0
+
+    def reserve(size):
+        nonlocal used_bytes
+        if max_bytes is not None and size > max_bytes - used_bytes:
+            return False
+        used_bytes += size
+        return True
 
     def prepare(node, receivers):
-        continuous = (node._continuous if type(node) is PSD and node.method == 'modes' else node)
-        if isinstance(continuous, _JointModeField):
-            components = tuple(None if source is None else prepare(source, receivers)
-                               for source in continuous.components)
-            prepared = _JointModeField(components)
-            if node.region_center_m is not None:
+        nonlocal used_bytes
+        count = len(receivers)
+        if type(node) is PSD and node.method == 'modes':
+            gain_bytes = 8*count if node.region_center_m is not None else 0
+            if not reserve(gain_bytes):
+                return node
+            continuous = node._continuous
+            prepared = prepare(continuous, receivers)
+            if prepared is continuous:
+                used_bytes -= gain_bytes
+                return node
+            if gain_bytes:
                 return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
             return prepared
-        if type(continuous) is RayleighWaveField:
-            if continuous.spatial_tolerance_m is not None:
-                return continuous._spatial_evaluator(receivers)
-            if max_bytes is not None and continuous.n_modes*len(receivers)*3*16 > max_bytes:
-                return node
-            return continuous._prepare_receivers(receivers)
-        if isinstance(continuous, (_JointCSDModeField, _ScalarModeField)):
-            if max_bytes is not None and len(continuous._frequencies)*len(receivers)*6*16 > max_bytes:
-                return node
-            prepared = continuous._prepare_receivers(receivers)
-            if isinstance(node, PSD) and node.region_center_m is not None:
-                return _SpatialGainReplay(prepared, node._spatial_gain(receivers))
-            return prepared
-        return _map_source_children(node, receivers, prepare)
+        if type(node) is _JointModeField:
+            components = tuple(None if child is None else prepare(child, receivers)
+                               for child in node.components)
+            return (node if all(a is b for a, b in zip(components, node.components))
+                    else _JointModeField(components))
+        if type(node) is RayleighWaveField:
+            if node.spatial_tolerance_m is not None:
+                # Let evaluation use the source cache. A bounded runtime
+                # should not retain its own reference to a replaced plan.
+                return node if max_bytes is not None else node._spatial_evaluator(receivers)
+            size = _spectral_mode_count(node)*count*3*16
+        elif type(node) is _JointCSDModeField:
+            # Each receiver shares one complex spatial factor across channels.
+            size = _spectral_mode_count(node)*count*16
+        elif type(node) is _ScalarModeField:
+            # Sine, cosine, and the converted angular frequencies.
+            size = _spectral_mode_count(node)*(2*count+1)*8
+        else:
+            return _map_source_children(node, receivers, prepare)
+        return node._prepare_receivers(receivers) if reserve(size) else node
 
     prepared = prepare(source, positions)
-    return prepared if prepared is not source else None
+    return (prepared if prepared is not source else None), used_bytes
 
 
 def prepare_source_replay(source, times, positions):

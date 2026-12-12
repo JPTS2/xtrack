@@ -19,7 +19,8 @@ from ..composer.positions import CompensatedFloat
 
 from .local_deformations import attachment_reference, rotation_increment, static_local
 from .motion import RigidMotion, sample_at
-from .sources import ATLGroundMotion, prepare_spectral_receivers, requires_time_series
+from .sources import (ATLGroundMotion, _prepare_spectral_receivers,
+                      _spectral_mode_count, requires_time_series)
 from .context_arrays import to_context, upload_into
 from .kernels import compile_kernels
 
@@ -34,27 +35,17 @@ FIELDS = (
     'rot_shift_anchor',
 )
 
-# A dense preparation can require several copies of the six-channel array.
-# Large sources use the bounded host evaluator, not reference lowering.
+# Runtime-owned spectral coefficient budget. Source-owned caches, working
+# arrays and context phasors have separate lifetimes. A dense native layout
+# must fit before allocating it; larger sources use host evaluation.
 _NATIVE_SPECTRAL_BYTES = 64 * 1024**2
 
 
 def _native_spectral_fits(source, n_targets, budget):
-    from .sources import _source_children
-
-    children = _source_children(source)
-    if children:
-        return all(_native_spectral_fits(child, n_targets, budget // len(children))
-                   for child in children)
     if getattr(source, 'spatial_tolerance_m', None) is not None:
         return False
-    modes = getattr(source, 'n_modes', None)
-    if modes is None:
-        frequencies = getattr(source, '_frequencies', getattr(source, 'frequency_hz', ()))
-        modes = np.size(frequencies)
-    if not isinstance(modes, (int, np.integer)):
-        return False
-    return modes * n_targets * 6 * 16 <= budget
+    modes = _spectral_mode_count(source)
+    return modes is not None and modes * n_targets * 6 * 16 <= budget
 
 
 @dataclass(frozen=True)
@@ -306,6 +297,7 @@ class PreparedMechanics:
         # A composed exact provider may also contain finite Fourier replay
         # belonging to this particular record, not just continuous modes.
         self._spectral_receivers.clear()
+        self._spectral_receiver_bytes = 0
         recorded = frozenset() if time_series is None else frozenset(time_series.values)
         exact = frozenset() if time_series is None else frozenset(
             name for name in recorded if time_series.replay_modes[name] == 'source'
@@ -388,6 +380,7 @@ class PreparedMechanics:
         if not packed.size:
             packed = np.zeros(1, complex)
         self.source_coefficients = array(packed.view(np.float64))
+        self._native_spectral_bytes = 16*coefficient_count
         del packed
         self.n_phasors = len(phasors)
         self.phasors = array(np.array(phasors or [(0., 0.)], dtype=float).ravel())
@@ -509,9 +502,12 @@ class PreparedMechanics:
             )):
                 if name not in self._spectral_receivers:
                     provider = time_series._providers[name] if exact else source
-                    # Host coefficients, fixed in size and independent of track duration.
-                    self._spectral_receivers[name] = prepare_spectral_receivers(
-                        provider, item.positions, max_bytes=_NATIVE_SPECTRAL_BYTES)
+                    remaining = max(0, _NATIVE_SPECTRAL_BYTES - self._native_spectral_bytes
+                                    - self._spectral_receiver_bytes)
+                    prepared, used = _prepare_spectral_receivers(
+                        provider, item.positions, max_bytes=remaining)
+                    self._spectral_receivers[name] = prepared
+                    self._spectral_receiver_bytes += used
                 spectral = self._spectral_receivers[name]
             if spectral is not None:
                 values = self.manager._evaluate_source(

@@ -1,5 +1,6 @@
 """Large records stay linear in receivers; scratch blocks never change the field."""
 import numpy as np
+import pytest
 import xtrack as xt
 
 
@@ -56,3 +57,42 @@ def test_uncached_spectral_receivers_use_bounded_blocks_without_changing_field(m
     indices = np.arange(2, 103, 3)[::-1]
     assert np.all(np.abs(source.evaluate(times, positions[indices])
                          - expected[:, indices]) <= bound[indices])
+
+
+@pytest.mark.parametrize('kind', ['diagonal', 'correlated', 'composed'])
+def test_prepared_spectra_account_for_expanded_modes_and_shared_budget(kind):
+    from xtrack.mechanics.sources import (
+        _prepare_spectral_receivers, _spectral_mode_count, sinusoid_terms,
+    )
+
+    n_modes = 24
+    positions = np.array([[0., 0., 0.], [0., 0., 5.], [.3, .7, 2.]])
+    times = np.array([0., .13, 12.9])
+    if kind == 'composed':
+        components = tuple(xt.mechanics.PSD(
+            [1., 10.], [1e-18, 2e-18], seed, 2., method='modes', n_modes=n_modes,
+        ) for seed in (1, 2))
+        source = xt.mechanics.VectorGroundMotion((*components, None))
+        expected_modes = 2*n_modes
+        budget = 8*n_modes*(2*len(positions)+1)
+    else:
+        density = np.repeat(np.eye(6)[None], 2, axis=0) * 1e-18
+        if kind == 'correlated':
+            density[:, 0, 1] = density[:, 1, 0] = .4e-18
+            expected_modes = n_modes
+            budget = 16*n_modes*len(positions)
+        else:
+            expected_modes = 6*n_modes
+            budget = 8*n_modes*(2*len(positions)+1)
+        source = xt.mechanics.PSD([1., 10.], density, 3, 2., method='modes',
+                                  n_modes=n_modes, region_center_m=(0., 0., 2.),
+                                  region_width_m=5.)
+        budget += 8*len(positions)
+
+    assert len(sinusoid_terms(source, positions)[0]) == _spectral_mode_count(source) == expected_modes
+    prepared, used = _prepare_spectral_receivers(source, positions, max_bytes=budget)
+    assert prepared is not None and used == budget
+    np.testing.assert_allclose(prepared.evaluate(times, positions), source.evaluate(times, positions),
+                               rtol=1e-13, atol=1e-22)
+    prepared, used = _prepare_spectral_receivers(source, positions, max_bytes=budget-1)
+    assert prepared is None and used == 0

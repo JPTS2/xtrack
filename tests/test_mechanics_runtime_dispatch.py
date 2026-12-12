@@ -538,6 +538,36 @@ def test_large_spectral_source_and_held_record_do_not_prepare_dense_native_rows(
     np.testing.assert_allclose(actual, alignment(line), atol=3e-17, rtol=2e-14)
 
 
+def test_runtime_shares_spectral_budget_across_bindings(monkeypatch):
+    from xtrack.mechanics import runtime as runtime_module
+
+    env, line = make_line(xo.ContextCpu())
+    mech = env.mechanics
+    mech.add_source('native', xt.mechanics.Harmonic(1e-8, 2.), targets='floor')
+    density = np.repeat(np.eye(6)[None], 2, axis=0) * 1e-18
+    diagonal = xt.mechanics.PSD([1., 10.], density, 3, 2., method='modes', n_modes=24)
+    density[:, 0, 1] = density[:, 1, 0] = .4e-18
+    # A scalar-grid cap would admit the diagonal PSD's six times larger layout.
+    assert not runtime_module._native_spectral_fits(diagonal, 1, 24*6*16)
+    # Native harmonic and one correlated PSD fit. Another identical size exceeds
+    # the aggregate budget, so the second PSD uses chunked host evaluation.
+    for i in (1, 2):
+        source = xt.mechanics.PSD([1., 10.], density, i, 2., method='modes', n_modes=24)
+        mech.add_source(f'correlated{i}', source, targets='floor')
+    budget = 16+24*16
+    monkeypatch.setattr(runtime_module, '_NATIVE_SPECTRAL_BYTES', budget)
+    runtime = PreparedMechanics(line.mechanics)
+    assert [item.name for item in runtime.native_sources] == ['native']
+    line.mechanics.apply(time_s=.37)
+    expected = alignment(line).copy()
+    runtime.apply(.37)
+    runtime.finish()
+    assert runtime._spectral_receivers['correlated1'] is not None
+    assert runtime._spectral_receivers['correlated2'] is None
+    assert runtime._native_spectral_bytes + runtime._spectral_receiver_bytes == budget
+    np.testing.assert_allclose(alignment(line), expected, atol=3e-17, rtol=2e-14)
+
+
 @for_all_test_contexts
 def test_rayleigh_tracking_clock_and_applied_history(test_context):
     env, line = make_line(test_context)
