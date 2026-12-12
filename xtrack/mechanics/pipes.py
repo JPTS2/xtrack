@@ -11,6 +11,7 @@ yaw require new intersections with the reference survey planes.
 """
 
 from copy import deepcopy
+from contextlib import contextmanager
 from types import MappingProxyType
 import hashlib
 import json
@@ -23,6 +24,7 @@ from ..table import Table
 from ..aperture.aperture import LineAperture
 from ..beam_elements.limit_polygon import LimitPolygon
 from .local_deformations import inherit
+from .motion import frozen_array
 
 
 def _digest(value):
@@ -241,7 +243,12 @@ class ApertureLimits:
     survey cuts for that frozen pose and overwrites the vertices and normals
     of the same elements; aperture is the matching view, also updated in
     place. They start at the installed reference geometry (time_s None).
+    The aperture's geometry is owned by the limits. Edit the mechanical pose
+    and freeze again to change it. A rejected geometry refresh leaves the
+    last applied aperture and tracking limits available for a later retry.
     """
+
+    _survey_columns = ('name', 's', 'XYZ', 'E_matrix')
 
     def __init__(self, bindings, s_positions):
         self._bindings = bindings
@@ -251,8 +258,7 @@ class ApertureLimits:
         positions, points, names = self.aperture._limit_polygons_at_s(s_positions)
         if len(np.unique(positions)) != len(positions):
             raise ValueError('Use distinct aperture check positions')
-        self.s = positions
-        self.s.flags.writeable = False
+        self._s = frozen_array(positions)
         self._prepared_cuts = (self.aperture.prepare_cross_sections_at_s(self.s)
                                if hasattr(self.aperture, 'prepare_cross_sections_at_s') else None)
         elements = {}
@@ -268,65 +274,119 @@ class ApertureLimits:
         self._points = points
         self._normals = _limit_normals(points)
         self._names = names
-        self._remember_geometry()
+        self._survey_geometry = tuple(
+            self.aperture.survey[key].copy() for key in self._survey_columns)
+        self._geometry = self._capture_geometry()
         self.time_s = self.pose_time_s = None
 
-    def _remember_geometry(self):
-        environment = self.aperture._aperture_environment
-        self._geometry = _PackedPipeValidation(
-            self.aperture, environment, environment.pipes.keys(), environment.profiles.keys())
+    @property
+    def s(self):
+        """Immutable longitudinal cut positions [m]."""
+        return self._s
 
-    def _update(self, time_s, pose_time_s, deformations, query_kind, *, poses=None):
+    def _geometry_state(self):
+        aperture = self.aperture
+        return (aperture.context, aperture.is_ring, aperture._is_ring_setting,
+                id(aperture.survey), id(aperture._survey_data),
+                id(aperture._aperture_bounds), id(aperture._profile_polygons))
+
+    def _capture_geometry(self):
+        environment = self.aperture._aperture_environment
+        return (self._geometry_state(), _PackedPipeValidation(
+            self.aperture, environment, environment.pipes.keys(), environment.profiles.keys()))
+
+    def _write_transforms(self, transforms, changed):
+        positions = self.aperture._model.pipe_positions
+        context = self.aperture.context
+        for index in changed:
+            positions[int(self._model_index[index])].transformation.to_nplike()[:] = (
+                context.nparray_to_context_array(transforms[index]))
+
+    def _check_geometry(self):
         if self._failed:
-            raise ValueError('A previous aperture update failed; create new aperture limits')
+            raise ValueError(
+                'A previous aperture update could not be restored; create new aperture limits')
+        state, packed = self._geometry
+        if (state != self._geometry_state()
+                or not packed.matches(self.aperture, self.aperture._aperture_environment)
+                or any(not np.array_equal(self.aperture.survey[key], expected)
+                       for key, expected in zip(self._survey_columns, self._survey_geometry))):
+            raise ValueError('Persistent aperture geometry was edited; restore it or create new limits')
+
+    @contextmanager
+    def _stage_geometry(self, deformations, poses):
+        self._check_geometry()
         bindings = self._bindings
         transforms, moving = bindings._transforms(deformations, poses=poses)
-        unchanged_geometry = self._geometry.matches(
-            self.aperture, self.aperture._aperture_environment)
-        changed = moving
-        if unchanged_geometry:
-            changed = moving[np.any(transforms[moving] != self._last_transforms[moving],
-                                    axis=(1, 2))]
-        if len(changed) or not unchanged_geometry:
-            bindings.coverage.check(transforms, changed)
-            self._failed = True
-            if unchanged_geometry and hasattr(self.aperture, 'update_placement_transforms'):
-                self.aperture.update_placement_transforms({
+        changed = moving[np.any(transforms[moving] != self._last_transforms[moving],
+                                axis=(1, 2))]
+        if not len(changed):
+            yield self._points, self._normals, self._names
+            return
+
+        bindings.coverage.check(transforms, changed)
+        aperture = self.aperture
+        # Native refresh publishes replacement derived arrays. Keep the old
+        # references and journal only the packed placement transforms that
+        # can change. The cut computation can still reject the new bounds.
+        previous = aperture.__dict__.copy()
+        try:
+            if hasattr(aperture, 'update_placement_transforms'):
+                aperture.update_placement_transforms({
                     bindings.coverage.names[index]: transforms[index] for index in changed})
             else:
-                positions = self.aperture._model.pipe_positions
-                context = self.aperture.context
-                for index in changed:
-                    positions[int(self._model_index[index])].transformation.to_nplike()[:] = (
-                        context.nparray_to_context_array(transforms[index]))
-                # Native aperture owns geometry. Retain the full rebuild for
-                # releases without the prepared update and for external edits.
-                self.aperture.build_model()
-                if not unchanged_geometry and self._prepared_cuts is not None:
-                    self._prepared_cuts = self.aperture.prepare_cross_sections_at_s(self.s)
+                self._write_transforms(transforms, changed)
+                # Keep old bounds available for rollback even on releases
+                # that reuse an existing allocation during a rebuild.
+                aperture._aperture_bounds = None
+                aperture.build_model()
             if self._prepared_cuts is None:
-                _, self._points, self._names = self.aperture._limit_polygons_at_s(self.s)
+                _, points, names = aperture._limit_polygons_at_s(self.s)
             else:
-                _, self._points, self._names = self.aperture._limit_polygons_at_s(
+                _, points, names = aperture._limit_polygons_at_s(
                     self.s, prepared=self._prepared_cuts)
-            self._normals = _limit_normals(self._points)
-            self._last_transforms = transforms
-            self._remember_geometry()
-        self._failed = True
-        normal_x, normal_y = self._normals
+            normals = _limit_normals(points)
+            geometry = self._capture_geometry()
+            yield points, normals, names
+        except BaseException as error:
+            aperture.__dict__.clear()
+            aperture.__dict__.update(previous)
+            try:
+                self._write_transforms(self._last_transforms, changed)
+            except BaseException as rollback_error:
+                self._failed = True
+                raise rollback_error from error
+            raise
+
+        self._points, self._normals, self._names = points, normals, names
+        self._last_transforms, self._geometry = transforms, geometry
+
+    def _write_limits(self, points, normals, names):
+        normal_x, normal_y = normals
         # Limits are public numeric objects; restore their values even if the
         # geometry is unchanged (a consumer may have edited a limit directly).
         for limit, vertices, nx, ny, name in zip(
-            self.elements.values(), self._points, normal_x, normal_y, self._names
+            self.elements.values(), points, normal_x, normal_y, names
         ):
             for field, values in (('x_vertices', vertices[:, 0]), ('y_vertices', vertices[:, 1]),
                                   ('x_normal', nx), ('y_normal', ny)):
                 getattr(limit, field)[:] = limit._buffer.context.nparray_to_context_array(values)
             limit.installed_pipe_name = name
+
+    def _update(self, time_s, pose_time_s, deformations, query_kind, *, poses=None):
+        with self._stage_geometry(deformations, poses) as (points, normals, names):
+            try:
+                self._write_limits(points, normals, names)
+            except BaseException as error:
+                try:
+                    self._write_limits(self._points, self._normals, self._names)
+                except BaseException as rollback_error:
+                    self._failed = True
+                    raise rollback_error from error
+                raise
         self.aperture.mechanics_time_s = self.time_s = float(time_s)
         self.aperture.mechanics_pose_time_s = self.pose_time_s = float(pose_time_s)
         self.aperture.mechanics_query_kind = query_kind
-        self._failed = False
 
 
 class PipeBindings:

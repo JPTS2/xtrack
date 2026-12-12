@@ -627,6 +627,102 @@ def test_persistent_aperture_limits_reject_mixed_or_foreign_use():
         line.mechanics.new_aperture_limits([1., 1.])
 
 
+def test_persistent_limits_own_their_cut_positions():
+    _, line, girder = pipe_case()
+    view = line.mechanics
+    view.attach_pipe('installed', body=girder)
+    positions = np.array([.4, 1.6])
+    requested = positions[:1]
+    limits = view.new_aperture_limits(requested)
+    assert requested.flags.writeable
+    positions[0] = 1.5
+    with pytest.raises(ValueError, match='WRITEABLE'):
+        limits.s.flags.writeable = True
+
+    girder.rot_y_rad = .15
+    frozen = view.freeze_at(time_s=.2, aperture_limits=limits)
+    fresh = view.freeze_at(time_s=.2, aperture_at_s=[.4])
+    np.testing.assert_array_equal(limits.s, [.4])
+    assert tuple(frozen.limits) == (.4,)
+    np.testing.assert_allclose(frozen.limits[.4].x_vertices,
+                               fresh.limits[.4].x_vertices, rtol=0, atol=1e-15)
+
+
+@pytest.mark.parametrize('edit', ['placement', 'resolution', 'replace_model', 'survey'])
+def test_persistent_freeze_rejects_edited_derived_geometry(edit):
+    _, line, _ = pipe_case()
+    view = line.mechanics
+    view.attach_pipe('installed', body=None)
+    limits = view.new_aperture_limits([1.])
+    view.freeze_at(time_s=.1, aperture_limits=limits)
+    original = limits.elements[1.].x_vertices.copy()
+    aperture = limits.aperture
+    placement = aperture.pipe_positions['installed']
+    original_transform = placement.transformation.copy()
+    if edit == 'placement':
+        placement.shift_x = .007
+    elif edit == 'resolution':
+        aperture.num_profile_points *= 2
+    elif edit == 'replace_model':
+        aperture.from_dict(aperture.to_dict())
+    else:
+        aperture.survey.s[0] += .01
+    with pytest.raises(ValueError, match='Persistent aperture geometry was edited'):
+        view.freeze_at(time_s=.2, aperture_limits=limits)
+    assert view.last_applied_time_s == limits.time_s == .1
+    np.testing.assert_array_equal(limits.elements[1.].x_vertices, original)
+    if edit == 'placement':
+        placement.raw.transformation.to_nplike()[:] = original_transform
+        view.freeze_at(time_s=.2, aperture_limits=limits)
+        assert view.last_applied_time_s == limits.time_s == .2
+
+
+@pytest.mark.parametrize('backend', ['reference', 'compiled'])
+def test_failed_persistent_cut_refresh_restores_geometry_and_can_retry(backend):
+    class Held:
+        value = .01
+
+        def evaluate(self, time_s, positions_m):
+            return np.full((len(time_s), len(positions_m)), self.value)
+
+    env, line, girder = pipe_case()
+    view = line.mechanics
+    view.attach_pipe('installed', body=girder)
+    source = Held()
+    env.mechanics.add_source('held', source, targets='g', component='s', live=True)
+    limits = view.new_aperture_limits([.15])
+    polygon = limits.elements[.15]
+    line.build_tracker()
+    recorder = view.record_applied_sources(sources='held')
+    first = view.freeze_at(time_s=.1, aperture_limits=limits, backend=backend)
+    aperture = first.aperture
+    prior_transform = aperture.pipe_positions['installed'].transformation.copy()
+    prior_cut = aperture.get_cross_sections_at_s([.15]).cross_section.copy()
+    prior_shift = line['q'].shift_s
+
+    source.value = .08  # The pipe entrance moves beyond the fixed cut at .15 m.
+    with pytest.raises(ValueError, match='No installed pipe covers aperture check'):
+        view.freeze_at(time_s=.2, aperture_limits=limits, backend=backend)
+    assert limits.aperture is aperture
+    assert first.limits[.15] is polygon
+    assert view.last_applied_time_s == limits.time_s == aperture.mechanics_time_s == .1
+    assert line['q'].shift_s == prior_shift
+    assert recorder.n_samples == 1
+    np.testing.assert_array_equal(aperture.pipe_positions['installed'].transformation,
+                                  prior_transform)
+    np.testing.assert_array_equal(aperture.get_cross_sections_at_s([.15]).cross_section,
+                                  prior_cut)
+    np.testing.assert_array_equal(polygon.x_vertices, prior_cut[0, :-1, 0])
+
+    source.value = .02
+    retried = view.freeze_at(time_s=.2, aperture_limits=limits, backend=backend)
+    assert retried.aperture is aperture and retried.limits[.15] is polygon
+    assert line['q'].shift_s == pytest.approx(.02)
+    assert view.last_applied_time_s == limits.time_s == aperture.mechanics_time_s == .2
+    assert recorder.n_samples == 2
+    assert aperture.pipe_positions['installed'].shift_z == pytest.approx(.02)
+
+
 def test_persistent_limits_reuse_unchanged_geometry_and_resolve_poses_once(monkeypatch):
     _, line, girder = pipe_case()
     view = line.mechanics
