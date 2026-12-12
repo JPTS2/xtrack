@@ -15,6 +15,37 @@ from .motion import checked_scalar
 # The mode parameters and requested output samples are separate, unavoidable
 # storage; one receiver's coefficients are the minimum indivisible block.
 _SPECTRAL_RECEIVER_SCRATCH_BYTES = 8 * 1024**2
+_ATL_BASIS_CACHE_BYTES = 128 * 1024**2
+
+
+def _mode_angles(frequency, time_s, *, time_s_error=0., origin=0.):
+    """Temporal phases of finite modes, retaining the compensated clock word."""
+    frequency = np.asarray(frequency, dtype=float)[None, :]
+    time = np.asarray(time_s, dtype=float)[:, None]
+    local = time - origin
+    part = local - time
+    correction = (time - (local - part)) + (-origin - part) + time_s_error
+    cycles = local * frequency
+    angle = 2*np.pi*cycles + 2*np.pi*(correction*frequency)
+    large = np.abs(cycles) >= 1048576.
+    if np.any(large):
+        ff, tt = np.broadcast_arrays(frequency, local)
+        rounded = np.rint(cycles[large])
+        if hasattr(math, 'fma'):
+            frac = np.fromiter((math.fma(float(f), float(t), -float(r))
+                                for f, t, r in zip(ff[large], tt[large], rounded)),
+                               dtype=float, count=len(rounded))
+        else:
+            frac = []
+            for f, t in zip(ff[large], tt[large]):
+                a, b = float(f).as_integer_ratio()
+                c, d = float(t).as_integer_ratio()
+                frac.append((a*c % (b*d))/(b*d))
+            frac = np.asarray(frac)
+        residual = (correction*frequency)[large]
+        angle[large] = 2*np.pi*(frac-np.rint(frac)+residual-np.rint(residual))
+    return angle
+
 
 
 def _sine_phase(frequency, time_s, phase, delay=0.):
@@ -1147,6 +1178,8 @@ class ATLGroundMotion:
     once and hold the pose, or supply a previous-interpolation shot record
     for automatic tracking. cadence='turn' explicitly opts into exact
     automatic turn updates. No per-turn evaluation is needed for a shot.
+    spatial_cache_bytes optionally limits the retained spatial basis; zero
+    evaluates the grouped harmonics in bounded receiver chunks instead.
     """
 
     coefficient_m_s: float
@@ -1159,6 +1192,7 @@ class ATLGroundMotion:
     seed: int
     n_modes: int
     cadence: str = 'shot'
+    spatial_cache_bytes: int | None = None
     unit = 'm'
     frame = 'body_local'
 
@@ -1181,6 +1215,14 @@ class ATLGroundMotion:
             raise ValueError('Use at least 16 random modes')
         if self.cadence not in ('shot', 'turn'):
             raise ValueError("Use ATL cadence='shot' or 'turn'")
+        if self.spatial_cache_bytes is not None and (
+            isinstance(self.spatial_cache_bytes, bool)
+            or not isinstance(self.spatial_cache_bytes, (int, np.integer))
+            or self.spatial_cache_bytes < 0
+        ):
+            raise ValueError('spatial_cache_bytes must be a nonnegative integer or None')
+        if self.spatial_cache_bytes is not None:
+            object.__setattr__(self, 'spatial_cache_bytes', int(self.spatial_cache_bytes))
         positions = frozen_array(self.s_m)
         if positions.ndim != 1 or not len(positions):
             raise ValueError('Use one s_m coordinate per binding target')
@@ -1211,6 +1253,13 @@ class ATLGroundMotion:
         ):
             value.flags.writeable = False
             object.__setattr__(self, name, value)
+        # Multiple independently phased temporal modes can share one ring
+        # harmonic. Fold negative k only after evaluating their temporal phase.
+        harmonics, groups = np.unique(np.abs(k), return_inverse=True)
+        harmonics.flags.writeable = groups.flags.writeable = False
+        object.__setattr__(self, '_spatial_harmonics', harmonics)
+        object.__setattr__(self, '_spatial_groups', groups)
+        object.__setattr__(self, '_spatial_basis', None)
 
     def _check_receivers(self, count):
         if count != len(self.s_m):
@@ -1229,17 +1278,37 @@ class ATLGroundMotion:
         constant = -1j*lines.imag.sum(axis=0)
         return self._frequencies, np.concatenate((lines, constant[None, :]), axis=0)
 
-    def evaluate(self, time_s, positions_m):
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
         self._check_receivers(len(positions_m))
-        self._check_time(time_s)
-        phase = np.exp(2j*np.pi*(np.asarray(time_s)[:, None]-self.time_ref_s)
-                       * self._frequencies)
-        chunk = max(1, _SPECTRAL_RECEIVER_SCRATCH_BYTES // (64*self.n_modes))
+        self._check_time(time_s, time_s_error)
+        # The anchored difference is zero exactly at the reference epoch.
+        phase = np.expm1(1j*_mode_angles(self._frequencies[:-1], time_s,
+                                        time_s_error=time_s_error, origin=self.time_ref_s))
+        terms = phase * self._coefficients
+        folded = np.where(self._wavevectors > 0., terms, -terms.conj())
+        harmonics = self._spatial_harmonics
+        grouped = np.zeros((len(time_s), len(harmonics)), dtype=complex)
+        for row, values in zip(grouped, folded):
+            np.add.at(row, self._spatial_groups, values)
+        s = np.remainder(self.s_m, self.circumference_m)
+        chunk = max(1, _SPECTRAL_RECEIVER_SCRATCH_BYTES // (32*len(harmonics)))
+        basis = self._spatial_basis
+        budget = (_ATL_BASIS_CACHE_BYTES if self.spatial_cache_bytes is None
+                  else self.spatial_cache_bytes)
+        if basis is None and len(harmonics)*len(s)*16 <= budget:
+            basis = np.empty((len(harmonics), len(s)), dtype=complex)
+            for start in range(0, len(s), chunk):
+                stop = min(start+chunk, len(s))
+                basis[:, start:stop] = np.exp(1j*harmonics[:, None]*s[start:stop])
+            basis.flags.writeable = False
+            object.__setattr__(self, '_spatial_basis', basis)
         output = np.empty((len(time_s), len(self.s_m)))
-        for start in range(0, len(self.s_m), chunk):
-            stop = min(start+chunk, len(self.s_m))
-            _, coefficients = self._terms(self.s_m[start:stop])
-            output[:, start:stop] = (phase @ coefficients).imag
+        if basis is not None:
+            return (grouped @ basis).imag
+        for start in range(0, len(s), chunk):
+            stop = min(start+chunk, len(s))
+            basis_chunk = np.exp(1j*harmonics[:, None]*s[start:stop])
+            output[:, start:stop] = (grouped @ basis_chunk).imag
         return output
 
 

@@ -109,6 +109,25 @@ def test_atl_anchor_periodic_order_scale_and_serialization():
             source.evaluate([t], positions)
 
 
+def test_grouped_atl_matches_every_original_mode(monkeypatch):
+    from xtrack.mechanics import sources
+    s = [0., 1., 9.5, 40., 101., 1e5 + 1.]
+    source = atl(s_m=s, n_modes=8192, min_wavelength_m=100.)
+    times = source.time_ref_s + np.array([0., 1e-3, 321., 123456.])
+    f, coefficients = source._terms(s)
+    expected = (np.exp(2j*np.pi*(times[:, None]-source.time_ref_s)*f) @ coefficients).imag
+    actual = source.evaluate(times, np.zeros((len(s), 3)))
+    np.testing.assert_allclose(actual, expected, atol=1e-18, rtol=0.)
+    assert np.all(actual[0] == 0.)
+    assert len(source._spatial_harmonics) < source.n_modes
+    assert source._spatial_basis is not None
+    monkeypatch.setattr(sources, '_ATL_BASIS_CACHE_BYTES', 0)
+    uncached = atl(s_m=s, n_modes=8192, min_wavelength_m=100.)
+    np.testing.assert_allclose(uncached.evaluate(times, np.zeros((len(s), 3))),
+                               actual, atol=1e-18, rtol=0.)
+    assert uncached._spatial_basis is None
+
+
 @pytest.mark.parametrize('changes', [
     dict(coefficient_m_s=-1.), dict(circumference_m=0.), dict(duration_s=100.),
     dict(min_period_s=0.), dict(min_wavelength_m=200e3), dict(s_m=[]),
