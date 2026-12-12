@@ -575,7 +575,8 @@ class MechanicalTimeSeries:
         provider = self._providers.get(name)
         if provider is None:
             return sample_at(self.time_s, self.values[name], time_s,
-                             interpolation=self.replay_modes[name], selection=selection)
+                             interpolation=self.replay_modes[name], selection=selection,
+                             time_s_error=time_s_error)
         self._check_time(time_s)
         # At a represented record knot the exact provider has already been
         # evaluated on the complete receiver set. A nonzero compensated
@@ -585,7 +586,8 @@ class MechanicalTimeSeries:
                 and time_s == self.time_s[knot]):
             return self.values[name][knot, selection]
         if type(provider) is RigidMotion:
-            return sample_at(provider.time_s, provider.values, time_s, selection=selection)
+            return sample_at(provider.time_s, provider.values, time_s, selection=selection,
+                             time_s_error=time_s_error)
         values = self._manager()._evaluate_source(
             binding, np.array([time_s]), positions=positions, provider=provider,
             time_s_error=time_s_error,
@@ -1197,11 +1199,16 @@ class MechanicsManager:
         if positions is None:
             positions = self._receivers(binding)
         source = binding.source if provider is None else provider
-        from .sources import ATLGroundMotion, RayleighWaveField, _RayleighWaveReceivers
+        from .motion import ModalMotion
+        from .sources import (
+            ATLGroundMotion, Harmonic, RayleighWaveField, Spectrum, TimeSeries,
+            _RayleighWaveReceivers,
+        )
         from .rayleigh import RayleighSpatialPlan
 
         kwargs = (dict(time_s_error=time_s_error)
-                  if type(source) in (ATLGroundMotion, RayleighWaveField,
+                  if type(source) in (ATLGroundMotion, Harmonic, ModalMotion, Spectrum,
+                                      TimeSeries, RayleighWaveField,
                                       _RayleighWaveReceivers, RayleighSpatialPlan) else {})
         values = np.asarray(source.evaluate(time_s=time_s, positions_m=positions, **kwargs))
         if np.iscomplexobj(values) or not np.all(np.isfinite(values)):
@@ -1497,12 +1504,12 @@ class MechanicsManager:
     def _source_mask(self, names):
         return tuple(dict.fromkeys((*self._source_names(names), *self._disabled)))
 
-    def _sample_live_values(self, time_s, *, bodies=None, disabled_sources=()):
+    def _sample_live_values(self, time_s, *, bodies=None, disabled_sources=(), time_s_error=0.):
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
             raise ValueError('time_s must be a finite scalar in seconds')
         needed = self._body_closure(bodies)
         return {
-            name: self._evaluate_source(binding, np.array([time_s]))[0]
+            name: self._evaluate_source(binding, np.array([time_s]), time_s_error=time_s_error)[0]
             for name, binding in self.sources.items()
             if binding.live
             and name not in disabled_sources
@@ -1566,6 +1573,7 @@ class MechanicsManager:
         include_installation=True,
         bodies=None,
         _source_values=None,
+        _time_s_error=0.,
     ):
         """Inspect independent xt.Frame world poses, without changing the line.
 
@@ -1582,6 +1590,7 @@ class MechanicsManager:
                 include_installation=include_installation,
                 bodies=bodies,
                 _source_values=_source_values,
+                _time_s_error=_time_s_error,
             ),
         )
 
@@ -1594,6 +1603,7 @@ class MechanicsManager:
         include_installation=True,
         bodies=None,
         _source_values=None,
+        _time_s_error=0.,
     ):
         """Finite affine increments about each body's nominal local frame."""
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
@@ -1639,16 +1649,18 @@ class MechanicsManager:
                     )
                 if type(binding.source) is RigidMotion:
                     source = binding.source
-                    values = sample_at(source.time_s, source.values, time_s, selection=indices)
+                    values = sample_at(source.time_s, source.values, time_s,
+                                       selection=indices, time_s_error=_time_s_error)
                 else:
                     # Arbitrary stochastic sources may depend on the complete
                     # receiver set. Evaluate jointly, then select, preserving
                     # their seed/correlation contract.
-                    values = self._evaluate_source(binding, np.array([time_s]))[0][
-                        indices
-                    ]
+                    values = self._evaluate_source(
+                        binding, np.array([time_s]), time_s_error=_time_s_error,
+                    )[0, indices]
             else:
-                values = time_series._sample(binding, time_s, selection=indices)
+                values = time_series._sample(binding, time_s, selection=indices,
+                                             time_s_error=_time_s_error)
             for target, value in zip(targets, values):
                 _check_transverse_values(self[target], value)
                 shifts[target] += value[:3]
@@ -2892,62 +2904,71 @@ class LineMechanics:
         finally:
             self._prepared_empty_log = None
 
+    def _tracking_window_clocks(self, particles, *, num_turns, prepared):
+        """First and final turn-entry epochs for predictable tracking windows."""
+        from scipy.constants import c
+        from .runtime import has_fixed_reference
+
+        num_turns = 1 if num_turns is None else num_turns
+        if not isinstance(num_turns, (int, np.integer)) or num_turns < 1:
+            return None
+        tracker = self.line.tracker
+        if tracker.iscollective or self.line.enable_time_dependent_vars:
+            return None
+        fixed = self._runtime.fixed_reference if self._runtime is not None else has_fixed_reference(tracker)
+        if not fixed:
+            return None
+        beta = float(particles._xobject.beta0[0])
+        if not np.isfinite(beta) or beta <= 0:
+            return None
+
+        step = tracker._tracker_data_base.line_length / (beta * c)
+        high = float(particles.time_s)
+        if prepared:
+            first = self._runtime._clock_for(particles, high, particles.reference_turns, step)
+        else:
+            first = CompensatedFloat(high, float(particles.time_s_error))
+        last = first
+        # Match the scheduler's repeated updates, including their rounding
+        # at the endpoint. Exact products need not give the same high/low pair.
+        for _ in range(num_turns - 1):
+            last += step
+        return first + self._time_origin_s, last + self._time_origin_s
+
     def _check_tracking_window(self, particles, *, num_turns, prepared):
         """Validate known finite replay domains before advancing any particles."""
         from scipy.constants import c
-        from .runtime import has_fixed_reference
         from .sources import ATLGroundMotion, PlaneWave, PointSource, VectorGroundMotion
         from .sources import source_time_bounds
 
-        if num_turns is None:
-            num_turns = 1
-        if not isinstance(num_turns, (int, np.integer)) or num_turns < 1:
-            return
-        tracker = self.line.tracker
-        if tracker.iscollective or self.line.enable_time_dependent_vars:
-            return
         record = self._time_series
         bounded = {}
         for name, binding in self.manager.sources.items():
             if not self._source_enabled(binding):
                 continue
+            atl = binding.source if type(binding.source) is ATLGroundMotion else None
             if record is not None and not binding.live and name in record.values:
                 bounds = (record.time_s[0], record.time_s[-1])
-                if type(binding.source) is ATLGroundMotion:
-                    start, stop = source_time_bounds(binding.source, ())
-                    bounds = (max(bounds[0], start), min(bounds[1], stop))
+            elif atl is not None:
+                bounds = None
             else:
                 positions = ()
                 if type(binding.source) in (PlaneWave, PointSource, VectorGroundMotion):
                     positions = self.manager._receivers(binding)
                 bounds = source_time_bounds(binding.source, positions)
-            if bounds is not None:
-                bounded[name] = bounds
+            if bounds is not None or atl is not None:
+                bounded[name] = (bounds, atl)
         if not bounded:
             return
         needed = self.manager._body_closure(self._consumed_bodies())
-        bounded = {name: bounds for name, bounds in bounded.items()
+        bounded = {name: limits for name, limits in bounded.items()
                    if needed.intersection(self.manager.sources[name].targets)}
         if not bounded:
             return
-        fixed = self._runtime.fixed_reference if self._runtime is not None else has_fixed_reference(tracker)
-        if not fixed:
+        clocks = self._tracking_window_clocks(particles, num_turns=num_turns, prepared=prepared)
+        if clocks is None:
             return
-
-        first = float(particles.time_s)
-        beta = float(particles._xobject.beta0[0])
-        if not np.isfinite(beta) or beta <= 0:
-            return
-        step = tracker._tracker_data_base.line_length / (beta * c)
-        if prepared:
-            clock = self._runtime._clock_for(particles, first, particles.reference_turns, step)
-        else:
-            clock = CompensatedFloat(first, float(particles.time_s_error))
-        # Match each scheduler's arithmetic exactly at record boundaries.
-        for _ in range(num_turns - 1):
-            clock += step
-        first += self._time_origin_s
-        last = float(clock) + self._time_origin_s
+        first, last = clocks
 
         passage = self._sampling == 'passage'
         if passage:
@@ -2960,7 +2981,7 @@ class LineMechanics:
                  float(table['s', name]) / speed)
                 for name in self._attachments
             ]
-        for name, (start, stop) in bounded.items():
+        for name, (bounds, atl) in bounded.items():
             lo, hi = first, last
             if passage:
                 targets = self.manager.sources[name].targets
@@ -2969,11 +2990,18 @@ class LineMechanics:
                     continue
                 lo += min(delays)
                 hi += max(delays)
-            if lo < start or hi > stop:
-                raise ValueError(
-                    f'{name}: requested mechanics freeze times [{lo:.17g}, {hi:.17g}] s '
-                    f'lie outside the motion record [{start:.17g}, {stop:.17g}] s'
-                )
+            # ATL is a continuous law with an explicit physical validity
+            # interval. A sampled record instead declares float64 endpoints.
+            if atl is not None:
+                atl._check_time(lo.hi, lo.lo)
+                atl._check_time(hi.hi, hi.lo)
+            if bounds is not None:
+                start, stop = bounds
+                if lo.hi < start or hi.hi > stop:
+                    raise ValueError(
+                        f'{name}: requested mechanics freeze times [{lo.hi:.17g}, {hi.hi:.17g}] s '
+                        f'lie outside the motion record [{start:.17g}, {stop:.17g}] s'
+                    )
 
     def _check_prepared_empty_log(self, log):
         if log is not None and log:
@@ -2982,18 +3010,20 @@ class LineMechanics:
                 'restart tracking with a fixed log'
             )
 
-    def _apply_for_tracking(self, time_s):
+    def _apply_for_tracking(self, time_s, *, time_s_error=0.):
+        clock = CompensatedFloat(time_s, time_s_error) + self._time_origin_s
         admitted_log = self._prepared_empty_log
         self._check_prepared_empty_log(admitted_log)
         if self._runtime is not None:
-            self._runtime.apply(time_s + self._time_origin_s, self._time_series)
+            self._runtime.apply(clock.hi, self._time_series, time_s_error=clock.lo)
         else:
             self._check_automatic_pipes(
                 binding for binding in self.manager.sources.values()
                 if self._source_enabled(binding)
             )
             self.apply(
-                time_s=time_s + self._time_origin_s,
+                time_s=clock.hi,
+                _time_s_error=clock.lo,
                 time_series=self._time_series,
                 sampling=self._sampling,
                 disabled_sources=self._disabled_tracking_sources(),
@@ -3012,6 +3042,7 @@ class LineMechanics:
         backend='reference',
         _source_values=None,
         _passage_speed=None,
+        _time_s_error=0.,
     ):
         """Update this line only at a physical time; other beam buffers stay put.
 
@@ -3043,6 +3074,7 @@ class LineMechanics:
                 self.manager._sample_live_values(
                     time_s, bodies=consumed,
                     disabled_sources=set(disabled_sources) | set(live_values),
+                    time_s_error=_time_s_error,
                 )
             )
             if prepared is not None:
@@ -3066,6 +3098,7 @@ class LineMechanics:
                 disabled_sources=disabled_sources,
                 bodies=consumed,
                 _source_values=live_values,
+                _time_s_error=_time_s_error,
             )
             updates = self._updates(poses, check=False)
         elif sampling == 'passage':
@@ -3092,8 +3125,10 @@ class LineMechanics:
             table = self.line.get_table()
             updates = []
             for name in self._attachments:
+                arrival = CompensatedFloat(time_s, _time_s_error) + float(table['s', name]) / speed
                 poses = self.manager.get_body_poses(
-                    time_s=time_s + float(table['s', name]) / speed,
+                    time_s=arrival.hi,
+                    _time_s_error=arrival.lo,
                     time_series=time_series,
                     disabled_sources=disabled_sources,
                     bodies=self._occurrence_bodies(name),

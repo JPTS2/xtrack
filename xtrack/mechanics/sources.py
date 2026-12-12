@@ -47,12 +47,12 @@ def _mode_angles(frequency, time_s, *, time_s_error=0., origin=0.):
     return angle
 
 
-def _sine_phase(frequency, time_s, phase, delay=0.):
+def _sine_phase(frequency, time_s, phase, delay=0., *, time_s_error=0.):
     """Evaluate spectral lines with a bounded phase at large physical times."""
     time_s = np.asarray(time_s, dtype=float)
     local = time_s - delay
     cycles = frequency * local
-    angle = (2 * np.pi * frequency) * local + phase
+    angle = (2 * np.pi * frequency) * (local + time_s_error) + phase
     large = np.abs(cycles) >= 1048576.
     if np.any(large):
         part = local - time_s
@@ -70,7 +70,7 @@ def _sine_phase(frequency, time_s, phase, delay=0.):
                 a, b = float(t).as_integer_ratio()
                 fractions.append((numerator*a % (denominator*b)) / (denominator*b))
             fractions = np.asarray(fractions)
-        residual = frequency * error[large]
+        residual = frequency * (error[large] + time_s_error)
         angle[large] = 2*np.pi*(fractions-np.rint(fractions)
                                 + residual-np.rint(residual)) + phase
     return np.sin(angle)
@@ -94,8 +94,9 @@ def _scalar_displacement_samples(values, time_s, positions_m):
 # Primitive motion inputs
 ################################################################################
 
-def _evaluate_samples(knots, values, interpolation, time_s, positions_m, *, broadcast_single=False):
-    from .motion import checked_sample_times
+def _evaluate_samples(knots, values, interpolation, time_s, positions_m, *,
+                      broadcast_single=False, time_s_error=0.):
+    from .motion import checked_sample_times, sample_at
 
     times = checked_sample_times(time_s)
     knots, values = np.asarray(knots), np.asarray(values)
@@ -107,6 +108,11 @@ def _evaluate_samples(knots, values, interpolation, time_s, positions_m, *, broa
         values = np.broadcast_to(values, (len(knots), len(positions_m)) + values.shape[2:])
     if values.shape[1] != len(positions_m):
         raise ValueError('Time-series channels must match source targets')
+    if time_s_error and len(times):
+        return np.stack([
+            sample_at(knots, values, time, interpolation=interpolation, time_s_error=time_s_error)
+            for time in times
+        ])
     if interpolation == 'previous':
         return values[np.searchsorted(knots, times, side='right') - 1].copy()
     flat = values.reshape(len(knots), -1)
@@ -161,9 +167,10 @@ class TimeSeries:
     def frame(self):
         return 'body_local_rigid' if self.values.ndim == 3 else 'body_local'
 
-    def evaluate(self, time_s, positions_m):
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
         return _evaluate_samples(self.time_s, self.values, self.interpolation,
-                                 time_s, positions_m, broadcast_single=True)
+                                 time_s, positions_m, broadcast_single=True,
+                                 time_s_error=time_s_error)
 
     def to_dict(self):
         return dict(time_s=self.time_s.tolist(), values=self.values.tolist(),
@@ -201,15 +208,16 @@ class Spectrum:
             object.__setattr__(self, name, tuple(value))
 
     @staticmethod
-    def _evaluate_lines(time_s, frequency_hz, amplitude, phase_rad):
+    def _evaluate_lines(time_s, frequency_hz, amplitude, phase_rad, *, time_s_error=0.):
         time_s = np.asarray(time_s)
         values = np.zeros(time_s.shape)
         for f, a, phase in zip(frequency_hz, amplitude, phase_rad):
-            values += a * _sine_phase(f, time_s, phase)
+            values += a * _sine_phase(f, time_s, phase, time_s_error=time_s_error)
         return values
 
-    def evaluate(self, time_s, positions_m):
-        values = self._evaluate_lines(time_s, self.frequency_hz, self.amplitude, self.phase_rad)
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
+        values = self._evaluate_lines(time_s, self.frequency_hz, self.amplitude,
+                                      self.phase_rad, time_s_error=time_s_error)
         return np.broadcast_to(values[:, None], (len(time_s), len(positions_m))).copy()
 
 
@@ -532,9 +540,10 @@ class Harmonic:
         if self.frequency_hz < 0:
             raise ValueError('frequency_hz must be nonnegative')
 
-    def evaluate(self, time_s, positions_m):
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
         values = Spectrum._evaluate_lines(
-            time_s, (self.frequency_hz,), (self.amplitude,), (self.phase_rad,)
+            time_s, (self.frequency_hz,), (self.amplitude,), (self.phase_rad,),
+            time_s_error=time_s_error,
         )
         return np.broadcast_to(values[:, None], (len(time_s), len(positions_m))).copy()
 

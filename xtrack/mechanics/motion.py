@@ -15,15 +15,30 @@ from ..table import Table
 COORDINATES = ('shift_x', 'shift_y', 'shift_s', 'rot_x_rad', 'rot_y_rad', 'rot_s_rad')
 
 
-def sample_at(times, values, time_s, *, interpolation='linear', selection=slice(None)):
+def sample_at(times, values, time_s, *, interpolation='linear', selection=slice(None),
+              time_s_error=0.):
     if time_s < times[0] or time_s > times[-1]:
         raise ValueError('Requested time lies outside the computed motion record')
     index = int(np.searchsorted(times, time_s, side='right')) - 1
+    # Record coverage is specified by the stored float64 keys. If a clock
+    # rounds to an endpoint, clamp only its outward residual. Interior knots
+    # use the two-word epoch to choose the correct side of a held sample.
+    if time_s == times[index] and time_s_error < 0. and index > 0:
+        index -= 1
     first = values[index, selection]
-    if interpolation == 'previous' or time_s == times[index]:
+    if interpolation == 'previous' or index == len(times) - 1:
         return first
-    weight = (time_s - times[index]) / (times[index + 1] - times[index])
-    return first + weight * (values[index + 1, selection] - first)
+    interval = times[index + 1] - times[index]
+    second = values[index + 1, selection]
+    if time_s == times[index + 1]:
+        # This bracket was selected by a negative residual at the upper
+        # knot. Interpolate from that knot to retain an arbitrarily tiny lag.
+        return second - (time_s_error / interval) * (first - second)
+    delta = (time_s - times[index]) + time_s_error
+    if delta <= 0.:
+        return first
+    weight = delta / interval
+    return first + weight * (second - first)
 
 
 def frozen_array(value):
@@ -387,18 +402,24 @@ class ModalMotion:
         return (self.time_s.nbytes + self.amplitudes.nbytes + self.mode_shapes.nbytes
                 + (0 if groups is None else groups.nbytes))
 
-    def evaluate(self, time_s, positions_m):
+    def evaluate(self, time_s, positions_m, *, time_s_error=0.):
         if len(positions_m) != len(self.target_names):
             raise ValueError('Modal motion channels must match source targets')
         times = checked_sample_times(time_s)
         if np.any(times < self.time_s[0]) or np.any(times > self.time_s[-1]):
             raise ValueError('Requested time lies outside the modal motion record')
-        upper = np.searchsorted(self.time_s, times, side='right')
-        upper = np.minimum(upper, len(self.time_s) - 1)
-        lower = upper - 1
-        fraction = (times - self.time_s[lower]) / (self.time_s[upper] - self.time_s[lower])
-        fraction = fraction.reshape((-1,) + (1,) * (self.amplitudes.ndim - 1))
-        amplitudes = self.amplitudes[lower] * (1 - fraction) + self.amplitudes[upper] * fraction
+        if time_s_error and len(times):
+            amplitudes = np.stack([
+                sample_at(self.time_s, self.amplitudes, time, time_s_error=time_s_error)
+                for time in times
+            ])
+        else:
+            upper = np.searchsorted(self.time_s, times, side='right')
+            upper = np.minimum(upper, len(self.time_s) - 1)
+            lower = upper - 1
+            fraction = (times - self.time_s[lower]) / (self.time_s[upper] - self.time_s[lower])
+            fraction = fraction.reshape((-1,) + (1,) * (self.amplitudes.ndim - 1))
+            amplitudes = self.amplitudes[lower] * (1 - fraction) + self.amplitudes[upper] * fraction
         if self.amplitude_groups is None:
             return np.einsum('tm,mbc->tbc', amplitudes, self.mode_shapes)
         return np.einsum(

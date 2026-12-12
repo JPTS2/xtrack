@@ -527,7 +527,8 @@ class PreparedMechanics:
                     f'{name}: supply a computed motion record for this source'
                 )
             elif type(source) is RigidMotion:
-                values = sample_at(source.time_s, source.values, time_s)
+                values = sample_at(source.time_s, source.values, time_s,
+                                   time_s_error=time_s_error)
             else:
                 values = self.manager._evaluate_source(
                     binding, np.array([time_s]), positions=item.positions, time_s_error=time_s_error,

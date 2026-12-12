@@ -11,12 +11,15 @@ import xtrack as xt
 from xtrack.composer.positions import CompensatedFloat
 
 
-def make_clock_line():
+def make_clock_line(period_s=None):
     env = xt.Environment()
     env.new('d',xt.Drift,length=90639.69986590669)
     env.new('q',xt.Quadrupole,length=.5,k1=0.)
     line = env.new_line(components=['d','q'])
     line.set_particle_ref('positron',p0c=45.6e9)
+    if period_s is not None:
+        beta = float(line.particle_ref.beta0[0])
+        line['d'].length = beta * c * period_s - line['q'].length
     line.build_tracker(_context=xo.ContextCpu())
     line.mechanics.new_girder('g',elements=['q'])
     env.mechanics.add_source('clock_probe',xt.mechanics.Harmonic(1e-7,1000.,.4),
@@ -120,3 +123,73 @@ def test_reference_tracking_accepts_motion_record_endpoint_at_large_time():
     with pytest.raises(ValueError, match='lie outside the motion record'):
         line.track(particle, num_turns=1)
     assert particle.at_turn[0] == num_turns
+
+
+def test_atl_window_preflight_rejects_compensated_endpoint_before_tracking():
+    # Arrange a train of binary64 0.1 s turns. The sixth entry clock is
+    # (0.5, +2.78e-17) s, beyond the strict physical ATL endpoint.
+    line = make_clock_line(period_s=.1)
+    view = line.mechanics
+    view.freeze_updates()
+    line.env.mechanics.remove_source('clock_probe')
+    view.manager.add_source('atl', xt.mechanics.ATLGroundMotion(
+        coefficient_m_s=1e-18, s_m=[10.], circumference_m=100e3, time_ref_s=0.,
+        duration_s=.5, min_period_s=.2, min_wavelength_m=100., seed=46,
+        n_modes=32, cadence='turn',
+    ), targets='g')
+    beta = float(line.particle_ref.beta0[0])
+    assert line.get_length() / (beta * c) == .1
+    for backend, log in [
+        ('auto', None), ('auto', xt.Log()), ('reference', None),
+        ('compiled', xt.Log(clock=lambda line, particles: particles.time_s)),
+    ]:
+        view.enable_vibrations(backend=backend)
+        particle = line.build_particles()
+        with pytest.raises(ValueError, match='outside the ATL motion interval'):
+            line.track(particle, num_turns=6, log=log)
+        assert particle.at_turn[0] == 0
+        assert particle.time_s == particle.time_s_error == 0.
+        line.track(particle, num_turns=5, log=log)
+        assert particle.at_turn[0] == 5
+        view.freeze_updates()
+
+
+def test_held_record_selects_the_correct_side_of_a_compensated_world_knot():
+    line = make_clock_line()
+    view = line.mechanics
+    view.freeze_updates()
+    manager = line.env.mechanics
+    manager.remove_source('clock_probe')
+    epoch = 86400.
+    # The world hi word is exactly the stored interior knot in both cases.
+    times = np.array([epoch - 1., epoch, epoch + 1.])
+    source = xt.mechanics.TimeSeries(times, [0., 1e-4, 1e-4], interpolation='previous')
+    samples = np.zeros((3, 1, 6))
+    samples[:, 0, 1] = source.values
+    for mode in ('direct', 'record', 'live'):
+        manager.add_source('hold', source, targets='g', live=(mode == 'live'))
+        record = (xt.mechanics.MechanicalTimeSeries(
+            manager, times, {'hold': samples}, interpolation='previous',
+        ) if mode == 'record' else None)
+        for backend, log in [('auto', None), ('auto', xt.Log()), ('reference', None)]:
+            view.enable_vibrations(backend=backend, time_origin_s=60., time_series=record)
+            for residual, expected in [(-4e-12, 0.), (4e-12, 1e-4)]:
+                particle = line.build_particles()
+                particle.time_s = epoch - 60.
+                particle.time_s_error = residual
+                line.track(particle, log=log)
+                assert line['q'].shift_y == pytest.approx(expected, rel=0., abs=1e-18)
+            view.freeze_updates()
+        manager.remove_source('hold')
+
+
+def test_linear_sampling_resolves_compensated_lag_at_upper_knot():
+    from xtrack.mechanics.motion import sample_at
+
+    times = np.array([0., 1., 2.])
+    values = np.array([[1.], [0.], [1.]])
+    residual = 2.**-55
+    assert sample_at(times, values, 1., selection=0, time_s_error=-residual) == residual
+    assert sample_at(times, values, 1., selection=0, time_s_error=residual) == residual
+    # Record coverage uses the represented float64 endpoint.
+    assert sample_at(times, values, 2., selection=0, time_s_error=residual) == values[-1, 0]

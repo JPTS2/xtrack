@@ -382,8 +382,6 @@ class Tracker:
         if (self.line._mechanics_updates_enabled and not args
                 and kwargs.get('ele_start') in (None, 0)
                 and kwargs.get('ele_stop') is None and kwargs.get('num_elements') is None
-                and (kwargs.get('log') is None
-                     or type(kwargs.get('log')) is Log and not kwargs['log'])
                 and not kwargs.get('backtrack', False)):
             self.line.mechanics._check_tracking_window(
                 particles, num_turns=kwargs.get('num_turns'), prepared=prepared_scheduler,
@@ -1549,7 +1547,9 @@ class Tracker:
             if particles is not None and not _is_resume_within_turn(tt, tt_resume):
                 self._prepare_particle_time_s_and_reference_turns(particles)
                 if self.line._mechanics_updates_enabled:
-                    self.line.mechanics._apply_for_tracking(particles.time_s)
+                    self.line.mechanics._apply_for_tracking(
+                        particles.time_s, time_s_error=particles.time_s_error,
+                    )
 
             if log is not None and not _is_resume_within_turn(tt, tt_resume):
                 self._handle_log(_session_to_resume=_session_to_resume,
