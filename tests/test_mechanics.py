@@ -95,7 +95,13 @@ def test_sources_time_series_replay_and_local_static_changes():
         direct = env.mechanics.get_body_poses(time_s=t)
         stored = env.mechanics.get_body_poses(time_s=t, time_series=series)
         for name in direct:
-            np.testing.assert_array_equal(direct[name].matrix, stored[name].matrix)
+            # Scalar and batched waveform evaluations may round differently.
+            eps = 8 * np.finfo(float).eps
+            np.testing.assert_allclose(direct[name].matrix[:3, :3],
+                                       stored[name].matrix[:3, :3], rtol=0, atol=eps)
+            np.testing.assert_allclose(direct[name].matrix[:3, 3],
+                                       stored[name].matrix[:3, 3],
+                                       rtol=eps, atol=eps * 50e-9)
     g1.shift_y = 20e-6
     env.mechanics.apply(time_s=.05, time_series=series)
     with pytest.raises(ValueError):

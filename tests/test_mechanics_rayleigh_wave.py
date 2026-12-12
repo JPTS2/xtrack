@@ -218,6 +218,23 @@ def test_prepared_rayleigh_field_preserves_arbitrary_support_response():
     assert fallback._spatial_plan.direct_basis is None
 
 
+def test_exact_record_knots_reuse_samples_and_immutable_nominal_frames(monkeypatch):
+    # Keep the environment alive: the manager owns a weak reference to it.
+    env = xt.Environment()
+    manager = env.mechanics
+    manager.new_girder('g', at=xt.Frame(), supports=dict(x=[0.], y=[-.5], s=[0.], contact_width=.1))
+    source = M.RayleighWaveField([.01, 1.], [1e-12, 1e-13], 123, 1000., n_modes=32)
+    manager.add_source('ground', source, targets='g')
+    first = manager.compute_time_series(time_s=[0., .1])
+    second = manager.compute_time_series(time_s=[.1, .2])
+    assert first.body_frames is second.body_frames
+    def unexpected(*args, **kwargs):
+        pytest.fail('Exact provider was reevaluated at a recorded knot')
+    monkeypatch.setattr(M.RayleighWaveField, 'evaluate', unexpected)
+    np.testing.assert_array_equal(first._sample(manager.sources['ground'], .1),
+                                  first.values['ground'][-1])
+
+
 def test_large_epoch_mode_phase_retains_clock_residual():
     from fractions import Fraction
     from xtrack.mechanics.sources import _mode_angles

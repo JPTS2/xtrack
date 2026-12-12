@@ -552,9 +552,7 @@ class MechanicalTimeSeries:
         self._live_targets = {
             name: manager.sources[name].targets for name in self.omitted_live_sources
         }
-        self.body_frames = MappingProxyType(
-            {name: self._freeze(body._nominal) for name, body in manager.bodies.items()}
-        )
+        self.body_frames = manager._record_body_frames()
         self.time_s = times
         self.values = MappingProxyType(arrays)
         if interpolation not in ('linear', 'previous'):
@@ -579,6 +577,13 @@ class MechanicalTimeSeries:
             return sample_at(self.time_s, self.values[name], time_s,
                              interpolation=self.replay_modes[name], selection=selection)
         self._check_time(time_s)
+        # At a represented record knot the exact provider has already been
+        # evaluated on the complete receiver set. A nonzero compensated
+        # residual is a different physical epoch and still needs evaluation.
+        knot = np.searchsorted(self.time_s, time_s)
+        if (time_s_error == 0. and knot < len(self.time_s)
+                and time_s == self.time_s[knot]):
+            return self.values[name][knot, selection]
         if type(provider) is RigidMotion:
             return sample_at(provider.time_s, provider.values, time_s, selection=selection)
         values = self._manager()._evaluate_source(
@@ -586,11 +591,6 @@ class MechanicalTimeSeries:
             time_s_error=time_s_error,
         )
         return values[0, selection]
-
-    @staticmethod
-    def _freeze(value):
-        array = np.asarray(value, dtype=float)
-        return np.frombuffer(array.tobytes(), dtype=float).reshape(array.shape)
 
     def get_table(self, body):
         """Direct source coordinates; no static or inherited motion.
@@ -658,6 +658,7 @@ class MechanicsManager:
         self._revision = 0
         self._disabled = ()
         self._support_plans = (None, {})
+        self._record_frames = (None, None)
 
     @property
     def env(self):
@@ -1411,6 +1412,15 @@ class MechanicsManager:
             plans[targets] = WorldPlan.from_operators([
                 SupportOperator.from_body(body._nominal, body._supports) for body in bodies])
         return plans[targets]
+
+    def _record_body_frames(self):
+        """Share immutable nominal-frame snapshots between records of one revision."""
+        revision, frames = self._record_frames
+        if revision != self._revision:
+            frames = MappingProxyType({name: frozen_array(body._nominal)
+                                       for name, body in self.bodies.items()})
+            self._record_frames = (self._revision, frames)
+        return frames
 
     def _receivers(self, binding):
         """World sampling positions of a binding: support patches for world fields."""
