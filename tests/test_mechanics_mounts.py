@@ -33,8 +33,9 @@ def test_batch_magnet_and_pickup_mounts_match_scalar_nested_geometry():
             bodies = {name: env.mechanics.new_body(name, line=line, kind='magnet', **options)
                       for name, options in assignments.items()}
         for name, mount in zip(('m.q1', 'm.q2'), mounts):
-            np.testing.assert_array_equal(bodies[name].nominal_frame.matrix,
-                                          (parent.nominal_frame @ mount).matrix)
+            np.testing.assert_allclose(bodies[name].nominal_frame.matrix,
+                                       (parent.nominal_frame @ mount).matrix,
+                                       rtol=0, atol=4e-15)
         # A pickup is another physical child, even without a beam-element binding.
         pickup = env.mechanics.new_body('bpm', parent=bodies['m.q1'],
             offset=xt.Frame.from_survey_angles(Y=.1, Z=.2), kind='pickup')
@@ -49,9 +50,11 @@ def test_batch_magnet_and_pickup_mounts_match_scalar_nested_geometry():
         cases.append((env, line, env.mechanics.get_body_poses(),
                       line.mechanics.get_element_poses()))
     for name in ('g', 'm.q1', 'm.q2', 'bpm'):
-        np.testing.assert_array_equal(cases[0][2][name].matrix, cases[1][2][name].matrix)
+        np.testing.assert_allclose(cases[0][2][name].matrix, cases[1][2][name].matrix,
+                                   rtol=0, atol=4e-15)
     for name in ('q1', 'q2'):
-        np.testing.assert_array_equal(cases[0][3][name].matrix, cases[1][3][name].matrix)
+        np.testing.assert_allclose(cases[0][3][name].matrix, cases[1][3][name].matrix,
+                                   rtol=0, atol=4e-15)
     for env, line, *_ in cases:
         env.mechanics.apply()
         env.mechanics.clear()

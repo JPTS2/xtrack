@@ -178,7 +178,12 @@ def test_selected_query_composes_ancestor_closure_and_preserves_joint_sources():
     all_poses = env.mechanics.get_body_poses()
     selected = env.mechanics.get_body_poses(bodies=['g'])
     assert tuple(selected) == ('g',)
-    np.testing.assert_array_equal(selected['g'].matrix,all_poses['g'].matrix)
+    np.testing.assert_allclose(selected['g'].matrix[:3, :3],
+                               all_poses['g'].matrix[:3, :3], rtol=0, atol=1e-15)
+    # Absolute world coordinates are O(30 km); the local displacement is
+    # checked at its own much tighter scale below.
+    np.testing.assert_allclose(selected['g'].matrix[:3, 3],
+                               all_poses['g'].matrix[:3, 3], rtol=0, atol=1e-11)
     assert selected._deformations['g'][0][0] == pytest.approx(1e-6+2e-9,rel=0.,abs=1e-21)
     # A selected history need not compose an unrelated body's broken settings.
     unused.shift_y = np.nan
