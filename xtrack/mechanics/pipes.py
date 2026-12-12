@@ -168,17 +168,29 @@ class _ProfileCoverage:
                 np.arange(segment - 2, segment + 4), 0, len(self.path) - 1)
 
 
+def _cut_batches(points):
+    """Bound temporary arrays independently of the number of survey cuts."""
+    batch_size = max(1, 256_000 // max(points.shape[1], 1))
+    for start in range(0, len(points), batch_size):
+        yield slice(start, start+batch_size)
+
+
 def _limit_normals(points):
     """Unit edge normals of (limits, vertices, 2) arrays, as LimitPolygon sets them."""
-    x = np.concatenate((points[..., 0], points[:, :1, 0]), axis=1)
-    y = np.concatenate((points[..., 1], points[:, :1, 1]), axis=1)
-    normal_x, normal_y = -np.diff(y, axis=1), np.diff(x, axis=1)
-    area = -0.5 * np.sum((y[:, 1:] + y[:, :-1]) * (x[:, 1:] - x[:, :-1]), axis=1)
-    normal_x[area < 0] = -normal_x[area < 0]
-    normal_y[area < 0] = -normal_y[area < 0]
-    norm = np.sqrt(normal_x**2 + normal_y**2)
-    return normal_x / norm, normal_y / norm
-
+    normal_x = np.empty(points.shape[:2], dtype=points.dtype)
+    normal_y = np.empty_like(normal_x)
+    for batch in _cut_batches(points):
+        chunk = points[batch]
+        x = np.concatenate((chunk[..., 0], chunk[:, :1, 0]), axis=1)
+        y = np.concatenate((chunk[..., 1], chunk[:, :1, 1]), axis=1)
+        nx, ny = -np.diff(y, axis=1), np.diff(x, axis=1)
+        area = -0.5 * np.sum((y[:, 1:] + y[:, :-1]) * (x[:, 1:] - x[:, :-1]), axis=1)
+        nx[area < 0] = -nx[area < 0]
+        ny[area < 0] = -ny[area < 0]
+        norm = np.sqrt(nx**2 + ny**2)
+        np.divide(nx, norm, out=normal_x[batch])
+        np.divide(ny, norm, out=normal_y[batch])
+    return normal_x, normal_y
 
 class _FrozenPipeAperture(LineAperture):
     """Frozen geometry with explicit admission of sampled tracking checks."""
@@ -209,20 +221,26 @@ class _FrozenPipeAperture(LineAperture):
                 raise ValueError(f'No installed pipe covers aperture check s={s:g} m')
         sections = (self.get_cross_sections_at_s(positions) if prepared is None
                     else prepared.evaluate())
-        points = np.stack(sections.cross_section)[:, :-1]
-        edges = np.roll(points, -1, axis=1) - points
-        centred = points - points[:, :1]
-        area = np.sum(centred[..., 0] * edges[..., 1] - centred[..., 1] * edges[..., 0], axis=1)
-        bad = (
-            ~np.all(np.isfinite(points), axis=(1, 2))
-            | ~np.isfinite(area)
-            | (area == 0.0)
-            # LimitPolygon requires nonzero rounded edge lengths, as do its normals.
-            | np.any(np.sqrt(np.sum(edges**2, axis=2)) == 0.0, axis=1)
-        )
-        if points.shape[1] < 3 or np.any(bad):
-            s = positions[np.argmax(bad)] if np.any(bad) else positions[0]
-            raise ValueError(f'Nonfinite or degenerate aperture check at s={s:g} m')
+        # The native table already carries a dense (cuts, vertices, 2)
+        # column. Retain its view and bound validation scratch by cut batches.
+        points = np.asarray(sections.cross_section)[:, :-1]
+        if points.shape[1] < 3:
+            raise ValueError(f'Nonfinite or degenerate aperture check at s={positions[0]:g} m')
+        for batch in _cut_batches(points):
+            chunk = points[batch]
+            edges = np.roll(chunk, -1, axis=1) - chunk
+            centred = chunk - chunk[:, :1]
+            area = np.sum(centred[..., 0] * edges[..., 1] - centred[..., 1] * edges[..., 0], axis=1)
+            bad = (
+                ~np.all(np.isfinite(chunk), axis=(1, 2))
+                | ~np.isfinite(area)
+                | (area == 0.)
+                # LimitPolygon also requires nonzero rounded edge lengths.
+                | np.any(np.sqrt(np.sum(edges**2, axis=2)) == 0., axis=1)
+            )
+            if np.any(bad):
+                s = positions[batch][np.argmax(bad)]
+                raise ValueError(f'Nonfinite or degenerate aperture check at s={s:g} m')
         return positions, points, [self._installed_pipe_name(pipes) for pipes in candidates]
 
     def get_limit_elements_at_s(self, s_positions):
