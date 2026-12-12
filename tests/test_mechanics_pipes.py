@@ -557,14 +557,28 @@ def test_matched_freeze_history_replays_the_whole_line_at_the_held_time():
     mech.add_source('disabled', xt.mechanics.Harmonic(.01, 1.), targets=girder.name)
     record = mech.compute_time_series(time_s=[0., .25, .5])
     view = line.mechanics
+    mech.disable('disabled')
     recorder = view.record_applied_sources(sources='live', case_scope='line')
     for time_s, value in [(0., .001), (.25, .002), (.5, .003)]:
         held.value = value
-        view.apply(time_s=time_s, time_series=record, disabled_sources=['disabled'])
+        view.apply(time_s=time_s, time_series=record)
     history = recorder.snapshot()
     recorder.stop()
     calls = held.calls
+    # Replay works before any selection change and after changing which
+    # prescribed and live sources are globally disabled.
     frozen = view.freeze_at(time_s=.375, applied_history=history, aperture_at_s=[1.])
+    assert frozen.pipe_table.change_Y[0] == pytest.approx(.001)
+    mech.enable('disabled')
+    mech.disable(['tone', 'live'])
+    table = view.get_pipe_table(time_s=.375, applied_history=history)
+    aperture = view.get_aperture(time_s=.375, applied_history=history)
+    frozen = view.freeze_at(time_s=.375, applied_history=history, aperture_at_s=[1.])
+    assert table.change_Y[0] == pytest.approx(.001)
+    assert aperture.pipe_positions['installed'].shift_y == pytest.approx(.001)
+    for query in (view.get_pipe_table, view.get_aperture, view.freeze_at):
+        with pytest.raises(ValueError, match='without disabled_sources or time_series'):
+            query(time_s=.375, applied_history=history, disabled_sources=())
     assert held.calls == calls
     assert frozen.time_s == .375 and frozen.pose_time_s == view.last_applied_time_s == .25
     assert frozen.disabled_sources == ('disabled',) and frozen.prescribed_record is record

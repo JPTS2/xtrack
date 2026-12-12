@@ -319,7 +319,7 @@ def mechanics_table(data, *, owner, time_s=None, time_series=None, disabled_sour
         _mechanics_record=time_series,
         _mechanics_static_case=_table_static_case(owner, data['name']),
         _mechanics_live_inputs=_table_live_inputs(owner, data['name']),
-        disabled_sources=disabled_sources,
+        disabled_sources=tuple(disabled_sources),
         query_time_s=time_s,
     )
     return MechanicsTable(data, col_names=columns)
@@ -569,38 +569,30 @@ class MechanicsTable(Table):
         default. This includes deliberate, installation and inherited dynamic
         transforms; it differs from a source record's direct-input get_table.
         Live inputs require applied_history from record_applied_sources; current
-        provider values are never used to reconstruct their past.
+        provider values are never used to reconstruct their past. Omit
+        disabled_sources and time_series when replaying applied_history.
         """
         owner = self._owner()
         name = self._selected_name(name)
         self._check_static_case(owner, name)
         manager = owner.manager if hasattr(owner, 'manager') else owner
         body_name = owner._physical_attachments()[name]['body'] if hasattr(owner, 'line') else name
-        mask = (self._data.get('disabled_sources', ()) if disabled_sources is None
-                else manager._source_mask(disabled_sources))
         if applied_history is not None:
             from .applied_history import AppliedSourceHistory
 
             if not isinstance(applied_history, AppliedSourceHistory):
                 raise TypeError('Supply an immutable applied source history snapshot')
-            applied_history._check(manager, bodies=[body_name])
-            if (mask or disabled_sources is not None) and set(mask) != set(applied_history.disabled_sources):
-                raise ValueError('Applied history fixes the source mask')
-            mask = applied_history.disabled_sources
+            record, mask = applied_history._replay_inputs(
+                manager, [body_name], time_series, disabled_sources,
+            )
             required = {source for source, _ in self._live_inputs(name, disabled_sources=mask)}
             if not required.issubset(applied_history.values):
                 raise ValueError(
                     'Applied history does not cover all selected live inputs'
                 )
-            if (
-                time_series is not None
-                and time_series is not applied_history.prescribed_record
-            ):
-                raise ValueError(
-                    'Supplied prescribed record differs from the applied history'
-                )
-            record = applied_history.prescribed_record
         else:
+            mask = (self._data.get('disabled_sources', ()) if disabled_sources is None
+                    else manager._source_mask(disabled_sources))
             record = self._mechanics_record if time_series is None else time_series
             live = self._live_inputs(name, disabled_sources=mask)
             if live:
@@ -718,7 +710,7 @@ class MechanicsTable(Table):
             dict(
                 data,
                 entity_name=name,
-                disabled_sources=mask,
+                disabled_sources=tuple(mask),
                 history_kind=(
                     'applied_live_inputs'
                     if applied_history is not None

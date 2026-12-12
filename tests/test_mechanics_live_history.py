@@ -303,6 +303,47 @@ def test_applied_live_history_replays_captured_commands_without_provider_queries
     assert len(recorder.snapshot().time_s) == 4
 
 
+@pytest.mark.parametrize('disable_at_capture', [False, True])
+def test_tracking_history_owns_source_mask_after_global_selection_changes(
+    disable_at_capture,
+):
+    env, line, held = model()
+    line.set_particle_ref('proton', p0c=7e12)
+    view, manager = line.mechanics, env.mechanics
+    if disable_at_capture:
+        manager.disable('ground')
+    # Exercise both global and line-local selection in the recorded mask.
+    recorder = view.record_applied_sources(sources='mover', case_scope='line')
+    view.enable_vibrations(backend='reference', disabled_sources='mover')
+    line.track(line.build_particles(), num_turns=2)
+    view.freeze_updates()
+    applied = recorder.snapshot()
+    recorder.stop()
+    expected = line['q.live'].shift_y
+    original_mask = ('ground', 'mover') if disable_at_capture else ('mover',)
+    assert applied.disabled_sources == original_mask
+
+    # The current global selection and the mask inherited by freshly made
+    # tables must be irrelevant to replay of the captured historical case.
+    if disable_at_capture:
+        manager.enable('ground')
+    else:
+        manager.disable('ground')
+    calls = held.calls
+    for owner, name in ((view, 'q.live'), (manager, 'magnet.live')):
+        row = owner.get_table().rows[name]
+        replayed = row.get_time_series(applied_history=applied)
+        assert replayed.disabled_sources == original_mask
+        assert replayed.dynamic_Y[-1] == pytest.approx(expected, rel=1e-13, abs=1e-22)
+        for explicit_mask in ((), original_mask):
+            with pytest.raises(ValueError, match='without disabled_sources or time_series'):
+                row.get_time_series(applied_history=applied, disabled_sources=explicit_mask)
+    for backend in ('reference', 'compiled'):
+        view.freeze_at(time_s=applied.time_s[-1], applied_history=applied, backend=backend)
+        assert line['q.live'].shift_y == pytest.approx(expected, rel=1e-13, abs=1e-22)
+    assert held.calls == calls
+
+
 def test_applied_history_bounds_static_case_and_missing_live_coverage():
     env, line, held = model()
     another = HeldInput()
@@ -346,8 +387,9 @@ def test_applied_history_retains_disabled_disturbances_and_prescribed_record_ide
     assert applied.disabled_sources == ('ground',)
     assert applied.prescribed_record is record
     alternative = env.mechanics.compute_time_series(time_s=[0.0, 0.25, 0.5, 0.75])
-    with pytest.raises(ValueError, match='prescribed record differs'):
-        selected.get_time_series(applied_history=applied, time_series=alternative)
+    for explicit_record in (record, alternative):
+        with pytest.raises(ValueError, match='without disabled_sources or time_series'):
+            selected.get_time_series(applied_history=applied, time_series=explicit_record)
     before = float(line['q.live'].shift_y)
     with pytest.raises(ValueError, match='mode/record changed'):
         line.mechanics.apply(time_s=0.75, disabled_sources=(), time_series=record)

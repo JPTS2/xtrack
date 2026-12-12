@@ -21,6 +21,10 @@ def _freeze(values):
     return np.frombuffer(values.tobytes(), dtype=float).reshape(values.shape)
 
 
+class _CapturedSourceMask(tuple):
+    """An effective historical mask. Current manager defaults do not apply."""
+
+
 @dataclass(frozen=True)
 class AppliedSourceHistory:
     """Immutable applied input samples, held until the next captured freeze.
@@ -110,14 +114,16 @@ class AppliedSourceHistory:
             name: values[index] for name, values in self.values.items()
         }
 
-    def _resolve(self, manager, bodies, time_s, time_series, disabled_sources):
-        if disabled_sources or (
-            time_series is not None and time_series is not self.prescribed_record
-        ):
-            raise ValueError('Applied history fixes the source mask and prescribed record')
+    def _replay_inputs(self, manager, bodies, time_series, disabled_sources):
         self._check(manager, bodies=bodies)
+        if disabled_sources is not None or time_series is not None:
+            raise ValueError('Supply applied_history without disabled_sources or time_series')
+        return self.prescribed_record, _CapturedSourceMask(self.disabled_sources)
+
+    def _resolve(self, manager, bodies, time_s, time_series, disabled_sources):
+        record, mask = self._replay_inputs(manager, bodies, time_series, disabled_sources)
         pose_time_s, values = self._sample(time_s)
-        return pose_time_s, self.prescribed_record, self.disabled_sources, values
+        return pose_time_s, record, mask, values
 
     def to_dict(self):
         """Export numerical evidence and provenance without a live manager."""

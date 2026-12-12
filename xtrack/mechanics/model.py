@@ -31,6 +31,7 @@ from .motion import (RigidMotion, COORDINATES, frozen_array, checked_times,
                      sample_at, _RecordValues, _ScalarMotionSamples)
 from .installation import RigidOffset
 from .tables import GROUND
+from .applied_history import _CapturedSourceMask
 from .local_deformations import (
     rotation_increment,
     compose_rotation,
@@ -1585,7 +1586,10 @@ class MechanicsManager:
         return tuple(dict.fromkeys(names))
 
     def _source_mask(self, names):
-        return tuple(dict.fromkeys((*self._source_names(names), *self._disabled)))
+        if isinstance(names, _CapturedSourceMask):
+            return names
+        names = () if names is None else self._source_names(names)
+        return tuple(dict.fromkeys((*names, *self._disabled)))
 
     def _sample_live_values(self, time_s, *, bodies=None, disabled_sources=(), time_s_error=0.):
         if not np.isscalar(time_s) or np.iscomplexobj(time_s) or not np.isfinite(time_s):
@@ -3280,7 +3284,7 @@ class LineMechanics:
         )
 
     def freeze_at(
-        self, *, time_s, time_series=None, disabled_sources=(), applied_history=None,
+        self, *, time_s, time_series=None, disabled_sources=None, applied_history=None,
         aperture_at_s=(), aperture_limits=None, backend='auto', diagnostics=True,
     ):
         """Apply one matched magnet and pipe state to this line at physical time [s].
@@ -3296,7 +3300,8 @@ class LineMechanics:
         Stop automatic updates before applying. By default, enabled live inputs
         are sampled once. For replay, supply an applied history that covers the
         line and all relevant live inputs; it fixes the source mask, prescribed
-        record, and previous-hold freeze time.
+        record, and previous-hold freeze time. Omit disabled_sources and
+        time_series when replaying history.
 
         backend='auto' reuses a prepared point plan when the line has a valid
         tracker and supported geometry. backend='reference' retains host
@@ -3321,11 +3326,11 @@ class LineMechanics:
                 raise ValueError('Aperture limits belong to other pipe ownership; create new limits')
         if self._applied_source_recorder is not None:
             self._applied_source_recorder.check_case()
-        disabled_sources = self.manager._source_mask(disabled_sources)
         consumed = self._consumed_bodies()
         needed = self.manager._body_closure(consumed)
         pose_time_s = float(time_s)
         if applied_history is None:
+            disabled_sources = self.manager._source_mask(disabled_sources)
             live_values = self.manager._sample_live_values(
                 time_s, bodies=consumed, disabled_sources=disabled_sources
             )
@@ -3408,7 +3413,7 @@ class LineMechanics:
             element_poses=MappingProxyType(element_poses), aperture=aperture, pipe_table=pipe_table,
             limits=MappingProxyType(limits), design_alignment=MappingProxyType(design_alignment),
             static_case=MappingProxyType(static_case),
-            source_names=tuple(sources), disabled_sources=disabled_sources,
+            source_names=tuple(sources), disabled_sources=tuple(disabled_sources),
             prescribed_record=time_series, live_values=MappingProxyType(live_values),
         )
 
@@ -3507,23 +3512,24 @@ class LineMechanics:
         self.manager._revision += 1
         return self
 
-    def get_pipe_table(self, *, time_s=None, time_series=None, disabled_sources=(), applied_history=None):
+    def get_pipe_table(self, *, time_s=None, time_series=None, disabled_sources=None, applied_history=None):
         """Installed ownership, or world poses at an explicit time.
 
         change_X/Y/Z includes owner reference adjustment, installation and
         dynamics relative to the adopted pipe placement. pose is a world Frame
         matrix. Nothing is written to the line or its reference aperture model.
+        Applied history supplies its own source mask and prescribed record.
         """
         if self._pipes is None:
             raise ValueError('Declare installed pipe ownership with attach_pipe first')
         self._check()
         return self._pipes.get_table(
             time_s=time_s, time_series=time_series,
-            disabled_sources=self.manager._source_mask(disabled_sources),
+            disabled_sources=disabled_sources,
             applied_history=applied_history,
         )
 
-    def get_aperture(self, *, time_s, time_series=None, disabled_sources=(), applied_history=None):
+    def get_aperture(self, *, time_s, time_series=None, disabled_sources=None, applied_history=None):
         """Build a frozen-time aperture view without changing the line.
 
         Placements, derived geometry and copies of the adopted pipe/profile
@@ -3533,13 +3539,14 @@ class LineMechanics:
         aperture remains the adopted reference. This is a host preparation
         operation, not an automatic per-turn aperture updater.
         An applied history selects the latest recorded freeze at or before time_s.
+        Omit disabled_sources and time_series when replaying history.
         """
         if self._pipes is None:
             raise ValueError('Declare installed pipe ownership with attach_pipe first')
         self._check()
         return self._pipes.get_aperture(
             time_s=time_s, time_series=time_series,
-            disabled_sources=self.manager._source_mask(disabled_sources),
+            disabled_sources=disabled_sources,
             applied_history=applied_history,
         )
 

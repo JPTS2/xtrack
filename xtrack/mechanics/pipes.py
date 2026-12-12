@@ -516,7 +516,9 @@ class PipeBindings:
             raise ValueError('Pipe pose time must be real seconds')
         needed = self.view.manager._body_closure(self.bodies)
         source_values = None
-        if applied_history is not None:
+        if applied_history is None:
+            disabled_sources = self.view.manager._source_mask(disabled_sources)
+        else:
             from .applied_history import AppliedSourceHistory
 
             if not isinstance(applied_history, AppliedSourceHistory):
@@ -567,7 +569,7 @@ class PipeBindings:
         *,
         time_s=None,
         time_series=None,
-        disabled_sources=(),
+        disabled_sources=None,
         applied_history=None,
         _resolved=None,
         _poses=None,
@@ -621,7 +623,7 @@ class PipeBindings:
         return Table(data)
 
     def get_aperture(
-        self, *, time_s, time_series=None, disabled_sources=(), applied_history=None
+        self, *, time_s, time_series=None, disabled_sources=None, applied_history=None
     ):
         pose_time_s, poses = self._deformations(
             time_s, time_series, disabled_sources, applied_history
