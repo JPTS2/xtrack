@@ -192,7 +192,7 @@ class _FrozenPipeAperture(LineAperture):
     def _aperture_environment(self):
         return self._geometry_env.aperture
 
-    def _limit_polygons_at_s(self, s_positions):
+    def _limit_polygons_at_s(self, s_positions, *, prepared=None):
         """Checked open cut polygons (positions, vertices, 2) and placement names."""
         if np.iscomplexobj(s_positions):
             raise ValueError('Aperture check positions must be real')
@@ -205,7 +205,8 @@ class _FrozenPipeAperture(LineAperture):
         for s, pipes in zip(positions, candidates):
             if not pipes:
                 raise ValueError(f'No installed pipe covers aperture check s={s:g} m')
-        sections = self.get_cross_sections_at_s(positions)
+        sections = (self.get_cross_sections_at_s(positions) if prepared is None
+                    else prepared.evaluate())
         points = np.stack(sections.cross_section)[:, :-1]
         edges = np.roll(points, -1, axis=1) - points
         centred = points - points[:, :1]
@@ -252,6 +253,8 @@ class ApertureLimits:
             raise ValueError('Use distinct aperture check positions')
         self.s = positions
         self.s.flags.writeable = False
+        self._prepared_cuts = (self.aperture.prepare_cross_sections_at_s(self.s)
+                               if hasattr(self.aperture, 'prepare_cross_sections_at_s') else None)
         elements = {}
         for s, vertices, name in zip(positions, points, names):
             limit = LimitPolygon(x_vertices=vertices[:, 0], y_vertices=vertices[:, 1])
@@ -287,15 +290,25 @@ class ApertureLimits:
         if len(changed) or not unchanged_geometry:
             bindings.coverage.check(transforms, changed)
             self._failed = True
-            positions = self.aperture._model.pipe_positions
-            context = self.aperture.context
-            for index in changed:
-                positions[int(self._model_index[index])].transformation.to_nplike()[:] = (
-                    context.nparray_to_context_array(transforms[index]))
-            # Native aperture owns bounds and intersections. Until it offers
-            # an incremental update, rebuild whenever a placement changes.
-            self.aperture.build_model()
-            _, self._points, self._names = self.aperture._limit_polygons_at_s(self.s)
+            if unchanged_geometry and hasattr(self.aperture, 'update_placement_transforms'):
+                self.aperture.update_placement_transforms({
+                    bindings.coverage.names[index]: transforms[index] for index in changed})
+            else:
+                positions = self.aperture._model.pipe_positions
+                context = self.aperture.context
+                for index in changed:
+                    positions[int(self._model_index[index])].transformation.to_nplike()[:] = (
+                        context.nparray_to_context_array(transforms[index]))
+                # Native aperture owns geometry. Retain the full rebuild for
+                # releases without the prepared update and for external edits.
+                self.aperture.build_model()
+                if not unchanged_geometry and self._prepared_cuts is not None:
+                    self._prepared_cuts = self.aperture.prepare_cross_sections_at_s(self.s)
+            if self._prepared_cuts is None:
+                _, self._points, self._names = self.aperture._limit_polygons_at_s(self.s)
+            else:
+                _, self._points, self._names = self.aperture._limit_polygons_at_s(
+                    self.s, prepared=self._prepared_cuts)
             self._normals = _limit_normals(self._points)
             self._last_transforms = transforms
             self._remember_geometry()
