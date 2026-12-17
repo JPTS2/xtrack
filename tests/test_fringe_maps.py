@@ -119,6 +119,75 @@ def _track_once(element):
     return _coords(p)
 
 
+@pytest.mark.parametrize('angle', [0.3, -1.1, np.pi / 2 + 1e-4, np.pi / 2 + 1e-9])
+@pytest.mark.parametrize(
+    'knl, ksl, face_gap',
+    [
+        ([0.02], [0.0], {}),
+        (
+            [0.02],
+            [0.0],
+            dict(
+                edge_entry_fint=0.5, edge_entry_hgap=0.03,
+                edge_exit_fint=0.4, edge_exit_hgap=0.02,
+            ),
+        ),
+        ([0.02, 0.9, -1.5, 8.0], [0.01, 0.3, 2.2, -5.0], {}),
+    ],
+    ids=['dipole', 'finite-gap', 'with-multipoles'],
+)
+def test_skew_dipole_faces_covariant_under_roll(angle, knl, ksl, face_gap):
+    harmonic = np.arange(1, len(knl) + 1)
+    strengths = np.array(knl) + 1j * np.array(ksl)
+    rolled = strengths * np.exp(-1j * harmonic * angle)
+
+    def effect(**field):
+        def track(active):
+            return _track_once(xt.Magnet(
+                length=0.8,
+                integrator='yoshida-6',
+                num_multipole_kicks=20,
+                edge_entry_model='full',
+                edge_exit_model='full',
+                edge_entry_active=active,
+                edge_exit_active=active,
+                **face_gap,
+                **field,
+            ))
+
+        return track(True) - track(False)
+
+    expected = effect(knl=knl, ksl=ksl, rot_s_rad=angle)
+    assert np.max(np.abs(expected)) > 1e-9
+    np.testing.assert_allclose(
+        effect(knl=rolled.real, ksl=rolled.imag), expected, rtol=0, atol=1e-15
+    )
+
+
+def test_small_dipole_face_cutoff_is_rotation_invariant():
+    # Both Cartesian components are below the cutoff, but the magnitude
+    # is above it. Use one face and an off-axis launch to isolate the kick.
+    strength = 1.2e-9  # m^-1
+    angle = np.pi / 4
+
+    def track(active, **kw):
+        line = _line(xt.Magnet(
+            length=0.1, edge_entry_model='full', edge_entry_active=active,
+            edge_exit_active=False, k0_from_h=False, **kw,
+        ))
+        p = _particles(line, x=0.03, y=-0.04, px=0.02, py=0.03)
+        line.track(p)
+        return _coords(p)
+
+    def effect(**kw):
+        return track(True, **kw) - track(False, **kw)
+
+    rolled = effect(k0=strength, rot_s_rad=angle)
+    explicit = effect(k0=strength * np.cos(angle), k0s=-strength * np.sin(angle))
+    assert np.max(np.abs(rolled)) > 1e-13
+    np.testing.assert_allclose(explicit, rolled, atol=2e-16, rtol=0)
+
+
 def _quad(model, active=True, **kw):
     return xt.Quadrupole(
         length=0.8,

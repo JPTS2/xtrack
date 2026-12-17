@@ -80,6 +80,7 @@ class MagnetField(xo.Struct):
     y0_solenoid = xo.Float64
     # Derived when a face is active (MagnetField_prepare, MagnetFace_prepare)
     k0 = _FLOAT_OR_TPSA
+    k0s = _FLOAT_OR_TPSA
     k1 = _FLOAT_OR_TPSA
     k1s = _FLOAT_OR_TPSA
     r21 = _FLOAT_OR_TPSA[2]  # linear edge, [is_exit_face]

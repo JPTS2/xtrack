@@ -99,6 +99,7 @@ void MagnetPlan_for_each_strength(MagnetPlan plan, F f) {
     }
     f(MagnetField_getp_ks(field));
     f(MagnetField_getp_k0(field));
+    f(MagnetField_getp_k0s(field));
     f(MagnetField_getp_k1(field));
     f(MagnetField_getp_k1s(field));
     f(MagnetDrift_getp_k0(drift));

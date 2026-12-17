@@ -99,6 +99,21 @@ void MagnetEdge_quad_lw_fringe_single_particle(
 }
 
 
+typedef struct {
+    xt_float_or_tpsa x;
+    xt_float_or_tpsa y;
+} MagnetEdgeTransversePair;
+
+GPUFUN XT_INLINE
+MagnetEdgeTransversePair MagnetEdge_roll_components(
+    xt_float_or_tpsa_arg x, xt_float_or_tpsa_arg y,
+    xt_float_or_tpsa_arg c, xt_float_or_tpsa_arg s
+) {
+    const MagnetEdgeTransversePair rolled = {c * x - s * y, s * x + c * y};
+    return rolled;
+}
+
+
 // Lee-Whiting fringe in a solenoid, adapted from SAD tqlfre (bz != 0 branch).
 // Uses canonical momenta in the symmetric gauge about the solenoid axis (x0, y0).
 // g1 and g2 use the same signs as the zero-solenoid map above.
@@ -128,10 +143,12 @@ void MagnetEdge_quad_lw_fringe_solenoid_single_particle(
         c = sqrt((1 + k1 / b2) / 2);
         s = k1s / (2 * b2 * c);
     }
-    const xt_float_or_tpsa x = c * x_in - s * y_in;
-    const xt_float_or_tpsa y = s * x_in + c * y_in;
-    const xt_float_or_tpsa px = c * px_in - s * py_in;
-    const xt_float_or_tpsa py = s * px_in + c * py_in;
+    const MagnetEdgeTransversePair position = MagnetEdge_roll_components(
+        x_in, y_in, c, s);
+    const MagnetEdgeTransversePair momentum = MagnetEdge_roll_components(
+        px_in, py_in, c, s);
+    xt_float_or_tpsa_arg x = position.x, y = position.y;
+    xt_float_or_tpsa_arg px = momentum.x, py = momentum.y;
 
     // SAD tqlfre map in the upright frame
     const xt_float_or_tpsa a = chi * b2 * g1 / p;
@@ -151,10 +168,15 @@ void MagnetEdge_quad_lw_fringe_solenoid_single_particle(
     const xt_float_or_tpsa py_out = pyf + bzph * x;
 
     // Back to the frame of the magnet
-    LocalParticle_set_x(part, c * xf + s * yf);
-    LocalParticle_set_y(part, -s * xf + c * yf);
-    LocalParticle_set_px(part, c * px_out + s * py_out + bz / 2 * y0);
-    LocalParticle_set_py(part, -s * px_out + c * py_out - bz / 2 * x0);
+    const xt_float_or_tpsa inverse_s = -s;
+    const MagnetEdgeTransversePair final_position = MagnetEdge_roll_components(
+        xf, yf, c, inverse_s);
+    const MagnetEdgeTransversePair final_momentum = MagnetEdge_roll_components(
+        px_out, py_out, c, inverse_s);
+    LocalParticle_set_x(part, final_position.x);
+    LocalParticle_set_y(part, final_position.y);
+    LocalParticle_set_px(part, final_momentum.x + bz / 2 * y0);
+    LocalParticle_set_py(part, final_momentum.y - bz / 2 * x0);
     // SAD uses z = zeta * rvv.
     LocalParticle_add_to_zeta(part, dz / rvv);
 }
@@ -169,20 +191,25 @@ void MagnetField_prepare(MagnetField field) {
     const double knl_scale = MagnetField_get_knl_scale(field);
     const xt_float_or_tpsa* knl = MagnetField_knl(field);
     const xt_float_or_tpsa* ksl = MagnetField_ksl(field);
-    xt_float_or_tpsa k0 = 0., k1 = 0., k1s = 0.;
-    if (k_order > -1) k0 += XT_FLOAT_OR_TPSA_REF(MagnetField_getp1_knorm(field, 0));
+    xt_float_or_tpsa k0 = 0., k0s = 0., k1 = 0., k1s = 0.;
+    if (k_order > -1) {
+        k0 += XT_FLOAT_OR_TPSA_REF(MagnetField_getp1_knorm(field, 0));
+        k0s += XT_FLOAT_OR_TPSA_REF(MagnetField_getp1_kskew(field, 0));
+    }
     if (k_order > 0) {
         k1 += XT_FLOAT_OR_TPSA_REF(MagnetField_getp1_knorm(field, 1));
         k1s += XT_FLOAT_OR_TPSA_REF(MagnetField_getp1_kskew(field, 1));
     }
     if (fabs(length) > 1e-10 && kl_order > -1) {
         k0 += knl_scale * knl[0] / length;
+        k0s += knl_scale * ksl[0] / length;
         if (kl_order > 0) {
             k1 += knl_scale * knl[1] / length;
             k1s += knl_scale * ksl[1] / length;
         }
     }
     XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0(field)) = k0;
+    XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0s(field)) = k0s;
     XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k1(field)) = k1;
     XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k1s(field)) = k1s;
 
@@ -292,11 +319,19 @@ void MagnetFace_prepare(MagnetFace face, MagnetField field, const uint8_t backtr
     const uint8_t fringe =
         !(flags & EDGE_LINEAR) && (flags & (EDGE_BEND | EDGE_MULT | EDGE_QUAD_LW));
     const int64_t k_order = MagnetField_get_k_order(field);
-    // Use the same dipole cutoff as DipoleFringe_track_single_particle.
-    const uint8_t do_bend =
-        fringe && (flags & EDGE_BEND)
-        && !xt_float_or_tpsa_is_negligible(
-            XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0(field)), EDGE_K0_EPS);
+    uint8_t do_bend = 0;
+    if (fringe && (flags & EDGE_BEND)) {
+        xt_float_or_tpsa_arg k0 =
+            XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0(field));
+        xt_float_or_tpsa_arg k0s =
+            XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0s(field));
+        // Apply the dipole cutoff to the field magnitude. A TPSA derivative
+        // still activates the fringe when both constant strengths are zero.
+        do_bend = !xt_float_or_tpsa_is_negligible(k0, EDGE_K0_EPS)
+            || !xt_float_or_tpsa_is_negligible(k0s, EDGE_K0_EPS)
+            || POW2(xt_float_or_tpsa_const_part(k0))
+                 + POW2(xt_float_or_tpsa_const_part(k0s)) >= POW2(EDGE_K0_EPS);
+    }
     const uint8_t do_mult = fringe && (flags & EDGE_MULT) && MagnetField_get_has_mult(field);
     const uint8_t do_rotate = fringe && fabs(angle) > EDGE_ANGLE_EPS;
     MagnetFace_set_do_bend(face, do_bend);
@@ -410,6 +445,20 @@ void MagnetFace_rotation_single_particle(LocalParticle* part, const MagnetFace f
 }
 
 GPUFUN XT_INLINE
+void MagnetFace_roll_dipole_fringe(
+    LocalParticle* part, xt_float_or_tpsa_arg c, xt_float_or_tpsa_arg s
+) {
+    const MagnetEdgeTransversePair position = MagnetEdge_roll_components(
+        LocalParticle_get_x(part), LocalParticle_get_y(part), c, s);
+    const MagnetEdgeTransversePair momentum = MagnetEdge_roll_components(
+        LocalParticle_get_px(part), LocalParticle_get_py(part), c, s);
+    LocalParticle_set_x(part, position.x);
+    LocalParticle_set_y(part, position.y);
+    LocalParticle_set_px(part, momentum.x);
+    LocalParticle_set_py(part, momentum.y);
+}
+
+GPUFUN XT_INLINE
 void MagnetFace_bend_fringe_single_particle(
     LocalParticle* part,
     const MagnetFace f,
@@ -417,19 +466,31 @@ void MagnetFace_bend_fringe_single_particle(
     double taper
 ) {
     if (!MagnetFace_get_do_bend(f)) return;
-    // Entry and exit fringe kicks have opposite signs.
-    if (MagnetFace_get_is_exit_face(f)) {
-        DipoleFringe_track_single_particle(
-            part, MagnetFace_get_fint(f), MagnetFace_get_hgap(f),
-            -taper * XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0(field)), MagnetFace_get_backtrack(f)
-        );
+    xt_float_or_tpsa_arg k0 = XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0(field));
+    xt_float_or_tpsa_arg k0s = XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0s(field));
+    const double fint = MagnetFace_get_fint(f);
+    const double hgap = MagnetFace_get_hgap(f);
+    const uint8_t backtrack = MagnetFace_get_backtrack(f);
+    const double scale = (MagnetFace_get_is_exit_face(f) ? -1. : 1.) * taper;
+    if (xt_float_or_tpsa_is_zero(k0s)) {
+        DipoleFringe_track_single_particle(part, fint, hgap, scale * k0, backtrack);
+        return;
     }
-    else {
-        DipoleFringe_track_single_particle(
-            part, MagnetFace_get_fint(f), MagnetFace_get_hgap(f),
-            taper * XT_FLOAT_OR_TPSA_REF(MagnetField_getp_k0(field)), MagnetFace_get_backtrack(f)
-        );
+
+    // Pure skew has a fixed field plane, including at zero reference strength.
+    xt_float_or_tpsa b0 = k0s, c = 0., s = 1.;
+    if (!xt_float_or_tpsa_is_zero(k0)) {
+        b0 = sqrt(POW2(k0) + POW2(k0s));
+        c = k0 / b0;
+        s = k0s / b0;
     }
+    const xt_float_or_tpsa strength = scale * b0;
+    if (xt_float_or_tpsa_is_negligible(strength, EDGE_K0_EPS)) return;
+    MagnetFace_roll_dipole_fringe(part, c, s);
+    DipoleFringe_track_single_particle(part, fint, hgap, strength, backtrack);
+    // The rotation reuses each coefficient, so materialize the TPSA temporary.
+    const xt_float_or_tpsa inverse_s = -s;
+    MagnetFace_roll_dipole_fringe(part, c, inverse_s);
 }
 
 GPUFUN XT_INLINE

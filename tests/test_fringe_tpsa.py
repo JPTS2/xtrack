@@ -72,6 +72,36 @@ def test_fringe_tpsa_matches_scalar(name):
     xo.assert_allclose(m.jacobian(), _fd_jacobian(line, X0, False), rtol=0, atol=1e-7)
 
 
+@pytest.mark.parametrize('strength', [-0.05, 0.05])
+def test_signed_pure_skew_dipole_fringe_tpsa(strength):
+    # A signed pure-skew strength is an upright fringe in a fixed rolled
+    # frame. Include a finite gap and test each sign off momentum.
+    def track(**kw):
+        magnet = xt.Magnet(
+            length=0.5, edge_entry_model='full', edge_entry_fint=0.5,
+            edge_entry_hgap=0.03, edge_exit_active=False, k0_from_h=False,
+            **kw,
+        )
+        line = xt.Line(elements=[magnet])
+        line.particle_ref = xt.Particles(p0c=P0C, mass0=MASS0)
+        line.build_tracker()
+        m = xtpsa.ParticlesTpsa(
+            order=3, p0c=P0C, mass0=MASS0,
+            x=0.013, px=0.015, y=-0.007, py=0.021, zeta=0.01, delta=0.025,
+        )
+        line.track(m)
+        return [
+            getattr(m, coord).monomial_coeffs(tol=0)
+            for coord in COORDS
+        ]
+
+    explicit = track(k0s=strength)
+    rolled = track(k0=strength, rot_s_rad=-np.pi / 2)
+    for actual, expected in zip(explicit, rolled):
+        for term in actual.keys() | expected.keys():
+            assert abs(actual.get(term, 0) - expected.get(term, 0)) < 2e-14
+
+
 # A strength that is a TPSA parameter of value zero keeps its sensitivity
 # through the fringes: the maps of zero strengths must not be skipped
 SENSITIVITY_CASES = {
